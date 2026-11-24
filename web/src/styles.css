@@ -2007,6 +2007,42 @@ a {
   }
 }
 
+/* Tiny numbered citation icons — unobtrusive, slightly larger than a period */
+.markdown a.citation {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 0.65em;
+  height: 0.65em;
+  min-width: 0.65em;
+  margin: 0 1px;
+  padding: 0;
+  border-radius: 50%;
+  background: var(--primary-container);
+  color: var(--on-primary-container);
+  font-size: 0.58em;
+  font-weight: 800;
+  line-height: 1;
+  text-decoration: none;
+  vertical-align: super;
+  transition:
+    background var(--dur-short) var(--ease-emphasized),
+    transform var(--dur-short) var(--ease-spring);
+  flex: none;
+  white-space: nowrap;
+}
+
+.markdown a.citation:hover {
+  background: var(--primary);
+  color: var(--on-primary);
+  transform: scale(1.15);
+}
+
+.markdown a.citation::after {
+  content: attr(data-cite);
+}
+
 .sources {
   margin-top: 16px;
   padding-top: 11px;
@@ -2045,6 +2081,45 @@ a {
 .source-chip:hover {
   background: var(--surface-container-high);
   color: var(--on-surface);
+}
+
+.source-list {
+  margin: 7px 0 0 0;
+  padding-left: 18px;
+  list-style: decimal;
+  color: var(--on-surface-variant);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.source-item {
+  margin: 0 0 4px 0;
+}
+
+.source-link {
+  color: var(--primary);
+  text-decoration: underline;
+  text-decoration-color: var(--outline-variant);
+  text-underline-offset: 2px;
+}
+
+.source-link:hover {
+  color: var(--primary);
+  text-decoration-color: var(--primary);
+}
+
+.source-link:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+.source-url {
+  color: var(--outline-variant);
+  margin-left: 6px;
+  font-size: 0.85em;
+  white-space: pre-wrap;
+  word-break: break-all;
 }
 
 .source-favicon {

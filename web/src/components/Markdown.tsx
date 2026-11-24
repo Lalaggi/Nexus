@@ -74,6 +74,16 @@ interface MarkdownProps {
   onOpenFile?: (file: FileTarget) => void;
 }
 
+/** Detect numbered citation links: [1](url), [2](url), etc. */
+function isCitationLink(href: string | undefined, children: ReactNode): boolean {
+  if (!href) return false;
+  if (typeof children === 'string') return /^\d+$/.test(children.trim());
+  if (Array.isArray(children)) {
+    return children.every((c) => typeof c === 'string' && /^\d+$/.test(c.trim()));
+  }
+  return false;
+}
+
 export default function Markdown({ content, onOpenFile }: MarkdownProps) {
   return (
     <div className="markdown">
@@ -83,6 +93,7 @@ export default function Markdown({ content, onOpenFile }: MarkdownProps) {
         urlTransform={safeUrlTransform}
         components={{
           a({ href, children, ...props }) {
+            const citation = isCitationLink(href, children);
             const target = href ? fileTargetFromHref(href) : null;
             if (target) {
               return (
@@ -105,6 +116,20 @@ export default function Markdown({ content, onOpenFile }: MarkdownProps) {
               // A file link outside the outputs/uploads roots: show it as text
               // rather than letting the browser navigate to a dead file URL.
               return <span className="file-link-unavailable">{children}</span>;
+            }
+            if (citation) {
+              return (
+                <a
+                  href={href}
+                  className="citation"
+                  data-cite={typeof children === 'string' ? children : Array.isArray(children) ? children[0] : ''}
+                  onClick={(event) => {
+                    event.preventDefault();
+                    void openExternal(href ?? '');
+                  }}
+                  {...props}
+                />
+              );
             }
             return (
               <a

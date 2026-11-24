@@ -33,6 +33,39 @@ import VersionSwitcher from './VersionSwitcher';
 import { Brandmark } from './Brandmark';
 import { openExternal } from '../server';
 
+function Sources({
+  sources,
+  onOpenFile,
+}: {
+  sources: Array<{ title: string; url: string }>;
+  onOpenFile?: (file: FileTarget) => void;
+}) {
+  if (!sources.length) return null;
+  return (
+    <div className="sources">
+      <span className="sources-label">Sources</span>
+      <ol className="source-list">
+        {sources.map((source, index) => (
+          <li key={source.url} className="source-item">
+            <a
+              href={source.url}
+              className="source-link"
+              onClick={(event) => {
+                event.preventDefault();
+                void openExternal(source.url);
+              }}
+              title={source.title}
+            >
+              {source.title || hostOf(source.url)}
+            </a>
+            <span className="source-url">{hostOf(source.url)}</span>
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}
+
 function AttachmentGrid({
   attachments,
   onOpenFile,
@@ -115,7 +148,6 @@ export default function MessageView({
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'error'>('idle');
   const copyTimer = useRef<number | null>(null);
   const isUser = message.role === 'user';
-  const sources = sourceList(message.tool_events || []);
   const hasVisibleContent = Boolean(message.content?.trim());
 
   // Scope Nexus versions to only the responses belonging to the active user
@@ -230,27 +262,8 @@ export default function MessageView({
 
         {streaming && hasVisibleContent && <span className="stream-cursor" />}
 
-        {sources.length > 0 && (
-          <div className="sources">
-            <span className="sources-label">Sources</span>
-            <div className="source-row">
-              {sources.map((source) => (
-                <a
-                  key={source.url}
-                  href={source.url}
-                  onClick={(event) => {
-                    event.preventDefault();
-                    void openExternal(source.url);
-                  }}
-                  className="source-chip"
-                  title={source.title}
-                >
-                  <span className="source-favicon">{hostOf(source.url).slice(0, 1).toUpperCase()}</span>
-                  <span>{hostOf(source.url)}</span>
-                </a>
-              ))}
-            </div>
-          </div>
+        {!streaming && hasVisibleContent && (
+          <Sources sources={sourceList(message.tool_events || [])} onOpenFile={onOpenFile} />
         )}
 
         {!streaming && (
