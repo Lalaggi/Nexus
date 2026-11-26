@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from ..config import CONFIG
 from ..db import Database
+from ..integrations.pidgeon import PidgeonClient, PidgeonError
 from ..providers import api_keys, preferred_provider, resolve_provider
 from ..tools.sandbox import sandbox_status
 
@@ -34,6 +35,12 @@ class SettingsBody(BaseModel):
     custom_model_id: str | None = None
     clear_nim: bool = False
     clear_openrouter: bool = False
+    # Email (Pidgeon). email_api_key is write-only: never echoed back.
+    email_api_key: str | None = None
+    email_inbox_id: str | None = None
+    email_reply_mode: str | None = None
+    email_signature: str | None = None
+    clear_email: bool = False
 
 
 class TestBody(BaseModel):
@@ -205,6 +212,18 @@ async def _snapshot(request: Request) -> dict:
                 "hint": _hint(keys.get("openrouter", "")),
             },
         },
+        "email": {
+            "configured": bool(
+                await db.get_setting("email_api_key", "")
+                and await db.get_setting("email_inbox_id", "")
+            ),
+            "provider": await db.get_setting("email_provider", "pidgeon"),
+            "inbox_id": await db.get_setting("email_inbox_id", ""),
+            "address": await db.get_setting("email_address", ""),
+            "reply_mode": await db.get_setting("email_reply_mode", "approve"),
+            "key_hint": _hint(await db.get_setting("email_api_key", "")),
+            "signature": await db.get_setting("email_signature", ""),
+        },
         "user_name": user_name,
         "assistant_name": CONFIG.assistant_name,
         "temperature": temperature,
@@ -252,6 +271,24 @@ async def put_settings(request: Request, body: SettingsBody) -> dict:
         await db.set_setting("nim_api_key", body.nim_api_key.strip())
     if body.openrouter_api_key and body.openrouter_api_key.strip():
         await db.set_setting("openrouter_api_key", body.openrouter_api_key.strip())
+    if body.clear_email:
+        await db.delete_setting("email_provider")
+        await db.delete_setting("email_api_key")
+        await db.delete_setting("email_inbox_id")
+        await db.delete_setting("email_address")
+        await db.delete_setting("email_reply_mode")
+        await db.delete_setting("email_signature")
+    if body.email_api_key and body.email_api_key.strip():
+        await db.set_setting("email_api_key", body.email_api_key.strip())
+    if body.email_inbox_id and body.email_inbox_id.strip():
+        await db.set_setting("email_inbox_id", body.email_inbox_id.strip())
+    if body.email_reply_mode is not None:
+        mode = body.email_reply_mode.strip().lower()
+        if mode not in {"approve", "send"}:
+            raise HTTPException(400, "email_reply_mode must be approve or send")
+        await db.set_setting("email_reply_mode", mode)
+    if body.email_signature is not None:
+        await db.set_setting("email_signature", body.email_signature.strip())
     return await _snapshot(request)
 
 
@@ -306,6 +343,82 @@ async def test_provider(request: Request, body: TestBody) -> dict:
             {"ok": False, "error": f"Connection failed: {exc}", "provider": provider.id},
             status_code=400,
         )
+
+
+@router.get("/settings/email/inboxes")
+async def list_email_inboxes(request: Request) -> dict:
+    """List inboxes reachable by the configured Pidgeon API key."""
+    db = db_of(request)
+    api_key = await db.get_setting("email_api_key", "")
+    if not api_key:
+        return JSONResponse(
+            {"ok": False, "error": "No Pidgeon API key configured."}, status_code=400
+        )
+    client = PidgeonClient(api_key, "")
+    try:
+        inboxes = await client.list_inboxes()
+    except PidgeonError as exc:
+        return JSONResponse(
+            {"ok": False, "error": f"Could not list inboxes: {exc}"}, status_code=400
+        )
+    finally:
+        await client.close()
+    return {
+        "ok": True,
+        "inboxes": [
+            {
+                "id": i.id,
+                "address": i.address,
+                "kind": i.kind,
+                "access": i.access,
+                "domain": i.domain,
+                "display_name": i.display_name,
+                "hold_suspicious": i.hold_suspicious,
+                "status": i.status,
+            }
+            for i in inboxes
+        ],
+    }
+
+
+@router.post("/settings/email/test")
+async def test_email(request: Request) -> dict:
+    """Test the configured Pidgeon inbox by fetching it."""
+    db = db_of(request)
+    api_key = await db.get_setting("email_api_key", "")
+    inbox_id = await db.get_setting("email_inbox_id", "")
+    if not api_key or not inbox_id:
+        return JSONResponse(
+            {"ok": False, "error": "Email API key and inbox id are required."},
+            status_code=400,
+        )
+    client = PidgeonClient(api_key, inbox_id)
+    try:
+        inbox = await client.get_inbox()
+    except PidgeonError as exc:
+        return JSONResponse(
+            {"ok": False, "error": f"Could not reach inbox: {exc}"}, status_code=400
+        )
+    finally:
+        await client.close()
+
+    await db.set_setting("email_provider", "pidgeon")
+    await db.set_setting("email_address", inbox.address)
+
+    return {
+        "ok": True,
+        "provider": "pidgeon",
+        "inbox_id": inbox.id,
+        "address": inbox.address,
+        "kind": inbox.kind,
+        "access": inbox.access,
+        "hold_suspicious": inbox.hold_suspicious,
+        "detail": (
+            f"Reached inbox {inbox.address} ({inbox.kind}, {inbox.access} access). "
+            f"{'Suspicious mail is held.' if inbox.hold_suspicious else ''}"
+        ),
+    }
+
 
 @router.get("/models/custom")
 async def list_custom_models_endpoint(request: Request) -> list[dict]:

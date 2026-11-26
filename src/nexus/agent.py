@@ -353,8 +353,16 @@ async def run_turn(
         history = await build_context(db, chat_id, {assistant_message_id})
         user_notes = await db.list_notes()
         custom_instructions = await db.get_setting("custom_instructions", "")
+        email_api_key = await db.get_setting("email_api_key", "")
+        email_inbox_id = await db.get_setting("email_inbox_id", "")
+        email_configured = bool(email_api_key and email_inbox_id)
         messages: list[dict] = [
-            {"role": "system", "content": system_prompt(user_notes, custom_instructions)},
+            {
+                "role": "system",
+                "content": system_prompt(
+                    user_notes, custom_instructions, email_configured=email_configured
+                ),
+            },
             *history,
         ]
         tools = schemas()

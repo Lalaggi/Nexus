@@ -11,6 +11,7 @@ import {
   FileText,
   KeyRound,
   Loader2,
+  Mail,
   Plus,
   RefreshCw,
   Search,
@@ -49,6 +50,12 @@ export interface SettingsPatch {
   custom_model_id?: string;
   clear_nim?: boolean;
   clear_openrouter?: boolean;
+  // Email (Pidgeon).
+  email_api_key?: string;
+  email_inbox_id?: string;
+  email_reply_mode?: string;
+  email_signature?: string;
+  clear_email?: boolean;
 }
 
 export interface TestResult {
@@ -59,12 +66,13 @@ export interface TestResult {
   model_visible?: boolean;
 }
 
-type Category = 'provider' | 'personalisation' | 'stats' | 'app';
+type Category = 'provider' | 'personalisation' | 'stats' | 'integrations' | 'app';
 
 const CATEGORIES: Array<{ id: Category; label: string; icon: React.ElementType }> = [
   { id: 'provider', label: 'Provider', icon: KeyRound },
   { id: 'personalisation', label: 'Personalisation', icon: User },
   { id: 'stats', label: 'Stats', icon: BarChart3 },
+  { id: 'integrations', label: 'Integrations', icon: Mail },
 ];
 
 export default function SettingsDialog({
@@ -74,6 +82,7 @@ export default function SettingsDialog({
   onClose,
   onSave,
   onTest,
+  onTestEmail,
   onNotify,
   onSignOut,
 }: {
@@ -83,6 +92,7 @@ export default function SettingsDialog({
   onClose: () => void;
   onSave: (patch: SettingsPatch) => Promise<void>;
   onTest: (provider: string) => Promise<TestResult>;
+  onTestEmail: () => Promise<TestResult>;
   onNotify: (message: string) => void;
   onSignOut?: () => void;
 }) {
@@ -94,6 +104,13 @@ export default function SettingsDialog({
   const [customInstructions, setCustomInstructions] = useState('');
   const [clearNim, setClearNim] = useState(false);
   const [clearOpenrouter, setClearOpenrouter] = useState(false);
+  const [emailKey, setEmailKey] = useState('');
+  const [emailInboxId, setEmailInboxId] = useState('');
+  const [emailReplyMode, setEmailReplyMode] = useState('approve');
+  const [emailSignature, setEmailSignature] = useState('');
+  const [clearEmail, setClearEmail] = useState(false);
+  const [emailTest, setEmailTest] = useState<TestResult | null>(null);
+  const [testingEmail, setTestingEmail] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [test, setTest] = useState<TestResult | null>(null);
@@ -104,6 +121,7 @@ export default function SettingsDialog({
     provider: true,
     personalisation: false,
     stats: false,
+    integrations: false,
     app: false,
   });
 
@@ -125,6 +143,7 @@ export default function SettingsDialog({
     provider: useRef<HTMLDetailsElement>(null),
     personalisation: useRef<HTMLDetailsElement>(null),
     stats: useRef<HTMLDetailsElement>(null),
+    integrations: useRef<HTMLDetailsElement>(null),
     app: useRef<HTMLDetailsElement>(null),
   };
 
@@ -181,6 +200,12 @@ export default function SettingsDialog({
     setOpenrouterKey('');
     setClearNim(false);
     setClearOpenrouter(false);
+    setEmailKey('');
+    setEmailInboxId(settings.email.inbox_id);
+    setClearEmail(false);
+    setEmailReplyMode(settings.email.reply_mode || 'approve');
+    setEmailSignature(settings.email.signature);
+    setEmailTest(null);
     setTest(null);
     setCategory('provider');
     setCatalogModels(settings.models);
@@ -299,11 +324,19 @@ export default function SettingsDialog({
         custom_model_id: customModelId.trim() || undefined,
         clear_nim: clearNim,
         clear_openrouter: clearOpenrouter,
+        email_api_key: emailKey.trim() || undefined,
+        email_inbox_id: emailInboxId.trim() || undefined,
+        email_reply_mode: emailReplyMode,
+        email_signature: emailSignature.trim() || undefined,
+        clear_email: clearEmail,
       });
       setNimKey('');
       setOpenrouterKey('');
       setClearNim(false);
       setClearOpenrouter(false);
+      setEmailKey('');
+      setEmailInboxId('');
+      setClearEmail(false);
       onClose();
     } finally {
       setSaving(false);
@@ -319,6 +352,18 @@ export default function SettingsDialog({
       setTest({ ok: false, error: String(error) });
     } finally {
       setTesting(false);
+    }
+  };
+
+  const runTestEmail = async () => {
+    setTestingEmail(true);
+    setEmailTest(null);
+    try {
+      setEmailTest(await onTestEmail());
+    } catch (error) {
+      setEmailTest({ ok: false, error: String(error) });
+    } finally {
+      setTestingEmail(false);
     }
   };
 
@@ -639,6 +684,24 @@ export default function SettingsDialog({
                 {category === 'stats' && (
                   <StatsPanel settings={settings} sandbox={sandbox} searxngOk={searxngOk} />
                 )}
+                {category === 'integrations' && (
+                  <IntegrationsPanel
+                    settings={settings}
+                    emailKey={emailKey}
+                    setEmailKey={setEmailKey}
+                    emailInboxId={emailInboxId}
+                    setEmailInboxId={setEmailInboxId}
+                    emailReplyMode={emailReplyMode}
+                    setEmailReplyMode={setEmailReplyMode}
+                    emailSignature={emailSignature}
+                    setEmailSignature={setEmailSignature}
+                    clearEmail={clearEmail}
+                    setClearEmail={setClearEmail}
+                    runTestEmail={runTestEmail}
+                    testingEmail={testingEmail}
+                    emailTest={emailTest}
+                  />
+                )}
               </main>
             </>
           )}
@@ -654,6 +717,141 @@ export default function SettingsDialog({
         </footer>
       </div>
     </div>
+  );
+}
+
+function IntegrationsPanel({
+  settings,
+  emailKey,
+  setEmailKey,
+  emailInboxId,
+  setEmailInboxId,
+  emailReplyMode,
+  setEmailReplyMode,
+  emailSignature,
+  setEmailSignature,
+  clearEmail,
+  setClearEmail,
+  runTestEmail,
+  testingEmail,
+  emailTest,
+}: {
+  settings: SettingsSnapshot;
+  emailKey: string;
+  setEmailKey: (value: string) => void;
+  emailInboxId: string;
+  setEmailInboxId: (value: string) => void;
+  emailReplyMode: string;
+  setEmailReplyMode: (value: string) => void;
+  emailSignature: string;
+  setEmailSignature: (value: string) => void;
+  clearEmail: boolean;
+  setClearEmail: (value: boolean) => void;
+  runTestEmail: () => void;
+  testingEmail: boolean;
+  emailTest: TestResult | null;
+}) {
+  const configured = settings.email.configured;
+  const address = settings.email.address || '(not set)';
+  const keyHint = settings.email.key_hint ? `saved ${settings.email.key_hint}` : '';
+  return (
+    <section className="settings-section integrations-section">
+      <div className="section-title">
+        <Mail size={17} />
+        <h3>Email (Pidgeon)</h3>
+      </div>
+      <p className="section-note">
+        Nexus can read mail from its inbox and reply to existing threads. It cannot start a new
+        thread or write to an arbitrary address. Replies wait for your approval in Pidgeon before
+        anything is sent. Credentials are stored encrypted in the database.
+      </p>
+      <label className="field">
+        <span className="field-label">
+          Pidgeon API key
+          {configured && !clearEmail && <em>{keyHint}</em>}
+        </span>
+        <input
+          type="password"
+          value={emailKey}
+          onChange={(event) => {
+            setEmailKey(event.target.value);
+            if (event.target.value) setClearEmail(false);
+          }}
+          placeholder={configured ? 'Paste a new key to replace' : 'pgn_…'}
+          autoComplete="off"
+          spellCheck={false}
+        />
+        <span className="field-foot">
+          {configured && !clearEmail && (
+            <button
+              type="button"
+              className={clearEmail ? 'danger' : ''}
+              onClick={() => setClearEmail(!clearEmail)}
+            >
+              {clearEmail ? 'Will be removed' : 'Remove'}
+            </button>
+          )}
+        </span>
+      </label>
+      <label className="field">
+        <span className="field-label">Inbox ID</span>
+        <input
+          type="text"
+          value={emailInboxId}
+          onChange={(event) => setEmailInboxId(event.target.value)}
+          placeholder="5a1b2c3d-…"
+          autoComplete="off"
+          spellCheck={false}
+        />
+        <span className="field-foot">
+          Find the inbox ID on your Pidgeon inboxes page (or after Test connection).
+        </span>
+      </label>
+      <label className="field">
+        <span className="field-label">Default reply mode</span>
+        <select
+          value={emailReplyMode}
+          onChange={(event) => setEmailReplyMode(event.target.value)}
+        >
+          <option value="approve">Approve — drafts wait for your approval in Pidgeon</option>
+          <option value="send">Send — reply directly (needs a send-level key)</option>
+        </select>
+      </label>
+      <label className="field">
+        <span className="field-label">Reply signature</span>
+        <input
+          type="text"
+          value={emailSignature}
+          onChange={(event) => setEmailSignature(event.target.value)}
+          placeholder="— Nexus, an AI assistant"
+          autoComplete="off"
+        />
+      </label>
+      <div className="test-row">
+        <button
+          type="button"
+          className="btn-tonal"
+          onClick={runTestEmail}
+          disabled={testingEmail || !emailKey || !emailInboxId}
+        >
+          {testingEmail ? <Loader2 size={15} className="spin" /> : <KeyRound size={15} />}
+          Test connection
+        </button>
+        {emailTest && (
+          <span className={`test-result ${emailTest.ok ? 'ok' : 'bad'}`}>
+            {emailTest.ok ? <Check size={14} /> : <ShieldAlert size={14} />}
+            {emailTest.ok ? emailTest.detail : emailTest.error}
+          </span>
+        )}
+      </div>
+      {configured && address !== '(not set)' && (
+        <div className="test-row">
+          <span className="field-foot">
+            Configured inbox: <b>{address}</b> ({settings.email.reply_mode} mode)
+          </span>
+        </div>
+      )}
+    </section>
   );
 }
 

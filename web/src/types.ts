@@ -183,6 +183,15 @@ export interface SettingsSnapshot {
   paths: { uploads: string; outputs: string; data: string };
   searxng_url: string;
   auth_required: boolean;
+  email: {
+    configured: boolean;
+    provider: string;
+    inbox_id: string;
+    address: string;
+    reply_mode: string;
+    key_hint: string;
+    signature: string;
+  };
 }
 
 export interface CustomModel {

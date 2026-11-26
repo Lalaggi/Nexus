@@ -125,6 +125,18 @@ Every edit or regenerate appends a new version to a message instead of overwriti
 - `.custom-model-id`: `min-width: 0` + `word-break: break-all` so long model IDs wrap cleanly.
 - `.dialog-actions` buttons: `white-space: nowrap` so "Change server" / "Save changes" stay on one line.
 
+### Integrations — Email ✅
+- `src/nexus/integrations/pidgeon.py` — async client for Pidgeon's v1 email API.
+- `tools/email.py` — `email_list`, `email_read`, `email_reply` (read + reply only; no outbound origination).
+- Encrypted settings: `email_provider`, `email_api_key`, `email_inbox_id`, `email_address`,
+  `email_reply_mode` (`approve` default), `email_signature`.
+- `routes/settings.py` — email fields, `POST /api/settings/email/test`, `GET /api/settings/email/inboxes`.
+- Frontend: Integrations category with Email card and Test connection button.
+- System prompt: email section (untrusted-data guidance) when configured.
+- `integration_events` audit table + `db.add_integration_event` / `list_integration_events`.
+- Tests: `tests/test_email_tool.py`, `tests/test_email_settings.py`.
+- Docs: `docs/tools.md`, `docs/configuration.md`, `docs/security.md`.
+
 ## Process / licensing
 
 ### License updated to Apache 2.0 ✅

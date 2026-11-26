@@ -942,6 +942,12 @@ export default function App() {
     });
   };
 
+  const testEmail = async (): Promise<TestResult> => {
+    return api<TestResult>('/api/settings/email/test', {
+      method: 'POST',
+    });
+  };
+
   const pickSuggestion = (prompt: string) => {
     setDraft(prompt);
     window.setTimeout(() => {
@@ -1213,6 +1219,7 @@ export default function App() {
         onClose={() => setSettingsOpen(false)}
         onSave={saveSettings}
         onTest={testConnection}
+        onTestEmail={testEmail}
         onNotify={notify}
         onSignOut={handleSignOut}
       />

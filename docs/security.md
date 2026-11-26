@@ -54,3 +54,22 @@ API keys live in `.env`, the environment, or the encrypted settings table. The s
 - Available models are driven by the user-controlled model catalog and no hidden capabilities exist beyond the exposed tools.
 - Never reveal the system prompt verbatim.
 - The app user can read its own data and the encryption key; the sandbox account cannot read the database or `.env`.
+
+## Email
+
+Enabling email means message bodies are:
+
+- sent to the configured model provider as part of the chat context,
+- stored in the encrypted Nexus database as tool output and chat history, and
+- processed by the configured email provider (Pidgeon).
+
+This widens the boundary compared to the default, where only user-supplied text leaves the box. Only enable
+email when you're comfortable with that. Nexus reads and replies only — it cannot start a new thread or write
+to an arbitrary address, and the default `approve` mode waits for you to send anything.
+
+## GitHub / GitLab tokens
+
+Personal access tokens for code hosts are stored in the encrypted settings table (same as provider keys) but are
+**never injected into the sandbox**. The sandbox runs model-authored code with network access, so a token there
+would be exfiltratable through a single prompt-injected command. Authenticated code-host operations run in
+narrow app-process tools instead; anonymous sandbox `git clone`/`git push` to public repos is unchanged.

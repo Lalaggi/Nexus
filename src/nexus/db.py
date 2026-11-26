@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import re
 import secrets
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -133,6 +134,17 @@ CREATE TABLE IF NOT EXISTS model_catalog (
 );
 CREATE INDEX IF NOT EXISTS idx_model_catalog_provider ON model_catalog(provider);
 CREATE INDEX IF NOT EXISTS idx_model_catalog_enabled ON model_catalog(enabled);
+
+CREATE TABLE IF NOT EXISTS integration_events (
+    id TEXT PRIMARY KEY,
+    integration TEXT NOT NULL,
+    action TEXT NOT NULL,
+    chat_id TEXT,
+    target TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_integration_events_created ON integration_events(created_at);
 """
 
 
@@ -930,6 +942,51 @@ class Database:
     async def all_settings(self) -> dict[str, str]:
         rows = await self._fetchall("SELECT key, value FROM settings")
         return {row["key"]: self._decrypt(row["value"]) for row in rows}
+
+    # ---------------------------------------------------------- integration audit
+    async def add_integration_event(
+        self,
+        integration: str,
+        action: str,
+        target: str = "",
+        detail: str = "",
+        chat_id: str | None = None,
+    ) -> None:
+        await self.conn.execute(
+            """INSERT INTO integration_events
+               (id, integration, action, chat_id, target, detail, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (
+                uuid.uuid4().hex,
+                integration,
+                action,
+                chat_id,
+                target,
+                self._encrypt(detail),
+                now(),
+            ),
+        )
+        await self.conn.commit()
+
+    async def list_integration_events(
+        self, integration: str | None = None, limit: int = 50
+    ) -> list[dict]:
+        if integration is not None:
+            rows = await self._fetchall(
+                """SELECT * FROM integration_events
+                   WHERE integration = ?
+                   ORDER BY created_at DESC LIMIT ?""",
+                (integration, limit),
+            )
+        else:
+            rows = await self._fetchall(
+                """SELECT * FROM integration_events
+                   ORDER BY created_at DESC LIMIT ?""",
+                (limit,),
+            )
+        for row in rows:
+            row["detail"] = self._decrypt(row.get("detail", ""))
+        return rows
 
     # ---------------------------------------------------------------- user notes
     async def list_notes(self) -> list[dict]:

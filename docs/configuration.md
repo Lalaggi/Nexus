@@ -98,3 +98,22 @@ Images and PDF pages opened with `read_file` are sent to vision-capable models a
 |----------|---------|-------|
 | `ASSISTANT_USER_NAME` | `Ellie` | Name used in the system prompt |
 | `ASSISTANT_ASSISTANT_NAME` | `Nexus` | Assistant name used in the system prompt |
+
+## Integrations — Email
+
+Nexus can read mail from its own inbox and reply to existing threads. Credentials are stored
+encrypted in the database (never in `.env`) and are managed through **Settings → Integrations → Email**.
+
+| Setting | Notes |
+|---------|-------|
+| Email API key | Pidgeon API key for Nexus's inbox. Write-only in the UI; only a hint is shown back. |
+| Inbox ID | The Pidgeon inbox UUID (e.g. `nexusassistant@email.lalaggi.xyz`). |
+| Reply mode | `approve` (default): replies wait for your approval in Pidgeon before sending. `send`: replies directly (needs a send-level key). |
+| Reply signature | Optional text appended to replies. |
+
+Email is **read and reply only**: Nexus cannot start a new thread or write to an arbitrary address. The
+recipient is always derived from the inbound message being answered. Bodies are read through Pidgeon's
+firewall-cleaned output, and suspicious messages are flagged.
+
+These values live in the encrypted `settings` table in `nexus.db` (at-rest Fernet encryption), are shared
+across all chats, and are never committed because `data/` and `*.db` are gitignored.

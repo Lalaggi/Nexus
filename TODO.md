@@ -79,6 +79,33 @@ Items are grouped roughly in suggested implementation order (lowest risk first),
 
 **Plan:** Add `ruff` (lint + format) and `mypy` to `pyproject.toml` dev dependencies. Add `ruff check`, `ruff format --check`, and `mypy` as CI steps.
 
+## Integrations — agent identity
+
+Full design: `AGENT_IDENTITY_PLAN.md`. First slice is email; code hosts follow.
+
+### 8. Email inbox (Pidgeon) — implemented (backend + frontend + tests)
+**Goal:** Nexus reads and replies to mail as itself, without being able to start a new thread or choose an
+arbitrary recipient.
+
+**Done:**
+- Encrypted settings: `email_provider`, `email_api_key`, `email_inbox_id`, `email_address`,
+  `email_reply_mode` (`approve` default), `email_signature`.
+- `src/nexus/integrations/pidgeon.py` — async `httpx` client for Pidgeon's v1 API.
+- `tools/email.py` — `email_list`, `email_read`, `email_reply`; registered in `tools/base.py`.
+- `routes/settings.py` — email fields in `SettingsBody`/`_snapshot`, `POST /api/settings/email/test`,
+  `GET /api/settings/email/inboxes`.
+- `prompt.py` / `agent.py` — email section in the system prompt when configured.
+- Frontend: `SettingsSnapshot.email`, Integrations category with an Email card and Test button in
+  `SettingsDialog.tsx`, wired in `App.tsx`.
+- Tests: `tests/test_email_tool.py`, `tests/test_email_settings.py` (all passing).
+- Docs: `docs/tools.md`, `docs/configuration.md`, `docs/security.md`.
+
+**Remaining:** live connection test against your Pidgeon inbox (nexusassistant@email.lalaggi.xyz,
+approve mode). You have the account and key; run Nexus and test the connection in Settings.
+
+### 9. GitHub / GitLab contributions
+(planned, not started — see `AGENT_IDENTITY_PLAN.md`)
+
 ## Notes
 
 - `CLEANUP_PLAN.md` item 6 (add public `db.get_message()`) and item 7 (move `import re` to top of `tools/notes.py`) are already done in the current code.

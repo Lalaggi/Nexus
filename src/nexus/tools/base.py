@@ -115,4 +115,4 @@ async def execute(name: str, raw_args: str | dict, ctx: ToolContext) -> ToolResu
 
 
 def load_builtin_tools() -> None:
-    from . import files, notes, sandbox, search, tasks, webfetch  # noqa: F401
+    from . import email, files, notes, sandbox, search, tasks, webfetch  # noqa: F401
