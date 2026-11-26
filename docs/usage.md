@@ -30,6 +30,7 @@ The model chooses which tools to call. Each tool returns structured output that 
 | `web_search` | Live web search through a local SearXNG instance. Returns titles, URLs, snippets, and engines. |
 | `web_fetch` | Read a public page as Markdown. Only public http(s) URLs; blocks private/loopback/link-local addresses (DNS-rebinding safe). |
 | `write_file` | Create or overwrite a UTF-8 file in this chat's outputs folder. Returns a `file://` markdown link. |
+| `edit_file` | Replace exact `old_string` with `new_string` inside an existing file in outputs or `/workspace`. Preserves line endings; uploads are read-only. |
 | `read_file` | Read a text file from outputs, uploads, or workspace. Images and PDFs are rendered as native visual content; PDFs also return their text layer. |
 | `list_files` | List this chat's uploads (read-only), outputs (writable), and workspace scratch files. |
 | `sandbox` | Run a shell command in an isolated Linux container (Python, git, curl, Node, compiler). |

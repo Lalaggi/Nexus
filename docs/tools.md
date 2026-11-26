@@ -83,6 +83,27 @@ List this chat's uploaded files, user-visible outputs, and workspace scratch fil
 - Returns uploads (read-only), outputs (writable, clickable), and workspace scratch files (text-only listing).
 - Workspace files are not user-visible.
 
+## Edit file — `edit_file`
+
+Edit the contents of a file by finding and replacing exact text. This is a precise alternative to `write_file` when only part of an existing file needs to change. It never mangles files with line-based insertions or `sed`: `old_string` must match exactly once (including whitespace and indentation), existing LF/CRLF line endings are preserved, and a failed match returns a hint pointing at the closest lines in the file.
+
+**Parameters**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `path` | string | yes | File to edit. A bare filename is looked up in outputs, uploads, then workspace. Paths like `/mnt/outputs/report.md` and `/workspace/script.py` also work. Uploads are read-only; edit files in outputs or `/workspace`. |
+| `old_string` | string | yes | Exact text to find and replace. Must match exactly once, including whitespace and indentation, unless `replace_all` is true. |
+| `new_string` | string | yes | Text to replace `old_string` with. Must differ from `old_string`. |
+| `replace_all` | boolean | no | Whether to replace every occurrence of `old_string`. When false, `old_string` must match exactly once. Defaults to false. |
+
+**Behavior**
+
+- Write line breaks as `\n`; preserve the exact indentation (tabs or spaces) and omit any line-number prefix.
+- The file's existing LF/CRLF line endings are matched and preserved unless `old_string` and `new_string` differ only in `\r`, which changes the line endings themselves.
+- `old_string` must identify a unique location. Multiple matches fail unless `replace_all` is true.
+- Returns a `file://` markdown link the model should give the user.
+- Edits are allowed only in the outputs and workspace folders; uploads are read-only.
+
 ## Sandbox — `sandbox`
 
 Run a shell command in an isolated Linux container.
