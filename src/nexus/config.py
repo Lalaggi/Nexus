@@ -32,6 +32,19 @@ class Config(BaseSettings):
     sandbox_timeout: int = 90
     sandbox_account: str = "sandbox"
     sandbox_podman_wrapper: str = "/usr/local/bin/nexus-sandbox-podman"
+    # Graph driver for the sandbox's dedicated podman storage. The host's
+    # default storage uses the overlay driver, which hangs in environments
+    # where unprivileged overlay mounts are blocked (inaccessible overlay
+    # layers from an interrupted build make every podman command block).
+    # vfs works everywhere and is safe for a disposable sandbox, at the cost
+    # of slower image builds and larger disk usage.
+    sandbox_storage_driver: str = "vfs"
+    # Dedicated storage root for the sandbox's podman storage. Separate from
+    # the host's default ~/.local/share/containers/storage so the sandbox
+    # never touches (and is never blocked by) the host's storage.
+    sandbox_storage_root: str = "~/.local/share/nexus-containers/storage"
+    # Dedicated run root for the sandbox's podman containers.
+    sandbox_storage_run_root: str | None = None
     sandbox_network: bool = True
     sandbox_dns: str = "1.1.1.1,9.9.9.9"
     sandbox_block_private_ips: bool = True
