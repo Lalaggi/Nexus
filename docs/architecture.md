@@ -45,7 +45,7 @@ Nexus is a single FastAPI process serving a React UI. This document describes th
 | `routes/notes.py` | User notes CRUD |
 | `routes/settings.py` | Settings, health, auth, model catalog, custom models |
 | `tools/base.py` | Tool registry, `Tool`, `ToolContext`, `ToolResult` |
-| `tools/files.py` | `write_file`, `read_file`, `list_files` |
+| `tools/files.py` | `write_file`, `read_file`, `list_files`, `edit_file` |
 | `tools/sandbox.py` | Isolated Podman container execution |
 | `tools/search.py` | SearXNG web search |
 | `tools/tasks.py` | Goal/task tools |

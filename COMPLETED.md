@@ -31,6 +31,15 @@ Every edit or regenerate appends a new version to a message instead of overwriti
 - Text-only models fall back to extracted text; `read_file` never converts via Python/OCR/pdftotext just to read.
 - `media.py` is a pure on-demand converter — nothing rendered is written to disk.
 
+### Edit file tool (`edit_file`) ✅
+- `src/nexus/tools/edit.py` ports the anomalyco/opencode `edit` tool: exact `old_string` → `new_string` replacement inside files in the chat's outputs and workspace folders.
+- `old_string` must match exactly once (whitespace and indentation included) unless `replace_all` is true; multiple matches fail unless `replace_all` is set.
+- Existing LF/CRLF line endings are preserved; strings differing only in `\r` change line endings themselves.
+- A missed match returns a hint pointing at the closest lines in the file so the next attempt can succeed.
+- Uploads are read-only; path traversal and binary files are rejected.
+- Registered via `tools/base.py` `load_builtin_tools`; documented in `docs/tools.md` and `docs/usage.md`.
+- Tests: `tests/test_edit_file_tool.py` (13 tests).
+
 ### Custom models, notes management ✅
 - Custom models (not in the curated registry) route through OpenRouter with the user's model ID.
 - `custom_models` table; `/api/models/custom` CRUD endpoints.
