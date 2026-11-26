@@ -27,10 +27,13 @@ PARAMETERS = {
         "command": {
             "type": "string",
             "description": (
-                "Shell command to run in the sandbox. It has Python, git, curl, Node, a "
-                "compiler, and common CLI tools. Working directory is /workspace, which "
-                "persists for this conversation. Uploads are read-only at /mnt/useruploads; "
-                "write anything the user should see to /mnt/outputs."
+                "Shell command to run in the sandbox. It has Python, git, curl, Node, gh, "
+                "glab, a compiler, and common CLI tools. Working directory is /workspace, "
+                "which persists for this conversation. Uploads are read-only at "
+                "/mnt/useruploads; write anything the user should see to /mnt/outputs. "
+                "GITHUB_TOKEN / GH_TOKEN and GITLAB_TOKEN are injected as environment "
+                "variables when configured in Settings, so gh/glab/git can authenticate "
+                "to public OpenSource repositories without an interactive auth step."
             ),
         },
         "timeout": {
@@ -354,6 +357,22 @@ async def run_sandbox(ctx: ToolContext, args: dict) -> ToolResult:
     else:
         network_args.append("--network=none")
 
+    # Inject fine-grained PATs from the encrypted settings table as container
+    # environment variables. They are never written to the mounted workspace or
+    # any other volume, and never logged.
+    #
+    # GITHUB_TOKEN / GITLAB_TOKEN are used by git over HTTPS. GH_TOKEN is the
+    # variable the gh CLI honors for authentication, so we set it too so the
+    # agent can run `gh pr create`, `gh issue create`, etc. without an
+    # interactive `gh auth login`. glab honors GITLAB_TOKEN directly.
+    extra_env: list[str] = []
+    github_pat = await ctx.db.get_setting("github_pat", "")
+    if github_pat:
+        extra_env += ["-e", f"GITHUB_TOKEN={github_pat}", "-e", f"GH_TOKEN={github_pat}"]
+    gitlab_pat = await ctx.db.get_setting("gitlab_pat", "")
+    if gitlab_pat:
+        extra_env += ["-e", f"GITLAB_TOKEN={gitlab_pat}"]
+
     command = [
         *podman,
         "run",
@@ -388,6 +407,7 @@ async def run_sandbox(ctx: ToolContext, args: dict) -> ToolResult:
         f"type=bind,src={outputs},dst=/mnt/outputs,rw,bind-propagation=rprivate",
         "-w",
         "/workspace",
+        *extra_env,
         "-e",
         "HOME=/tmp",
         "-e",

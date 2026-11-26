@@ -31,10 +31,17 @@ class SettingsBody(BaseModel):
     temperature: float | None = Field(default=None, ge=0, le=1.5)
     nim_api_key: str | None = None
     openrouter_api_key: str | None = None
+    # Fine-grained personal access tokens for public OpenSource repositories.
+    # Stored encrypted in the settings table and injected into the sandbox as
+    # GITHUB_TOKEN / GITLAB_TOKEN. Never echoed back in full.
+    github_pat: str | None = None
+    gitlab_pat: str | None = None
     custom_instructions: str | None = None
     custom_model_id: str | None = None
     clear_nim: bool = False
     clear_openrouter: bool = False
+    clear_github: bool = False
+    clear_gitlab: bool = False
     # Email (Pidgeon). email_api_key is write-only: never echoed back.
     email_api_key: str | None = None
     email_inbox_id: str | None = None
@@ -153,6 +160,8 @@ def _login_blocked(ip: str) -> bool:
 async def _snapshot(request: Request) -> dict:
     db = db_of(request)
     keys = await api_keys(db)
+    github_pat = await db.get_setting("github_pat", "")
+    gitlab_pat = await db.get_setting("gitlab_pat", "")
     provider = await preferred_provider(db)
     user_name = await db.get_setting("user_name", CONFIG.user_name)
     temperature = float(await db.get_setting("temperature", str(CONFIG.temperature)))
@@ -211,6 +220,8 @@ async def _snapshot(request: Request) -> dict:
                 "set": bool(keys.get("openrouter")),
                 "hint": _hint(keys.get("openrouter", "")),
             },
+            "github": {"set": bool(github_pat), "hint": _hint(github_pat)},
+            "gitlab": {"set": bool(gitlab_pat), "hint": _hint(gitlab_pat)},
         },
         "email": {
             "configured": bool(
@@ -271,6 +282,14 @@ async def put_settings(request: Request, body: SettingsBody) -> dict:
         await db.set_setting("nim_api_key", body.nim_api_key.strip())
     if body.openrouter_api_key and body.openrouter_api_key.strip():
         await db.set_setting("openrouter_api_key", body.openrouter_api_key.strip())
+    if body.clear_github:
+        await db.delete_setting("github_pat")
+    if body.clear_gitlab:
+        await db.delete_setting("gitlab_pat")
+    if body.github_pat and body.github_pat.strip():
+        await db.set_setting("github_pat", body.github_pat.strip())
+    if body.gitlab_pat and body.gitlab_pat.strip():
+        await db.set_setting("gitlab_pat", body.gitlab_pat.strip())
     if body.clear_email:
         await db.delete_setting("email_provider")
         await db.delete_setting("email_api_key")

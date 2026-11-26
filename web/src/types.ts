@@ -172,6 +172,8 @@ export interface SettingsSnapshot {
   keys: {
     nim: { set: boolean; hint: string };
     openrouter: { set: boolean; hint: string };
+    github: { set: boolean; hint: string };
+    gitlab: { set: boolean; hint: string };
   };
   user_name: string;
   assistant_name: string;
