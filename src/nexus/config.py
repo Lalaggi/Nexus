@@ -54,6 +54,9 @@ class Config(BaseSettings):
     vision_max_images_per_turn: int = 8
     user_name: str = "Ellie"
     assistant_name: str = "Nexus"
+    assistant_email: str = ""
+    gitlab_account: str = ""
+    github_account: str = ""
     password: str = ""
     cookie_secure: bool = False
     # Comma-separated origins allowed to call the API from a packaged app.

@@ -98,6 +98,9 @@ Images and PDF pages opened with `read_file` are sent to vision-capable models a
 |----------|---------|-------|
 | `ASSISTANT_USER_NAME` | `Ellie` | Name used in the system prompt |
 | `ASSISTANT_ASSISTANT_NAME` | `Nexus` | Assistant name used in the system prompt |
+| `ASSISTANT_ASSISTANT_EMAIL` | blank | Assistant's email address, shown in the Email system-prompt section when set |
+| `ASSISTANT_GITLAB_ACCOUNT` | blank | GitLab account name, shown in the Identity system-prompt section when set |
+| `ASSISTANT_GITHUB_ACCOUNT` | blank | GitHub account name, shown in the Identity system-prompt section when set |
 
 ## Integrations — Email
 

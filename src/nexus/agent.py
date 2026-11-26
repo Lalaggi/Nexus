@@ -360,7 +360,12 @@ async def run_turn(
             {
                 "role": "system",
                 "content": system_prompt(
-                    user_notes, custom_instructions, email_configured=email_configured
+                    user_notes,
+                    custom_instructions,
+                    email_configured=email_configured,
+                    assistant_email=CONFIG.assistant_email,
+                    gitlab_account=CONFIG.gitlab_account,
+                    github_account=CONFIG.github_account,
                 ),
             },
             *history,
