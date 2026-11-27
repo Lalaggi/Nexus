@@ -85,7 +85,7 @@ The sandbox is currently unavailable. Do not pretend code ran.
             "- `email_read`: read a thread's messages.\n"
             "- `email_reply`: reply to an existing inbound message only. You cannot pick a new "
             "recipient or start a new thread; the recipient is derived from the message answered.\n"
-            "Replies wait for approval in Pidgeon before anything is sent.\n\n"
+            "Replies wait for approval in Zurchin before anything is sent.\n\n"
         )
 
     identity_section = ""

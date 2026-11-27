@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 
 from ..config import CONFIG
 from ..db import Database
-from ..integrations.pidgeon import PidgeonClient, PidgeonError
+from ..integrations.zurchin import ZurchinClient, ZurchinError
 from ..providers import api_keys, preferred_provider, resolve_provider
 from ..tools.sandbox import sandbox_status
 
@@ -42,7 +42,7 @@ class SettingsBody(BaseModel):
     clear_openrouter: bool = False
     clear_github: bool = False
     clear_gitlab: bool = False
-    # Email (Pidgeon). email_api_key is write-only: never echoed back.
+    # Email (Zurchin). email_api_key is write-only: never echoed back.
     email_api_key: str | None = None
     email_inbox_id: str | None = None
     email_reply_mode: str | None = None
@@ -228,7 +228,7 @@ async def _snapshot(request: Request) -> dict:
                 await db.get_setting("email_api_key", "")
                 and await db.get_setting("email_inbox_id", "")
             ),
-            "provider": await db.get_setting("email_provider", "pidgeon"),
+            "provider": await db.get_setting("email_provider", "zurchin"),
             "inbox_id": await db.get_setting("email_inbox_id", ""),
             "address": await db.get_setting("email_address", ""),
             "reply_mode": await db.get_setting("email_reply_mode", "approve"),
@@ -366,17 +366,17 @@ async def test_provider(request: Request, body: TestBody) -> dict:
 
 @router.get("/settings/email/inboxes")
 async def list_email_inboxes(request: Request) -> dict:
-    """List inboxes reachable by the configured Pidgeon API key."""
+    """List inboxes reachable by the configured Zurchin API key."""
     db = db_of(request)
     api_key = await db.get_setting("email_api_key", "")
     if not api_key:
         return JSONResponse(
-            {"ok": False, "error": "No Pidgeon API key configured."}, status_code=400
+            {"ok": False, "error": "No Zurchin API key configured."}, status_code=400
         )
-    client = PidgeonClient(api_key, "")
+    client = ZurchinClient(api_key, "")
     try:
         inboxes = await client.list_inboxes()
-    except PidgeonError as exc:
+    except ZurchinError as exc:
         return JSONResponse(
             {"ok": False, "error": f"Could not list inboxes: {exc}"}, status_code=400
         )
@@ -402,7 +402,7 @@ async def list_email_inboxes(request: Request) -> dict:
 
 @router.post("/settings/email/test")
 async def test_email(request: Request) -> dict:
-    """Test the configured Pidgeon inbox by fetching it."""
+    """Test the configured Zurchin inbox by fetching it."""
     db = db_of(request)
     api_key = await db.get_setting("email_api_key", "")
     inbox_id = await db.get_setting("email_inbox_id", "")
@@ -411,22 +411,22 @@ async def test_email(request: Request) -> dict:
             {"ok": False, "error": "Email API key and inbox id are required."},
             status_code=400,
         )
-    client = PidgeonClient(api_key, inbox_id)
+    client = ZurchinClient(api_key, inbox_id)
     try:
         inbox = await client.get_inbox()
-    except PidgeonError as exc:
+    except ZurchinError as exc:
         return JSONResponse(
             {"ok": False, "error": f"Could not reach inbox: {exc}"}, status_code=400
         )
     finally:
         await client.close()
 
-    await db.set_setting("email_provider", "pidgeon")
+    await db.set_setting("email_provider", "zurchin")
     await db.set_setting("email_address", inbox.address)
 
     return {
         "ok": True,
-        "provider": "pidgeon",
+        "provider": "zurchin",
         "inbox_id": inbox.id,
         "address": inbox.address,
         "kind": inbox.kind,

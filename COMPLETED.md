@@ -135,7 +135,7 @@ Every edit or regenerate appends a new version to a message instead of overwriti
 - `.dialog-actions` buttons: `white-space: nowrap` so "Change server" / "Save changes" stay on one line.
 
 ### Integrations — Email ✅
-- `src/nexus/integrations/pidgeon.py` — async client for Pidgeon's v1 email API.
+- `src/nexus/integrations/zurchin.py` — async client for Zurchin's v1 email API.
 - `tools/email.py` — `email_list`, `email_read`, `email_reply` (read + reply only; no outbound origination).
 - Encrypted settings: `email_provider`, `email_api_key`, `email_inbox_id`, `email_address`,
   `email_reply_mode` (`approve` default), `email_signature`.

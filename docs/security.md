@@ -61,7 +61,7 @@ Enabling email means message bodies are:
 
 - sent to the configured model provider as part of the chat context,
 - stored in the encrypted Nexus database as tool output and chat history, and
-- processed by the configured email provider (Pidgeon).
+- processed by the configured email provider (Zurchin).
 
 This widens the boundary compared to the default, where only user-supplied text leaves the box. Only enable
 email when you're comfortable with that. Nexus reads and replies only — it cannot start a new thread or write
