@@ -1,6 +1,6 @@
-"""Async client for Pidgeon's email API.
+"""Async client for Zurchin's email API.
 
-Pidgeon gives each inbox a scoped API key. Keys carry an access level
+Zurchin gives each inbox a scoped API key. Keys carry an access level
 (`read`, `draft`, `send`) that bounds what Nexus can do with that inbox:
 
 * `read` — list and read mail only.
@@ -10,7 +10,7 @@ Pidgeon gives each inbox a scoped API key. Keys carry an access level
 None of these lets Nexus originate an outbound thread to an arbitrary address.
 That containment is enforced here *and* in `tools/email.py`.
 
-Docs: https://pidgeon.ai/docs/email.md and https://pidgeon.ai/docs/sending.md
+Docs: https://zurchin.com/docs/email.md and https://zurchin.com/docs/sending.md
 """
 
 from __future__ import annotations
@@ -24,15 +24,15 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
-BASE_URL = "https://pidgeon.ai/v1"
+BASE_URL = "https://zurchin.com/v1"
 
 
-class PidgeonError(Exception):
-    """Raised when the Pidgeon API returns an error.
+class ZurchinError(Exception):
+    """Raised when the Zurchin API returns an error.
 
     Attributes:
         status: HTTP status code.
-        code: Pidgeon ``error.code`` when present.
+        code: Zurchin ``error.code`` when present.
         message: Human-readable description.
     """
 
@@ -49,7 +49,7 @@ class PidgeonError(Exception):
 
 
 @dataclass
-class PidgeonInbox:
+class ZurchinInbox:
     id: str
     address: str
     kind: str
@@ -62,7 +62,7 @@ class PidgeonInbox:
 
 
 @dataclass
-class PidgeonMessage:
+class ZurchinMessage:
     id: str
     thread_id: str
     inbox_id: str
@@ -85,7 +85,7 @@ class PidgeonMessage:
 
 
 @dataclass
-class PidgeonThread:
+class ZurchinThread:
     id: str
     subject: str | None
     folder: str
@@ -96,7 +96,7 @@ class PidgeonThread:
     unread_count: int
     last_message_at: str | None
     created_at: str | None
-    messages: list[PidgeonMessage] = field(default_factory=list)
+    messages: list[ZurchinMessage] = field(default_factory=list)
 
 
 @dataclass
@@ -113,8 +113,8 @@ class SendResult:
     status: str  # "sent" | "held" (flagged account)
 
 
-class PidgeonClient:
-    """Thin async wrapper around Pidgeon's v1 email API."""
+class ZurchinClient:
+    """Thin async wrapper around Zurchin's v1 email API."""
 
     def __init__(
         self,
@@ -157,9 +157,9 @@ class PidgeonClient:
                 method, path, json=json, params=params, headers=headers or None
             )
         except httpx.TimeoutException as exc:
-            raise PidgeonError(504, "timeout", f"Pidgeon request timed out: {exc}") from exc
+            raise ZurchinError(504, "timeout", f"Zurchin request timed out: {exc}") from exc
         except httpx.HTTPError as exc:
-            raise PidgeonError(502, "unavailable", f"Pidgeon request failed: {exc}") from exc
+            raise ZurchinError(502, "unavailable", f"Zurchin request failed: {exc}") from exc
 
         if response.status_code >= 400:
             code: str | None = None
@@ -175,7 +175,7 @@ class PidgeonClient:
                         message = str(body)
             except (ValueError, TypeError):
                 pass
-            raise PidgeonError(response.status_code, code, message)
+            raise ZurchinError(response.status_code, code, message)
 
         if response.status_code in (204, 205) or not response.content:
             return {}
@@ -185,17 +185,17 @@ class PidgeonClient:
             return {}
 
     # ---------------------------------------------------------------- inboxes
-    async def list_inboxes(self) -> list[PidgeonInbox]:
+    async def list_inboxes(self) -> list[ZurchinInbox]:
         data = await self._request("GET", "/email/inboxes")
         return [self._inbox_from_payload(row) for row in data.get("data", [])]
 
-    async def get_inbox(self) -> PidgeonInbox:
+    async def get_inbox(self) -> ZurchinInbox:
         data = await self._request("GET", f"/email/inboxes/{self.inbox_id}")
         return self._inbox_from_payload(data)
 
     @staticmethod
-    def _inbox_from_payload(row: dict[str, Any]) -> PidgeonInbox:
-        return PidgeonInbox(
+    def _inbox_from_payload(row: dict[str, Any]) -> ZurchinInbox:
+        return ZurchinInbox(
             id=row["id"],
             address=row["address"],
             kind=row.get("kind", "agent"),
@@ -210,7 +210,7 @@ class PidgeonClient:
     # --------------------------------------------------------------- threads
     async def list_threads(
         self, folder: str = "inbox", unread_only: bool = False, limit: int = 20
-    ) -> list[PidgeonThread]:
+    ) -> list[ZurchinThread]:
         data = await self._request(
             "GET",
             "/email/threads",
@@ -228,13 +228,13 @@ class PidgeonClient:
             threads = [t for t in threads if t.unread_count > 0]
         return threads
 
-    async def get_thread(self, thread_id: str, message_limit: int = 20) -> PidgeonThread:
+    async def get_thread(self, thread_id: str, message_limit: int = 20) -> ZurchinThread:
         data = await self._request(
             "GET",
             f"/email/threads/{thread_id}",
             params={"limit": min(max(message_limit, 1), 200), "body": "clean"},
         )
-        # Pidgeon may return the conversation bare (top-level object) or wrapped
+        # Zurchin may return the conversation bare (top-level object) or wrapped
         # as {"data": {...}}.  Either way the messages field is a paged wrapper
         # {"data": [...], "has_more": ..., "next_cursor": ...}, never a bare list.
         # Pull messages out of whichever shape we received before unwrapping.
@@ -243,10 +243,10 @@ class PidgeonClient:
             raw_messages = data.get("messages")
             data = data["data"]
         if not isinstance(data, dict):
-            raise PidgeonError(
+            raise ZurchinError(
                 502,
                 "unexpected_response",
-                f"Pidgeon /email/threads/{thread_id} returned an unexpected payload "
+                f"Zurchin /email/threads/{thread_id} returned an unexpected payload "
                 f"(expected a JSON object, got {type(data).__name__}).",
             )
         return self._thread_from_payload(
@@ -255,9 +255,9 @@ class PidgeonClient:
 
     @staticmethod
     def _normalize_messages(raw_messages: Any) -> list[dict[str, Any]]:
-        """Normalize Pidgeon's messages field into a list of message dicts.
+        """Normalize Zurchin's messages field into a list of message dicts.
 
-        Pidgeon returns messages as ``{"data": [...], "has_more": ..., "next_cursor": ...}``
+        Zurchin returns messages as ``{"data": [...], "has_more": ..., "next_cursor": ...}``
         on the threads endpoint, but other call sites may pass a bare list.
         """
         if isinstance(raw_messages, dict):
@@ -271,14 +271,14 @@ class PidgeonClient:
         row: dict[str, Any],
         include_messages: bool,
         raw_messages: Any = None,
-    ) -> PidgeonThread:
-        messages: list[PidgeonMessage] = []
+    ) -> ZurchinThread:
+        messages: list[ZurchinMessage] = []
         if include_messages:
             if raw_messages is None:
                 raw_messages = row.get("messages", []) or []
-            for m in PidgeonClient._normalize_messages(raw_messages):
+            for m in ZurchinClient._normalize_messages(raw_messages):
                 messages.append(_message_from_payload(m))
-        return PidgeonThread(
+        return ZurchinThread(
             id=row["id"],
             subject=row.get("subject"),
             folder=row.get("folder", "inbox"),
@@ -293,7 +293,7 @@ class PidgeonClient:
         )
 
     # -------------------------------------------------------------- messages
-    async def get_message(self, message_id: str) -> PidgeonMessage:
+    async def get_message(self, message_id: str) -> ZurchinMessage:
         data = await self._request("GET", f"/email/messages/{message_id}", params={"body": "clean"})
         return _message_from_payload(data)
 
@@ -320,7 +320,7 @@ class PidgeonClient:
                 "POST", f"/email/drafts/{draft_id}/approval", json=None
             )
             status = approved.get("status", status)
-        except PidgeonError as exc:
+        except ZurchinError as exc:
             # If the key lacks draft approval rights, leave the draft as-is.
             logger.warning("Could not request draft approval: %s", exc)
         return DraftResult(draft_id=draft_id, status=status)
@@ -350,9 +350,9 @@ class PidgeonClient:
         )
 
 
-def _message_from_payload(row: dict[str, Any]) -> PidgeonMessage:
+def _message_from_payload(row: dict[str, Any]) -> ZurchinMessage:
     from_field = row.get("from") or {}
-    return PidgeonMessage(
+    return ZurchinMessage(
         id=row["id"],
         thread_id=row.get("thread_id", ""),
         inbox_id=row.get("inbox_id", ""),

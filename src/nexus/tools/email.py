@@ -8,16 +8,16 @@ Credentials live in the encrypted settings table
 (`email_api_key`, `email_inbox_id`) and are shared across all chats. Each chat
 is still isolated in what it does (its own drafts, threads it opens).
 
-Pidgeon access levels bound what a key can do:
+Zurchin access levels bound what a key can do:
 
 * `read` — list and read mail.
 * `draft` — create drafts and request human approval; cannot send.
 * `send` — send directly, but only as a reply to an inbound message.
 
 The default reply mode is `approve`: Nexus writes a draft and waits for the
-user to approve it in Pidgeon. Nothing leaves until a person sends it.
+user to approve it in Zurchin. Nothing leaves until a person sends it.
 
-Docs: https://pidgeon.ai/docs/email.md and https://pidgeon.ai/docs/sending.md
+Docs: https://zurchin.com/docs/email.md and https://zurchin.com/docs/sending.md
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from __future__ import annotations
 import json
 import logging
 
-from ..integrations.pidgeon import PidgeonClient, PidgeonError, make_idempotency_key
+from ..integrations.zurchin import ZurchinClient, ZurchinError, make_idempotency_key
 from .base import Tool, ToolContext, ToolResult, register
 
 log = logging.getLogger(__name__)
@@ -37,7 +37,7 @@ REPLY_MODE_APPROVE = "approve"
 REPLY_MODE_SEND = "send"
 
 _NOT_CONFIGURED = (
-    "Email is not configured. Set a Pidgeon API key and inbox in Settings → "
+    "Email is not configured. Set a Zurchin API key and inbox in Settings → "
     "Integrations → Email, then test the connection."
 )
 
@@ -116,7 +116,7 @@ async def email_list(ctx: ToolContext, args: dict) -> ToolResult:
         limit = 20
     limit = max(1, min(limit, 50))
 
-    client = PidgeonClient(api_key, inbox_id)
+    client = ZurchinClient(api_key, inbox_id)
     try:
         threads = await client.list_threads(folder=folder, unread_only=unread_only, limit=limit)
     finally:
@@ -149,10 +149,10 @@ async def email_read(ctx: ToolContext, args: dict) -> ToolResult:
         message_limit = DEFAULT_MESSAGE_LIMIT
     message_limit = max(1, min(message_limit, 50))
 
-    client = PidgeonClient(api_key, inbox_id)
+    client = ZurchinClient(api_key, inbox_id)
     try:
         thread = await client.get_thread(thread_id.strip(), message_limit=message_limit)
-    except PidgeonError as exc:
+    except ZurchinError as exc:
         return _fail(f"Could not read thread: {exc}", "Read thread failed")
     finally:
         await client.close()
@@ -169,7 +169,7 @@ async def email_read(ctx: ToolContext, args: dict) -> ToolResult:
         if message.subject:
             lines.append(f"    Subject: {message.subject}")
         if message.is_held:
-            lines.append("    [held for human review in Pidgeon — content not available]")
+            lines.append("    [held for human review in Zurchin — content not available]")
         elif message.text:
             body = message.text
             if len(body) > MAX_BODY_CHARS:
@@ -220,10 +220,10 @@ async def email_reply(ctx: ToolContext, args: dict) -> ToolResult:
     if message_id is not None and not isinstance(message_id, str):
         return _fail("message_id must be a string.", "Bad message_id")
 
-    client = PidgeonClient(api_key, inbox_id)
+    client = ZurchinClient(api_key, inbox_id)
     try:
         thread = await client.get_thread(thread_id.strip(), message_limit=50)
-    except PidgeonError as exc:
+    except ZurchinError as exc:
         return _fail(f"Could not read thread: {exc}", "Read thread failed")
     finally:
         await client.close()
@@ -251,7 +251,7 @@ async def email_reply(ctx: ToolContext, args: dict) -> ToolResult:
 
     if target.is_held:
         return _fail(
-            "That message is held for human review in Pidgeon and cannot be replied to yet.",
+            "That message is held for human review in Zurchin and cannot be replied to yet.",
             "Message held",
         )
 
@@ -276,7 +276,7 @@ async def email_reply(ctx: ToolContext, args: dict) -> ToolResult:
 
     idempotency_key = make_idempotency_key(ctx.chat_id, target.id, body)
 
-    client = PidgeonClient(api_key, inbox_id)
+    client = ZurchinClient(api_key, inbox_id)
     try:
         if reply_mode == REPLY_MODE_SEND:
             result = await client.send_reply(
@@ -334,7 +334,7 @@ async def email_reply(ctx: ToolContext, args: dict) -> ToolResult:
         )
         return _success(
             f"Draft created for {from_address} — \"{subject}\". "
-            "It awaits your approval in Pidgeon before anything is sent.",
+            "It awaits your approval in Zurchin before anything is sent.",
             "Email draft created",
             {
                 "thread_id": thread.id,
@@ -344,10 +344,10 @@ async def email_reply(ctx: ToolContext, args: dict) -> ToolResult:
                 "status": draft.status,
             },
         )
-    except PidgeonError as exc:
+    except ZurchinError as exc:
         hint = ""
         if exc.status == 403:
-            hint = " (check that your Pidgeon key has the needed access level)"
+            hint = " (check that your Zurchin key has the needed access level)"
         return _fail(f"Could not send email: {exc}{hint}", "Send email failed")
     finally:
         await client.close()
@@ -442,7 +442,7 @@ register(
             "Reply to an existing inbound message in a thread. The recipient is derived "
             "from the message you answer — you cannot pick a new recipient or start a "
             "new thread. In the default approve mode this creates a draft that waits for "
-            "your approval in Pidgeon; in send mode it sends directly."
+            "your approval in Zurchin; in send mode it sends directly."
         ),
         parameters=PARAMETERS_REPLY,
         handler=email_reply,

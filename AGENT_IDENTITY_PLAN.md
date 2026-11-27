@@ -10,7 +10,7 @@ This plan supersedes the design sketched in the Nexus chat that produced the
 initial email/GitHub/GitLab proposal. The goals are unchanged; two technical
 choices are different:
 
-1. Email uses **Pidgeon's HTTPS API**, not IMAP/SMTP.
+1. Email uses **Zurchin's HTTPS API**, not IMAP/SMTP.
 2. GitHub/GitLab PATs are **not injected into the sandbox**. Authenticated
    code-host operations run in dedicated app-process tools.
 
@@ -44,8 +44,8 @@ choices are different:
 
 ### Two corrections to the earlier chat
 
-**Correction 1 — use Pidgeon's API, not IMAP/SMTP.**
-Pidgeon exposes `https://pidgeon.ai/v1` with inbox-scoped API keys, per-message
+**Correction 1 — use Zurchin's API, not IMAP/SMTP.**
+Zurchin exposes `https://zurchin.com/v1` with inbox-scoped API keys, per-message
 clean bodies, a firewall verdict on every received message, and a `draft`
 access level that *cannot send*. Raw IMAP/SMTP would bypass the draft/approval
 boundary, the firewall's `clean_text`, and the canary-token exfiltration
@@ -77,10 +77,10 @@ namespaced by integration.
 
 | Key | Example | Notes |
 |---|---|---|
-| `email_provider` | `pidgeon` | Only Pidgeon supported initially |
+| `email_provider` | `zurchin` | Only Zurchin supported initially |
 | `email_api_key` | `pgn_…` / `pgn_test_…` | Encrypted; never returned by the API |
-| `email_inbox_id` | `5a1b…` | Pidgeon inbox UUID |
-| `email_address` | `nexus@pidgeon.email` | Cached display value, refreshed on test |
+| `email_inbox_id` | `5a1b…` | Zurchin inbox UUID |
+| `email_address` | `nexus@zurchin.email` | Cached display value, refreshed on test |
 | `email_reply_mode` | `approve` / `send` | Default `approve` |
 | `email_signature` | `\n\n— Nexus, an AI assistant` | Optional; empty disables |
 | `github_pat` | `github_pat_…` | Fine-grained PAT |
@@ -128,9 +128,9 @@ Extend `SettingsBody` and `_snapshot`:
 // GET /api/settings (new field)
 "email": {
   "configured": true,
-  "provider": "pidgeon",
+  "provider": "zurchin",
   "inbox_id": "5a1b…",
-  "address": "nexus@pidgeon.email",
+  "address": "nexus@zurchin.email",
   "reply_mode": "approve",
   "key_hint": "…f3a9",
   "signature": "\n\n— Nexus, an AI assistant"
@@ -160,7 +160,7 @@ provider keys.
 Add an **Integrations** category to `SettingsDialog` (desktop sidebar and
 mobile accordion), with one card per integration:
 
-- **Email:** provider (fixed Pidgeon for now), API key, inbox picker/ID,
+- **Email:** provider (fixed Zurchin for now), API key, inbox picker/ID,
   reply mode (`Approve drafts` / `Send replies`), signature, Test, Remove.
 - Later: **GitHub**, **GitLab** cards with PAT, login, test, and scopes summary.
 
@@ -170,36 +170,36 @@ the user saves first.
 
 ---
 
-## 4. Email (Phase 1) — recommended provider: Pidgeon
+## 4. Email (Phase 1) — recommended provider: Zurchin
 
-### 4.1 Why Pidgeon
+### 4.1 Why Zurchin
 
-| Need | Pidgeon |
+| Need | Zurchin |
 |---|---|
-| Self-serve, free start | Yes; free `@pidgeon.email` inbox, 3,000 outbound emails/month |
+| Self-serve, free start | Yes; free `@zurchin.email` inbox, 3,000 outbound emails/month |
 | Agent-scoped credentials | Yes; per-inbox keys with `read`, `draft`, `send` access levels |
-| Cannot send without a human | `draft` key + `POST /drafts/{id}/approval`; a person approves in Pidgeon |
+| Cannot send without a human | `draft` key + `POST /drafts/{id}/approval`; a person approves in Zurchin |
 | Read mail cleanly | `GET /messages/{id}?body=clean` returns firewall-cleaned text |
 | Prompt-injection defense | Firewall marks suspicious mail and holds it by default |
 | Exfiltration defense | Canary tokens block sending text read in another conversation |
-| Protocol coverage if needed later | IMAP `imap.pidgeon.ai:993`, SMTP `smtp.pidgeon.ai:465` |
+| Protocol coverage if needed later | IMAP `imap.zurchin.com:993`, SMTP `smtp.zurchin.com:465` |
 | Audit | Event log + `message.sent` / `message.received` events |
 
-MailPal is the fallback if Pidgeon is unavailable; it has a broader protocol
+MailPal is the fallback if Zurchin is unavailable; it has a broader protocol
 suite but a heavier 1ID/TPM enrollment model. KeyID is invite-only and not a
 self-serve option.
 
 ### 4.2 Credential modes
 
-Two supported setups, chosen by the user when creating the Pidgeon key:
+Two supported setups, chosen by the user when creating the Zurchin key:
 
-| Mode | Pidgeon key access | Nexus `email_reply_mode` | Behavior |
+| Mode | Zurchin key access | Nexus `email_reply_mode` | Behavior |
 |---|---|---|---|
-| **Approval (default)** | `draft` | `approve` | `email_reply` creates a draft and requests approval. Nothing leaves until the user approves in Pidgeon. |
+| **Approval (default)** | `draft` | `approve` | `email_reply` creates a draft and requests approval. Nothing leaves until the user approves in Zurchin. |
 | **Autonomous replies** | `send` | `send` | `email_reply` sends immediately, but only as a reply to an existing inbound message. |
 
 Test Connection and the first reply detect a `send`-mode / `draft`-key
-mismatch (Pidgeon returns `403`), and the UI warns. Approval mode is the default
+mismatch (Zurchin returns `403`), and the UI warns. Approval mode is the default
 and the recommended setup.
 
 ### 4.3 Tool surface
@@ -254,7 +254,7 @@ Details:
 
 ### 4.5 Prompt-injection handling
 
-Pidgeon helps, but it is not a complete defense. Nexus must also:
+Zurchin helps, but it is not a complete defense. Nexus must also:
 
 1. Fetch with `?body=clean` so hidden HTML text is removed.
 2. Wrap tool output in an explicit boundary, e.g.
@@ -274,16 +274,16 @@ Pidgeon helps, but it is not a complete defense. Nexus must also:
 | Condition | Behavior |
 |---|---|
 | No `email_api_key` / `email_inbox_id` | Tools return "not configured"; system prompt omits email guidance |
-| `401` / `403 forbidden` | "Pidgeon rejected the key or its access level"; point at settings |
-| `403 held` | "This message is held for human review in Pidgeon" |
-| `403 exfiltration_blocked` | "Pidgeon blocked this send because it contained text from another conversation" |
+| `401` / `403 forbidden` | "Zurchin rejected the key or its access level"; point at settings |
+| `403 held` | "This message is held for human review in Zurchin" |
+| `403 exfiltration_blocked` | "Zurchin blocked this send because it contained text from another conversation" |
 | `404` | "Message/thread not found in this inbox" |
 | `429` | Return `Retry-After`; do not retry in a tight loop |
 | `5xx` / timeout | One retry with jitter, then report failure |
 | Suspicious message in `send` mode | Refuse; list signal kinds |
 
 Use a single `httpx.AsyncClient` per call with a 20s timeout. Base URL is fixed
-to `https://pidgeon.ai/v1`; tests inject `httpx.MockTransport`.
+to `https://zurchin.com/v1`; tests inject `httpx.MockTransport`.
 
 ### 4.7 Privacy disclosure
 
@@ -291,7 +291,7 @@ Enabling email means message bodies are:
 
 - sent to the configured model provider as part of the chat context, and
 - stored in the encrypted Nexus database as tool output/chat history, and
-- processed by Pidgeon (EU-hosted per its docs).
+- processed by Zurchin (EU-hosted per its docs).
 
 Add this to `docs/security.md` and the email settings card. It is a meaningful
 change from the current boundary where only user-supplied text leaves the box.
@@ -379,7 +379,7 @@ that is a separate design, not the default.
 4. `docs/configuration.md`, `docs/security.md`: new settings and privacy note.
 
 ### Phase 1 — email (first vertical slice)
-1. `src/nexus/integrations/pidgeon.py`: async client, error mapping, dataclasses.
+1. `src/nexus/integrations/zurchin.py`: async client, error mapping, dataclasses.
 2. `src/nexus/tools/email.py`: `email_list`, `email_read`, `email_reply`; register
    in `tools/base.py`.
 3. `agent.py` / `prompt.py`: pass `email_enabled` into `system_prompt` and add the
@@ -403,7 +403,7 @@ that is a separate design, not the default.
 
 ### Phase 3 — polish
 - Webhook/notification path so Nexus can be woken by new mail or PR review
-  comments (Pidgeon webhooks; GitHub/GitLab webhooks need a public endpoint or
+  comments (Zurchin webhooks; GitHub/GitLab webhooks need a public endpoint or
   polling).
 - Integration health card on the Stats panel.
 - Export/rotate/revoke flows in the UI.
@@ -412,7 +412,7 @@ that is a separate design, not the default.
 
 ## 7. Decisions needed before coding
 
-1. **Email provider:** confirm Pidgeon. The user must create the account and an
+1. **Email provider:** confirm Zurchin. The user must create the account and an
    inbox, then choose a `draft` key (recommended) or a `send` key.
 2. **Default reply mode:** `approve` (recommended) or `send`.
 3. **AI disclosure in email:** default signature on or off.
@@ -421,13 +421,13 @@ that is a separate design, not the default.
 
 ## 8. Definition of done for the email slice
 
-- A user can paste a Pidgeon API key and pick an inbox in Nexus settings.
+- A user can paste a Zurchin API key and pick an inbox in Nexus settings.
 - Test Connection reports the inbox address and hold status.
 - The model can list and read mail, but the tool output is clearly marked
   untrusted and uses firewall-cleaned text.
 - The model can reply only to an existing inbound message; it cannot choose a
   recipient or create a thread.
-- With the default `draft` key, replies wait for human approval in Pidgeon.
+- With the default `draft` key, replies wait for human approval in Zurchin.
 - With a `send` key and `send` mode, suspicious messages are refused.
 - No secret appears in the database in plaintext, in the settings API response,
   in logs, or in the chat transcript.

@@ -30,16 +30,16 @@ async def client(tmp_path, monkeypatch):
     await db.close()
 
 
-class FakePidgeonClient:
+class FakeZurchinClient:
     def __init__(self, api_key: str, inbox_id: str) -> None:
         self.api_key = api_key
         self.inbox_id = inbox_id
 
     async def list_inboxes(self):
-        from nexus.integrations.pidgeon import PidgeonInbox
+        from nexus.integrations.zurchin import ZurchinInbox
 
         return [
-            PidgeonInbox(
+            ZurchinInbox(
                 id="inbox-1",
                 address="nexusassistant@email.lalaggi.xyz",
                 kind="agent",
@@ -53,9 +53,9 @@ class FakePidgeonClient:
         ]
 
     async def get_inbox(self):
-        from nexus.integrations.pidgeon import PidgeonInbox
+        from nexus.integrations.zurchin import ZurchinInbox
 
-        return PidgeonInbox(
+        return ZurchinInbox(
             id=self.inbox_id,
             address="nexusassistant@email.lalaggi.xyz",
             kind="agent",
@@ -75,7 +75,7 @@ async def test_email_endpoints(monkeypatch, client):
     import nexus.routes.settings as settings_mod
 
     monkeypatch.setattr(
-        settings_mod, "PidgeonClient", lambda api_key, inbox_id: FakePidgeonClient(api_key, inbox_id)
+        settings_mod, "ZurchinClient", lambda api_key, inbox_id: FakeZurchinClient(api_key, inbox_id)
     )
 
     # No key configured yet.

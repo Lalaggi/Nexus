@@ -18,7 +18,7 @@ class FakeSetting:
         return None
 
 
-class FakePidgeonClient:
+class FakeZurchinClient:
     def __init__(self, api_key: str, inbox_id: str, mode: str = "ok") -> None:
         self.api_key = api_key
         self.inbox_id = inbox_id
@@ -29,9 +29,9 @@ class FakePidgeonClient:
         return []
 
     async def get_inbox(self):
-        from nexus.integrations.pidgeon import PidgeonInbox
+        from nexus.integrations.zurchin import ZurchinInbox
 
-        return PidgeonInbox(
+        return ZurchinInbox(
             id=self.inbox_id,
             address="nexusassistant@email.lalaggi.xyz",
             kind="agent",
@@ -45,10 +45,10 @@ class FakePidgeonClient:
 
     async def list_threads(self, folder="inbox", unread_only=False, limit=20):
         self.calls.append({"op": "list_threads", "folder": folder, "unread_only": unread_only})
-        from nexus.integrations.pidgeon import PidgeonThread
+        from nexus.integrations.zurchin import ZurchinThread
 
         return [
-            PidgeonThread(
+            ZurchinThread(
                 id="thread-1",
                 subject="Hello",
                 folder="inbox",
@@ -65,9 +65,9 @@ class FakePidgeonClient:
 
     async def get_thread(self, thread_id, message_limit=20):
         self.calls.append({"op": "get_thread", "thread_id": thread_id})
-        from nexus.integrations.pidgeon import PidgeonMessage, PidgeonThread
+        from nexus.integrations.zurchin import ZurchinMessage, ZurchinThread
 
-        inbound = PidgeonMessage(
+        inbound = ZurchinMessage(
             id="msg-in",
             thread_id=thread_id,
             inbox_id=self.inbox_id,
@@ -88,7 +88,7 @@ class FakePidgeonClient:
             created_at="2026-11-26T10:00:00Z",
             sent_at=None,
         )
-        return PidgeonThread(
+        return ZurchinThread(
             id=thread_id,
             subject="Hello Nexus",
             folder="inbox",
@@ -104,7 +104,7 @@ class FakePidgeonClient:
 
     async def create_draft(self, to, subject, text, reply_to=None):
         self.calls.append({"op": "create_draft", "to": to, "subject": subject, "reply_to": reply_to})
-        from nexus.integrations.pidgeon import DraftResult
+        from nexus.integrations.zurchin import DraftResult
 
         return DraftResult(draft_id="draft-1", status="held")
 
@@ -112,7 +112,7 @@ class FakePidgeonClient:
         self.calls.append(
             {"op": "send_reply", "to": to, "subject": subject, "reply_to": reply_to}
         )
-        from nexus.integrations.pidgeon import SendResult
+        from nexus.integrations.zurchin import SendResult
 
         return SendResult(message_id="msg-out", thread_id="thread-1", status="sent")
 
@@ -120,7 +120,7 @@ class FakePidgeonClient:
         return None
 
 
-def make_ctx(values: dict[str, str], client: FakePidgeonClient) -> SimpleNamespace:
+def make_ctx(values: dict[str, str], client: FakeZurchinClient) -> SimpleNamespace:
     monkeypatch_client = client
 
     class Ctx:
@@ -132,8 +132,8 @@ def make_ctx(values: dict[str, str], client: FakePidgeonClient) -> SimpleNamespa
 
 @pytest.fixture
 def configured_ctx(monkeypatch):
-    client = FakePidgeonClient("pgn_test_key", "inbox-1")
-    monkeypatch.setattr(email_tools, "PidgeonClient", lambda api_key, inbox_id: client)
+    client = FakeZurchinClient("pgn_test_key", "inbox-1")
+    monkeypatch.setattr(email_tools, "ZurchinClient", lambda api_key, inbox_id: client)
     ctx = make_ctx(
         {
             "email_api_key": "pgn_test_key",
@@ -185,8 +185,8 @@ async def test_email_reply_approve_mode(configured_ctx):
 
 @pytest.mark.asyncio
 async def test_email_reply_send_mode(configured_ctx, monkeypatch):
-    client = FakePidgeonClient("pgn_key", "inbox-1")
-    monkeypatch.setattr(email_tools, "PidgeonClient", lambda api_key, inbox_id: client)
+    client = FakeZurchinClient("pgn_key", "inbox-1")
+    monkeypatch.setattr(email_tools, "ZurchinClient", lambda api_key, inbox_id: client)
     ctx = make_ctx(
         {
             "email_api_key": "pgn_key",
@@ -219,9 +219,9 @@ async def test_email_reply_no_inbound_message(configured_ctx):
     ctx, client = configured_ctx
     # Thread with only outbound messages.
     client.mode = "outbound_only"
-    from nexus.integrations.pidgeon import PidgeonMessage, PidgeonThread
+    from nexus.integrations.zurchin import ZurchinMessage, ZurchinThread
 
-    outbound = PidgeonMessage(
+    outbound = ZurchinMessage(
         id="msg-out",
         thread_id="thread-1",
         inbox_id="inbox-1",
@@ -243,7 +243,7 @@ async def test_email_reply_no_inbound_message(configured_ctx):
         sent_at="2026-11-26T10:00:00Z",
     )
     async def fake_get_thread(thread_id, message_limit=20):
-        return PidgeonThread(
+        return ZurchinThread(
             id=thread_id,
             subject="Hi",
             folder="inbox",
@@ -272,8 +272,8 @@ async def test_email_not_configured():
 
 @pytest.mark.asyncio
 async def test_email_reply_refuses_suspicious_in_send_mode(configured_ctx, monkeypatch):
-    client = FakePidgeonClient("pgn_key", "inbox-1")
-    monkeypatch.setattr(email_tools, "PidgeonClient", lambda api_key, inbox_id: client)
+    client = FakeZurchinClient("pgn_key", "inbox-1")
+    monkeypatch.setattr(email_tools, "ZurchinClient", lambda api_key, inbox_id: client)
     ctx = make_ctx(
         {
             "email_api_key": "pgn_key",
@@ -284,9 +284,9 @@ async def test_email_reply_refuses_suspicious_in_send_mode(configured_ctx, monke
         client,
     )
     # Make the inbound message suspicious.
-    from nexus.integrations.pidgeon import PidgeonMessage, PidgeonThread
+    from nexus.integrations.zurchin import ZurchinMessage, ZurchinThread
 
-    inbound = PidgeonMessage(
+    inbound = ZurchinMessage(
         id="msg-in",
         thread_id="thread-1",
         inbox_id="inbox-1",
@@ -308,7 +308,7 @@ async def test_email_reply_refuses_suspicious_in_send_mode(configured_ctx, monke
         sent_at=None,
     )
     async def fake_get_thread(thread_id, message_limit=20):
-        return PidgeonThread(
+        return ZurchinThread(
             id=thread_id,
             subject="Hi",
             folder="inbox",
@@ -330,8 +330,8 @@ async def test_email_reply_refuses_suspicious_in_send_mode(configured_ctx, monke
 
 def test_thread_from_payload_parses_messages_at_top_level():
     """_thread_from_payload must parse messages supplied separately from the
-    conversation row (as Pidgeon returns them next to "data"), not only inside it."""
-    from nexus.integrations.pidgeon import PidgeonClient, PidgeonMessage
+    conversation row (as Zurchin returns them next to "data"), not only inside it."""
+    from nexus.integrations.zurchin import ZurchinClient, ZurchinMessage
 
     row = {
         "id": "thread-1",
@@ -361,7 +361,7 @@ def test_thread_from_payload_parses_messages_at_top_level():
             "created_at": "2026-11-26T10:00:00Z",
         }
     ]
-    thread = PidgeonClient._thread_from_payload(
+    thread = ZurchinClient._thread_from_payload(
         row, include_messages=True, raw_messages=raw_messages
     )
     assert thread.id == "thread-1"
@@ -374,7 +374,7 @@ def test_thread_from_payload_parses_messages_at_top_level():
 
 def test_thread_from_payload_bare_row_still_works():
     """A bare conversation row with messages embedded must still parse."""
-    from nexus.integrations.pidgeon import PidgeonClient
+    from nexus.integrations.zurchin import ZurchinClient
 
     row = {
         "id": "thread-1",
@@ -390,15 +390,15 @@ def test_thread_from_payload_bare_row_still_works():
             }
         ],
     }
-    thread = PidgeonClient._thread_from_payload(row, include_messages=True)
+    thread = ZurchinClient._thread_from_payload(row, include_messages=True)
     assert len(thread.messages) == 1
     assert thread.messages[0].text == "Can you help me?"
 
 
 def test_thread_from_payload_messages_dict_with_data():
-    """Pidgeon returns messages as {"data": [...], "has_more": ..., "next_cursor": ...},
+    """Zurchin returns messages as {"data": [...], "has_more": ..., "next_cursor": ...},
     not a bare list. _thread_from_payload must extract from the wrapper."""
-    from nexus.integrations.pidgeon import PidgeonClient
+    from nexus.integrations.zurchin import ZurchinClient
 
     row = {
         "id": "thread-1",
@@ -418,18 +418,18 @@ def test_thread_from_payload_messages_dict_with_data():
             "next_cursor": None,
         },
     }
-    thread = PidgeonClient._thread_from_payload(row, include_messages=True)
+    thread = ZurchinClient._thread_from_payload(row, include_messages=True)
     assert len(thread.messages) == 1
     assert thread.messages[0].text == "Can you help me?"
 
 
 @pytest.mark.asyncio
 async def test_get_thread_wrapped_response_parses_messages(monkeypatch):
-    """get_thread must extract messages from Pidgeon's real response shape: the
+    """get_thread must extract messages from Zurchin's real response shape: the
     conversation is the top-level object and messages is {"data": [...]}."""
-    from nexus.integrations.pidgeon import PidgeonClient
+    from nexus.integrations.zurchin import ZurchinClient
 
-    client = PidgeonClient("pgn_test_key", "inbox-1")
+    client = ZurchinClient("pgn_test_key", "inbox-1")
     wrapped = {
         "id": "thread-1",
         "subject": "Hello Nexus",
@@ -481,12 +481,12 @@ async def test_get_thread_wrapped_response_parses_messages(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_email_read_wrapped_api_response(configured_ctx, monkeypatch):
-    """email_read must surface message bodies when Pidgeon wraps messages next to
+    """email_read must surface message bodies when Zurchin wraps messages next to
     data — this is the reported bug (metadata only, no body)."""
     ctx, _ = configured_ctx
-    from nexus.integrations.pidgeon import PidgeonClient
+    from nexus.integrations.zurchin import ZurchinClient
 
-    client = PidgeonClient("pgn_test_key", "inbox-1")
+    client = ZurchinClient("pgn_test_key", "inbox-1")
     wrapped = {
         "id": "thread-1",
         "subject": "Hello Nexus",
@@ -527,7 +527,7 @@ async def test_email_read_wrapped_api_response(configured_ctx, monkeypatch):
         return wrapped
 
     monkeypatch.setattr(client, "_request", fake_request)
-    monkeypatch.setattr(email_tools, "PidgeonClient", lambda api_key, inbox_id: client)
+    monkeypatch.setattr(email_tools, "ZurchinClient", lambda api_key, inbox_id: client)
 
     result = await email_tools.email_read(ctx, {"thread_id": "thread-1"})
     assert result.ok is True
@@ -541,12 +541,12 @@ async def test_email_read_wrapped_api_response(configured_ctx, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_email_reply_wrapped_api_response(configured_ctx, monkeypatch):
-    """email_reply must find an inbound message when Pidgeon returns messages as
+    """email_reply must find an inbound message when Zurchin returns messages as
     {"data": [...]} — the reported "no inbound message to reply to" bug."""
     ctx, _ = configured_ctx
-    from nexus.integrations.pidgeon import PidgeonClient
+    from nexus.integrations.zurchin import ZurchinClient
 
-    client = PidgeonClient("pgn_test_key", "inbox-1")
+    client = ZurchinClient("pgn_test_key", "inbox-1")
     wrapped = {
         "id": "thread-1",
         "subject": "Hello Nexus",
@@ -596,7 +596,7 @@ async def test_email_reply_wrapped_api_response(configured_ctx, monkeypatch):
         return {}
 
     monkeypatch.setattr(client, "_request", fake_request)
-    monkeypatch.setattr(email_tools, "PidgeonClient", lambda api_key, inbox_id: client)
+    monkeypatch.setattr(email_tools, "ZurchinClient", lambda api_key, inbox_id: client)
 
     result = await email_tools.email_reply(
         ctx, {"thread_id": "thread-1", "text": "Sure, I can help."}

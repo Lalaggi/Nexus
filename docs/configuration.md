@@ -109,13 +109,13 @@ encrypted in the database (never in `.env`) and are managed through **Settings â
 
 | Setting | Notes |
 |---------|-------|
-| Email API key | Pidgeon API key for Nexus's inbox. Write-only in the UI; only a hint is shown back. |
-| Inbox ID | The Pidgeon inbox UUID (e.g. `nexusassistant@email.lalaggi.xyz`). |
-| Reply mode | `approve` (default): replies wait for your approval in Pidgeon before sending. `send`: replies directly (needs a send-level key). |
+| Email API key | Zurchin API key for Nexus's inbox. Write-only in the UI; only a hint is shown back. |
+| Inbox ID | The Zurchin inbox UUID (e.g. `nexusassistant@email.lalaggi.xyz`). |
+| Reply mode | `approve` (default): replies wait for your approval in Zurchin before sending. `send`: replies directly (needs a send-level Zurchin key). |
 | Reply signature | Optional text appended to replies. |
 
 Email is **read and reply only**: Nexus cannot start a new thread or write to an arbitrary address. The
-recipient is always derived from the inbound message being answered. Bodies are read through Pidgeon's
+recipient is always derived from the inbound message being answered. Bodies are read through Zurchin's
 firewall-cleaned output, and suspicious messages are flagged.
 
 These values live in the encrypted `settings` table in `nexus.db` (at-rest Fernet encryption), are shared
