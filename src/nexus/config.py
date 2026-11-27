@@ -49,7 +49,7 @@ class Config(BaseSettings):
     sandbox_dns: str = "1.1.1.1,9.9.9.9"
     sandbox_block_private_ips: bool = True
 
-    max_tool_steps: int = 10
+    max_tool_steps: int = 50
     # Total characters of tool output kept in one turn's model context. The
     # newest results stay intact; older ones collapse to one-line stubs so a
     # few large reads/fetches cannot crowd out the actual conversation.
