@@ -184,7 +184,11 @@ Follow these when touching code; they match `docs/development.md` and
 
 ### Commits
 
-Conventional, descriptive messages (see `git log`). Branch from `main`.
+Conventional, descriptive messages (see `git log`). Commit directly on
+`main`; this is a single-user project and the agent is the maintainer, so
+there is no need to create a throwaway branch for every change. Reserve a
+named branch only for larger, isolated work that benefits from being kept
+separate until review.
 
 ---
 
@@ -208,8 +212,10 @@ root tracking files.
 ## How to make a change
 
 1. Pick an item from `TODO.md` (or `CLEANUP_PLAN.md` for hygiene work).
-2. Create a branch from `main`.
-3. Make the change, following the coding style above.
+2. Make the change on `main`, following the coding style above. (Do not
+   create a new branch for every small change; only use a named branch for
+   larger, isolated work that benefits from being kept separate.)
+3. Commit directly on `main` with a conventional, descriptive message.
 4. Add or update tests in `tests/` where applicable.
 5. Update `docs/` and root tracking files if the change affects users.
 6. Open a pull request (or commit directly if you are the maintainer).
