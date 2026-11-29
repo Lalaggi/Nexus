@@ -57,7 +57,7 @@ export interface SettingsPatch {
   clear_openrouter?: boolean;
   clear_github?: boolean;
   clear_gitlab?: boolean;
-  // Email (Pidgeon).
+  // Email (Zurchin).
   email_api_key?: string;
   email_inbox_id?: string;
   email_reply_mode?: string;
@@ -125,6 +125,10 @@ export default function SettingsDialog({
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [test, setTest] = useState<TestResult | null>(null);
+  // Keep the dialog mounted long enough to play its closing animation instead
+  // of unmounting the instant `open` flips to false.
+  const [rendered, setRendered] = useState(open);
+  const [closing, setClosing] = useState(false);
   // Which category panel is active on desktop (two-column layout).
   const [category, setCategory] = useState<Category>('provider');
   // Which cards are expanded on mobile (accordion behavior - only one open at a time).
@@ -176,6 +180,22 @@ export default function SettingsDialog({
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
   }, []);
+
+  // Keep the dialog mounted while it plays its closing animation, then unmount.
+  useEffect(() => {
+    if (open) {
+      setRendered(true);
+      setClosing(false);
+      return;
+    }
+    if (!rendered) return;
+    setClosing(true);
+    const timer = window.setTimeout(() => {
+      setRendered(false);
+      setClosing(false);
+    }, 220); // matches dialogOut duration
+    return () => window.clearTimeout(timer);
+  }, [open, rendered]);
 
   const [customModelId, setCustomModelId] = useState('');
 
@@ -316,7 +336,7 @@ export default function SettingsDialog({
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
 
-  if (!open || !settings) return null;
+  if (!rendered || !settings) return null;
 
   const sandbox = settings.sandbox;
 
@@ -439,9 +459,12 @@ export default function SettingsDialog({
   };
 
   return (
-    <div className="dialog-backdrop" onClick={onClose}>
+    <div
+      className={`dialog-backdrop${closing ? ' is-closing' : ''}`}
+      onClick={onClose}
+    >
       <div
-        className="dialog"
+        className={`dialog${closing ? ' is-closing' : ''}`}
         role="dialog"
         aria-modal="true"
         aria-label="Settings"
@@ -576,6 +599,53 @@ export default function SettingsDialog({
                 </summary>
                 <div className="settings-card-body">
                   <StatsPanel settings={settings} sandbox={sandbox} searxngOk={searxngOk} />
+                </div>
+              </details>
+
+              {/* Integrations card (email + GitHub/GitLab) — parity with desktop. */}
+              <details
+                ref={cardRefs.integrations}
+                className="settings-card"
+                open={openCards.integrations}
+                onToggle={(event) => {
+                  const isOpen = (event.target as HTMLDetailsElement).open;
+                  if (isOpen) {
+                    openCard('integrations');
+                  } else {
+                    setOpenCards((prev) => ({ ...prev, integrations: false }));
+                  }
+                  animateCard('integrations', isOpen);
+                }}
+              >
+                <summary className="settings-card-summary">
+                  <Mail size={16} />
+                  <span>Integrations</span>
+                </summary>
+                <div className="settings-card-body">
+                  <IntegrationsPanel
+                    settings={settings}
+                    emailKey={emailKey}
+                    setEmailKey={setEmailKey}
+                    emailInboxId={emailInboxId}
+                    setEmailInboxId={setEmailInboxId}
+                    emailReplyMode={emailReplyMode}
+                    setEmailReplyMode={setEmailReplyMode}
+                    emailSignature={emailSignature}
+                    setEmailSignature={setEmailSignature}
+                    clearEmail={clearEmail}
+                    setClearEmail={setClearEmail}
+                    runTestEmail={runTestEmail}
+                    testingEmail={testingEmail}
+                    emailTest={emailTest}
+                    githubPat={githubPat}
+                    setGithubPat={setGithubPat}
+                    gitlabPat={gitlabPat}
+                    setGitlabPat={setGitlabPat}
+                    clearGitHub={clearGitHub}
+                    setClearGitHub={setClearGitHub}
+                    clearGitLab={clearGitLab}
+                    setClearGitLab={setClearGitLab}
+                  />
                 </div>
               </details>
 
@@ -808,12 +878,12 @@ function IntegrationsPanel({
       </div>
       <p className="section-note">
         Nexus can read mail from its inbox and reply to existing threads. It cannot start a new
-        thread or write to an arbitrary address. Replies wait for your approval in Pidgeon before
+        thread or write to an arbitrary address. Replies wait for your approval in Zurchin before
         anything is sent. Credentials are stored encrypted in the database.
       </p>
       <label className="field">
         <span className="field-label">
-          Pidgeon API key
+          Zurchin API key
           {configured && !clearEmail && <em>{keyHint}</em>}
         </span>
         <input
@@ -850,13 +920,13 @@ function IntegrationsPanel({
           spellCheck={false}
         />
         <span className="field-foot">
-          Find the inbox ID on your Pidgeon inboxes page (or after Test connection).
+          Find the inbox ID on your Zurchin inboxes page (or after Test connection).
         </span>
       </label>
       <label className="field">
         <span className="field-label">Default reply mode</span>
         <select value={emailReplyMode} onChange={(event) => setEmailReplyMode(event.target.value)}>
-          <option value="approve">Approve — drafts wait for your approval in Pidgeon</option>
+          <option value="approve">Approve — drafts wait for your approval in Zurchin</option>
           <option value="send">Send — reply directly (needs a send-level key)</option>
         </select>
       </label>

@@ -177,7 +177,7 @@ export default function Markdown({ content, onOpenFile }: MarkdownProps) {
               : null;
             const language = languageClass ? String(languageClass).replace('language-', '') : '';
             return (
-              <div className="code-block">
+              <div className="code-block" data-gesture-ignore="true">
                 <div className="code-head">
                   <span>{language || 'code'}</span>
                   <CopyButton text={text} />

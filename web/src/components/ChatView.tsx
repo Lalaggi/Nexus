@@ -28,6 +28,7 @@ export default function ChatView({
   onOpenFile,
   onActivateVersion,
   onContinue,
+  onCloseVersionSwitchers,
 }: {
   messages: Message[];
   streaming: boolean;
@@ -36,6 +37,7 @@ export default function ChatView({
   onOpenFile: (file: FileTarget) => void;
   onActivateVersion: (messageId: string, versionId: string) => void;
   onContinue?: (messageId: string) => void;
+  onCloseVersionSwitchers?: (closeAll: () => void) => void;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
   const [atBottom, setAtBottom] = useState(true);
@@ -91,6 +93,7 @@ export default function ChatView({
             onOpenFile={onOpenFile}
             onActivateVersion={onActivateVersion}
             onContinue={onContinue}
+            onCloseVersionSwitchers={onCloseVersionSwitchers}
           />
         ))}
         <div className="thread-end" />

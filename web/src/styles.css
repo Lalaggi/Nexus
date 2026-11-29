@@ -1144,7 +1144,8 @@ a {
 
 .user-text {
   white-space: pre-wrap;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
+  word-break: break-word;
   font-size: 14.5px;
   line-height: 1.55;
   color: var(--on-surface);
@@ -1273,7 +1274,8 @@ a {
 .markdown {
   font-size: 14.8px;
   line-height: 1.68;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
+  word-break: break-word;
   color: var(--on-surface);
 }
 
@@ -1494,6 +1496,10 @@ a {
   font-family: var(--mono);
   font-size: 12.8px;
   line-height: 1.6;
+  /* Force-wrap a single very long token (e.g. a URL or base64 blob) so it
+     never pushes the code block wider than its container on phones. */
+  overflow-wrap: break-word;
+  word-break: break-word;
 }
 
 .code-block pre code {
@@ -1733,7 +1739,8 @@ a {
   line-height: 1.55;
   color: var(--on-surface-variant);
   white-space: pre-wrap;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
+  word-break: break-word;
 }
 
 .work-text.muted {
@@ -1969,6 +1976,8 @@ a {
 /* ------------------------------------------------------------ reasoning */
 .reasoning-body {
   white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: break-word;
   font-size: 12.5px;
   line-height: 1.6;
   color: var(--muted);
@@ -3088,6 +3097,16 @@ a {
   animation: dialogIn var(--dur-med) var(--ease-spring);
 }
 
+.dialog.is-closing {
+  pointer-events: none;
+  animation: dialogOut var(--dur-short) var(--ease-emphasized) forwards;
+}
+
+.dialog-backdrop.is-closing {
+  pointer-events: none;
+  animation: fadeOut var(--dur-short) var(--ease-emphasized) forwards;
+}
+
 .dialog-head {
   flex: none;
   display: flex;
@@ -4070,6 +4089,13 @@ a {
   to {
     opacity: 1;
     transform: none;
+  }
+}
+
+@keyframes dialogOut {
+  to {
+    opacity: 0;
+    transform: translateY(14px) scale(0.97);
   }
 }
 

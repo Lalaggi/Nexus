@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -223,6 +223,7 @@ export default function MessageView({
   onActivateVersion,
   onContinue,
   controllingUserVersionId,
+  onCloseVersionSwitchers,
 }: {
   message: Message;
   streaming?: boolean;
@@ -234,6 +235,8 @@ export default function MessageView({
   onActivateVersion?: (messageId: string, versionId: string) => void;
   onContinue?: (messageId: string) => void;
   controllingUserVersionId?: string;
+  /** Registers a callback that closes all version switchers in this MessageView. */
+  onCloseVersionSwitchers?: (closeAll: () => void) => void;
 }) {
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'error'>('idle');
   const copyTimer = useRef<number | null>(null);
@@ -253,6 +256,26 @@ export default function MessageView({
     },
     []
   );
+
+  // Collect close functions from this MessageView's version switchers and
+  // register a single "close all" callback with the parent so the system
+  // back button can dismiss open version menus.
+  const versionCloseFns = useRef<Array<() => void>>([]);
+
+  const registerVersionClose = useCallback((closeFn: () => void) => {
+    versionCloseFns.current.push(closeFn);
+  }, []);
+
+  const closeAllVersionSwitchers = useCallback(() => {
+    versionCloseFns.current.forEach((fn) => fn());
+    versionCloseFns.current = [];
+  }, []);
+
+  useEffect(() => {
+    if (onCloseVersionSwitchers) {
+      onCloseVersionSwitchers(closeAllVersionSwitchers);
+    }
+  }, [onCloseVersionSwitchers, closeAllVersionSwitchers]);
 
   const copy = async () => {
     const ok = await copyText(message.content);
@@ -285,6 +308,7 @@ export default function MessageView({
             activeVersionId={message.active_version_id}
             align="right"
             onActivate={(versionId) => onActivateVersion?.(message.id, versionId)}
+            requestClose={registerVersionClose}
           />
         )}
         {!streaming && hasVisibleContent && (
@@ -366,6 +390,7 @@ export default function MessageView({
             versions={nexusVersions}
             activeVersionId={message.active_version_id}
             onActivate={(versionId) => onActivateVersion?.(message.id, versionId)}
+            requestClose={registerVersionClose}
           />
         )}
 

@@ -166,6 +166,28 @@ Stop silently truncating long answers when a provider hits its output cap; make 
 - `.custom-model-id`: `min-width: 0` + `word-break: break-all` so long model IDs wrap cleanly.
 - `.dialog-actions` buttons: `white-space: nowrap` so "Change server" / "Save changes" stay on one line.
 
+### Mobile settings parity (TODO #10)
+- Added the Integrations card (Zurchin email + GitHub/GitLab PATs) to the mobile bottom-sheet settings, matching the desktop two-column layout. Mobile users can now configure email API key, inbox ID, reply mode, signature, and GitHub/GitLab tokens from the bottom sheet.
+
+### Sidebar swipe animation fix (TODO #11)
+- `CLOSED_OFFSET` computed dynamically from `--sidebar-width` so the JS closed offset matches the CSS closed transform on both desktop (-298px) and mobile (-304px), eliminating the 6px sliver on mobile.
+- Added `onCancel` to `useDrag` + `touchcancel` listener in `useGesture.ts` so system-gesture touch cancels clear leftover inline drag styles instead of stranding the sidebar mid-drag.
+
+### Gesture zone for horizontally-scrollable content (TODO #12)
+- `useGesture.ts` gained `scrollsHorizontally()` which walks up from the touch target looking for elements whose content overflows horizontally with `overflow-x: auto | scroll`. Honors `data-gesture-ignore="true"` as an explicit opt-out.
+- Added `data-gesture-ignore="true"` to code blocks (`Markdown.tsx`) and the reasoning body (`ToolTimeline.tsx`).
+
+### System back-action handler stack (TODO #13)
+- Capacitor `backButton` event handled by a back-handler stack: file preview → settings dialog → tasks/files panel → version switcher → sidebar → app-level (landing/new chat).
+- Version switchers register close callbacks via `VersionSwitcher.requestClose` → `MessageView` → `ChatView` → `App.tsx`.
+
+### Forced text wrap for long words (TODO #14)
+- `overflow-wrap: break-word` + `word-break: break-word` added to `.markdown`, `.user-text`, `.work-text`, `.reasoning-body`, and `.code-block pre` so long single tokens (URLs, base64 blobs) are force-wrapped at screen width.
+
+### Settings dialog close animation (TODO #15)
+- Settings dialog now has a slide-down/fade-out close animation (`dialogOut` keyframe) matching the existing open animation. Stays mounted during close via `rendered`/`closing` state, matching the `TasksPanel.tsx` pattern.
+- Tasks panel, file panel, and version switcher menu already had open/close animations.
+
 ### Integrations — Email ✅
 - `src/nexus/integrations/zurchin.py` — async client for Zurchin's v1 email API.
 - `tools/email.py` — `email_list`, `email_read`, `email_reply` (read + reply only; no outbound origination).

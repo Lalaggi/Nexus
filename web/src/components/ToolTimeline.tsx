@@ -669,7 +669,7 @@ export default function ToolTimeline({
               <ChevronDown size={13} className="work-chevron" />
             </summary>
             <div className="work-group-body">
-              <div className="reasoning-body">{reasoning}</div>
+              <div className="reasoning-body" data-gesture-ignore="true">{reasoning}</div>
             </div>
           </details>
         )}

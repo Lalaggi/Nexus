@@ -42,15 +42,20 @@ export default function VersionSwitcher({
   disabled,
   align = 'left',
   onActivate,
+  requestClose,
 }: {
   versions?: MessageVersion[];
   activeVersionId?: string;
   disabled?: boolean;
   align?: 'left' | 'right';
   onActivate: (versionId: string) => void;
+  /** External request to close the version menu (e.g. system back button). */
+  requestClose?: (closeFn: () => void) => void;
 }) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const closeRef = useRef<(() => void) | null>(null);
+  closeRef.current = () => setOpen(false);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -67,6 +72,12 @@ export default function VersionSwitcher({
       document.removeEventListener('keydown', onKey);
     };
   }, [open]);
+
+  // Register the close function with the parent so the system back button can
+  // dismiss open version menus.
+  useEffect(() => {
+    if (requestClose) requestClose(closeRef.current!);
+  }, [requestClose]);
 
   if (!versions || versions.length < 2) return null;
 

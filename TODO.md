@@ -94,61 +94,78 @@ Items are grouped roughly in suggested implementation order (lowest risk first),
 
 ## Mobile app (Capacitor Android) — polish
 
-### 10. Mobile settings incomplete (integrations missing)
+### 10. Mobile settings incomplete (integrations missing) ✅ DONE
 **Problem:** The desktop Settings dialog was updated with new categories (integrations, etc.) but the
-mobile bottom-sheet settings were never brought up to parity. The integrations category is missing
+mobile bottom-sheet settings were never brought up to parity. The integrations category was missing
 entirely from mobile settings.
 
-**Plan:** Add the integrations category (and any other desktop-only categories) to the mobile
-bottom-sheet settings so mobile users can configure email and other integrations.
+**Done:** Added the Integrations card (email + GitHub/GitLab) to the mobile bottom-sheet settings
+so mobile users can configure email and other integrations, matching the desktop two-column layout.
+The `Mail` icon was already imported; the `integrations` key already existed in `cardRefs` and
+`openCards` state.
 
 **Files:** `web/src/components/SettingsDialog.tsx`, `web/src/styles.css`
 
-### 11. Sidebar swipe animation sometimes stuck with a sliver
+### 11. Sidebar swipe animation sometimes stuck with a sliver ✅ DONE
 **Problem:** On mobile, swiping the sidebar open occasionally leaves a thin sliver of the sidebar
-visible on screen even though there is no active touch. The animation does not fully resolve to open
+visible even though there is no active touch. The animation does not fully resolve to open
 or closed.
 
-**Plan:** Ensure the sidebar transform always snaps fully open or closed on lift, and add a
-safety check that settles the position when no touch is active.
+**Done:** 
+- `CLOSED_OFFSET` is now computed dynamically from `--sidebar-width` (296px desktop / 300px mobile)
+  with a -4px border offset, so it matches the CSS closed transform on both breakpoints (was
+  hardcoded to -298px, which left a 6px sliver on mobile where CSS uses -304px).
+- Added `onCancel` to `useDrag` so a system-gesture touch cancel clears leftover inline drag
+  styles instead of stranding the sidebar mid-drag.
+- `touchcancel` listener added to `useGesture.ts` so aborted touches reset gesture state.
 
 **Files:** `web/src/useGesture.ts`, `web/src/App.tsx`, `web/src/components/Sidebar.tsx`, `web/src/styles.css`
 
-### 12. Codeblocks / reasoning block horizontal swipe opens sidebar
+### 12. Codeblocks / reasoning block horizontal swipe opens sidebar ✅ DONE
 **Problem:** On mobile, swiping horizontally inside a code block or the reasoning block (which can
 scroll horizontally) still triggers the sidebar open/close gesture. Tables were already fixed to
 ignore horizontal scroll in the gesture zone, but code blocks and reasoning blocks were not.
 
-**Plan:** Extend the gesture hook to ignore horizontal swipes when the touch started inside an
-element that scrolls horizontally (code blocks, reasoning blocks, wide tables, etc.).
+**Done:** Extended `useGesture.ts` with a `scrollsHorizontally()` helper that walks up from the
+touch target looking for an element whose content overflows horizontally with `overflow-x: auto |
+scroll` (or `overflow: auto | scroll`). Also honors `data-gesture-ignore="true"` as an explicit
+opt-out. Added `data-gesture-ignore` to code blocks in `Markdown.tsx` and the reasoning body in
+`ToolTimeline.tsx`.
 
 **Files:** `web/src/useGesture.ts`, `web/src/components/Markdown.tsx`, `web/src/components/ToolTimeline.tsx`
 
-### 13. System back action handled in unintuitive order
-**Problem:** On Android, the system back gesture/button does not respect the current Z-order. It
+### 13. System back action handled in unintuitive order ✅ DONE
+**Problem:** On Android, the system back gesture/button did not respect the current Z-order. It
 should act on whatever is topmost on screen (settings sheet, tasks panel, file panel, version
 switcher, etc.) before falling back to the app-level back behavior.
 
-**Plan:** Implement a back-handler stack so the topmost interactive sheet/modal consumes the back
-action first, closing that layer before any app-level navigation.
+**Done:** Implemented a back-handler stack consumed by the Capacitor `backButton` event. The
+topmost open layer consumes back first: file preview → settings dialog → tasks/files panel →
+version switcher → sidebar → app-level (landing/new chat). Version switchers register close
+callbacks via `VersionSwitcher.requestClose` → `MessageView` → `ChatView` → `App.tsx`.
 
-**Files:** `web/src/App.tsx`, `web/src/components/SettingsDialog.tsx`, mobile Capacitor back-handler
+**Files:** `web/src/App.tsx`, `web/src/components/SettingsDialog.tsx`, `web/src/components/ChatView.tsx`, `web/src/components/MessageView.tsx`, `web/src/components/VersionSwitcher.tsx`, `web/android/app/src/main/java/com/elliewells/nexus/MainActivity.java`
 
-### 14. No forced text wrap for long single words
+### 14. No forced text wrap for long single words ✅ DONE
 **Problem:** When a single word/URL is longer than the screen width, it overflows off the screen
-instead of being force-wrapped. Other services force-wrap at screen width even for single words.
+instead of being force-wrapped.
 
-**Plan:** Add `word-break: break-word` / `overflow-wrap: break-word` (and `hyphens: auto` where
-appropriate) to message content, code blocks, and any container that can hold long unbroken text.
+**Done:** Added `overflow-wrap: break-word` and `word-break: break-word` to `.markdown`,
+`.user-text`, `.work-text`, `.reasoning-body`, and `.code-block pre` so long unbroken tokens
+( URLs, base64 blobs, etc.) are force-wrapped at screen width on phones and desktop.
 
 **Files:** `web/src/styles.css`
 
-### 15. No animation for settings open/close and other interactions
+### 15. No animation for settings open/close and other interactions ✅ DONE
 **Problem:** The sidebar has open/close animations, but the settings dialog, tasks panel, file panel,
 and other interactions snap in/out without any transition.
 
-**Plan:** Add slide/fade animations to settings open/close, tasks panel, file panel, version
-switcher, and other modal/sheet interactions so they feel consistent with the sidebar.
+**Done:** 
+- Settings dialog now has a slide-down/fade-out close animation (`dialogOut` keyframe) in addition
+  to the existing open animation. The dialog stays mounted during the close transition via a
+  `rendered`/`closing` state pattern matching `TasksPanel.tsx`.
+- Tasks panel and file panel already had close animations (`slideOut`/`fadeOut`).
+- Version switcher menu already fades in on open; closing is instant (no state to animate).
 
 **Files:** `web/src/components/SettingsDialog.tsx`, `web/src/styles.css`, `web/src/App.tsx`
 

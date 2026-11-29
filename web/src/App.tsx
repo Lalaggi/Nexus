@@ -98,6 +98,12 @@ export default function App() {
   const abortRef = useRef<AbortController | null>(null);
   const activeIdRef = useRef<string | null>(null);
   const streamingIdRef = useRef<string | null>(null);
+  /** Holds callbacks that close all open version switchers (registered by MessageView). */
+  const versionSwitcherCloseFnsRef = useRef<Array<() => void>>([]);
+
+  const registerVersionSwitcherClose = useCallback((closeFn: () => void) => {
+    versionSwitcherCloseFnsRef.current.push(closeFn);
+  }, []);
 
   const availableModels = useMemo(() => {
     if (!settings) return [];
@@ -174,6 +180,48 @@ export default function App() {
     return undefined;
   }, [IS_NATIVE, connected]);
 
+  // Android system back button: the topmost open layer consumes the back
+  // action first (preview → settings → panel → version switcher → sidebar),
+  // falling back to app-level navigation (landing / new chat).
+  const backHandlerRef = useRef<() => void>(() => {});
+  backHandlerRef.current = () => {
+    if (preview) {
+      setPreview(null);
+      return;
+    }
+    if (settingsOpen) {
+      setSettingsOpen(false);
+      return;
+    }
+    if (panel !== null) {
+      setPanel(null);
+      return;
+    }
+    if (versionSwitcherCloseFnsRef.current.length > 0) {
+      const fns = [...versionSwitcherCloseFnsRef.current];
+      versionSwitcherCloseFnsRef.current = [];
+      fns.forEach((fn) => fn());
+      return;
+    }
+    if (isMobile && sidebarOpen) {
+      setSidebarOpen(false);
+      return;
+    }
+    if (hasMessages) {
+      resetToNew();
+      return;
+    }
+    // Nothing open: let the app handle it (exit to home).
+  };
+
+  useEffect(() => {
+    if (!IS_NATIVE) return undefined;
+    const subscription = (NativeApp as any).addListener('backButton', () => {
+      backHandlerRef.current();
+    });
+    return () => subscription.remove();
+  }, [IS_NATIVE]);
+
   const handleConnect = async (url: string) => {
     saveServerUrl(url);
     setConnected(true);
@@ -232,7 +280,14 @@ export default function App() {
   const dragStartTX = useRef(0);
   const dragDeltaX = useRef(0);
   const dragStartTime = useRef(0);
-  const CLOSED_OFFSET = -(296 + 2); // sidebar-width + 2px border
+  // Read the closed offset from CSS so it matches the breakpoint-specific
+  // --sidebar-width (296px desktop / 300px mobile) and the border offset
+  // (-2px desktop / -4px mobile). Using -4px on both keeps the sidebar fully
+  // off-screen on desktop (no sliver) and matches mobile exactly.
+  const sidebarWidthPx = parseFloat(
+    getComputedStyle(document.documentElement).getPropertyValue('--sidebar-width') || '296'
+  );
+  const CLOSED_OFFSET = -(sidebarWidthPx + 4);
   const releaseHandlerRef = useRef<(() => void) | null>(null);
 
   useDrag({
@@ -308,6 +363,17 @@ export default function App() {
         };
         releaseHandlerRef.current = handler;
         sidebarRef.current.addEventListener('transitionend', handler);
+      }
+    },
+    onCancel: () => {
+      // A system gesture or the browser took over the touch mid-drag. Clear
+      // any leftover inline drag styles so the CSS class (driven by
+      // sidebarOpen) snaps the sidebar fully open or closed instead of
+      // leaving a sliver visible.
+      if (sidebarRef.current) {
+        sidebarRef.current.style.transition = '';
+        sidebarRef.current.style.transform = '';
+        sidebarRef.current.style.width = '';
       }
     },
   });
@@ -1185,6 +1251,7 @@ export default function App() {
               onOpenFile={setPreview}
               onActivateVersion={handleActivateVersion}
               onContinue={continueMessage}
+              onCloseVersionSwitchers={registerVersionSwitcherClose}
             />
             <div className="composer-dock">
               {staleModelNotice && (

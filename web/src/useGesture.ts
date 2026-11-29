@@ -13,6 +13,8 @@ interface UseDragOptions {
   onDrag?: (deltaX: number, deltaY: number) => void;
   /** Called on lift with the final delta and pixels-per-ms horizontal velocity. */
   onDragEnd?: (deltaX: number, deltaY: number, velocityX: number) => void;
+  /** Called when a touch is cancelled (e.g. a system gesture takes over). */
+  onCancel?: () => void;
 }
 
 /**
@@ -34,6 +36,7 @@ export function useDrag({
   onDragStart,
   onDrag,
   onDragEnd,
+  onCancel,
 }: UseDragOptions = {}) {
   const start = useRef<{ x: number; y: number; time: number } | null>(null);
   const last = useRef<{ x: number; y: number; time: number } | null>(null);
@@ -48,9 +51,12 @@ export function useDrag({
     ) {
       return;
     }
-    // Let horizontally-scrollable containers (e.g. tables) handle their own
-    // touch gestures so swiping on them doesn't drag the sidebar.
-    if (target && target.closest('table')) {
+    // Let horizontally-scrollable containers (e.g. code blocks, reasoning
+    // blocks, wide tables) handle their own touch gestures so swiping on them
+    // doesn't drag the sidebar. An element is treated as horizontally
+    // scrollable if its content overflows its width and it has overflow-x
+    // set to auto/scroll (or inherits overflow).
+    if (target && scrollsHorizontally(target)) {
       return;
     }
     const touch = event.touches[0];
@@ -59,6 +65,36 @@ export function useDrag({
     last.current = { ...start.current };
     dragging.current = false;
   }, []);
+
+  /**
+   * Walks up from the touch target looking for an element whose content
+   * overflows horizontally and is configured to scroll (overflow-x: auto |
+   * scroll). Touching inside such an element means the user is likely trying
+   * to scroll that element, not drag the sidebar.
+   */
+  function scrollsHorizontally(element: HTMLElement): boolean {
+    // Explicit opt-out: elements marked with data-gesture-ignore should never
+    // trigger the sidebar gesture.
+    if (element.closest('[data-gesture-ignore="true"]')) {
+      return true;
+    }
+    let el: HTMLElement | null = element;
+    while (el && el !== document.documentElement) {
+      if (el.scrollWidth > el.clientWidth + 1) {
+        const style = window.getComputedStyle(el);
+        if (
+          style.overflowX === 'auto' ||
+          style.overflowX === 'scroll' ||
+          style.overflow === 'auto' ||
+          style.overflow === 'scroll'
+        ) {
+          return true;
+        }
+      }
+      el = el.parentElement;
+    }
+    return false;
+  }
 
   const onTouchMove = useCallback(
     (event: TouchEvent) => {
@@ -110,15 +146,27 @@ export function useDrag({
     [onDragEnd]
   );
 
+  const onTouchCancel = useCallback(() => {
+    // A system gesture (or the browser) took over the touch. Reset the
+    // gesture state so no stale drag state lingers. The consumer should
+    // respond by snapping the sidebar fully open or closed.
+    start.current = null;
+    last.current = null;
+    dragging.current = false;
+    onCancel?.();
+  }, [onCancel]);
+
   useEffect(() => {
     const el = element ?? document.documentElement;
     el.addEventListener('touchstart', onTouchStart, { passive: false });
     el.addEventListener('touchmove', onTouchMove, { passive: false });
     el.addEventListener('touchend', onTouchEnd, { passive: false });
+    el.addEventListener('touchcancel', onTouchCancel, { passive: false });
     return () => {
       el.removeEventListener('touchstart', onTouchStart);
       el.removeEventListener('touchmove', onTouchMove);
       el.removeEventListener('touchend', onTouchEnd);
+      el.removeEventListener('touchcancel', onTouchCancel);
     };
-  }, [element, onTouchStart, onTouchMove, onTouchEnd]);
+  }, [element, onTouchStart, onTouchMove, onTouchEnd, onTouchCancel]);
 }
