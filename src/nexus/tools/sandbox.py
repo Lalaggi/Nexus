@@ -80,7 +80,29 @@ def podman_command() -> list[str] | None:
     ):
         return [sudo, "-n", "-u", account.pw_name, str(wrapper)]
     podman = podman_path()
-    return [podman] if podman else None
+    if not podman:
+        return None
+    # Use a dedicated storage root with a working graph driver so the sandbox
+    # never touches the host's default podman storage. The host's storage uses
+    # the overlay driver and hangs in this environment (inaccessible overlay
+    # layers from a previous interrupted build make `podman info`, `image
+    # exists`, `run`, ... block indefinitely). vfs works everywhere and is
+    # safe for a disposable sandbox.
+    storage_root = Path(os.path.expanduser(CONFIG.sandbox_storage_root))
+    storage_root.mkdir(parents=True, exist_ok=True)
+    run_root = Path(
+        CONFIG.sandbox_storage_run_root or f"/run/user/{os.getuid()}/nexus-podman"
+    )
+    run_root.mkdir(parents=True, exist_ok=True)
+    return [
+        podman,
+        "--root",
+        str(storage_root),
+        "--runroot",
+        str(run_root),
+        "--storage-driver",
+        CONFIG.sandbox_storage_driver,
+    ]
 
 
 async def sandbox_status() -> dict:
