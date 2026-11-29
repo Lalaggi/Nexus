@@ -105,7 +105,9 @@ async def get_chat(request: Request, chat_id: str) -> dict:
     if chat.get("model") and chat.get("provider") and chat["provider"] != "auto":
         catalog = await db.list_model_catalog()
         model_available = any(
-            row["model_id"] == chat["model"] and row["provider"] == chat["provider"] and bool(row["enabled"])
+            row["model_id"] == chat["model"]
+            and row["provider"] == chat["provider"]
+            and bool(row["enabled"])
             for row in catalog
         )
     return {
@@ -228,7 +230,9 @@ def _sse_stream(
     )
 
 
-async def _prepare_attachments(db: Database, ids: list[str], chat_id: str | None = None) -> list[dict]:
+async def _prepare_attachments(
+    db: Database, ids: list[str], chat_id: str | None = None
+) -> list[dict]:
     attachments = []
     for upload_id in ids[:10]:
         upload = await db.get_upload(upload_id)
@@ -253,7 +257,9 @@ async def _prepare_attachments(db: Database, ids: list[str], chat_id: str | None
             upload_chat_id = chat_id
 
         if upload_chat_id:
-            url = f"/api/files/chats/{quote(str(upload_chat_id))}/uploads/{quote(upload['filename'])}"
+            url = (
+                f"/api/files/chats/{quote(str(upload_chat_id))}/uploads/{quote(upload['filename'])}"
+            )
         else:
             url = f"/api/files/uploads/{quote(upload['filename'])}"
         attachments.append(
@@ -489,9 +495,7 @@ async def create_message_version(
 
 
 @router.post("/messages/{message_id}/versions/{version_id}/activate")
-async def activate_message_version(
-    message_id: str, version_id: str, request: Request
-) -> dict:
+async def activate_message_version(message_id: str, version_id: str, request: Request) -> dict:
     db = db_of(request)
     message = await db.get_message(message_id)
     version = await db.get_message_version(version_id)

@@ -53,7 +53,7 @@ export async function streamRequest(
   path: string,
   init: RequestInit,
   onEvent: (event: StreamEvent) => void,
-  signal: AbortSignal,
+  signal: AbortSignal
 ): Promise<void> {
   const response = await fetch(apiUrl(path), {
     ...init,
@@ -242,7 +242,7 @@ export interface CatalogToggleBody {
 
 export async function toggleCatalogModel(
   catalog_id: string,
-  enabled: boolean,
+  enabled: boolean
 ): Promise<CatalogModel> {
   return api<CatalogModel>(`/api/models/catalog/${encodeURIComponent(catalog_id)}/toggle`, {
     method: 'PATCH',
@@ -286,9 +286,7 @@ export interface CatalogAddBody {
   name?: string;
 }
 
-export async function addCatalogModel(
-  body: CatalogAddBody,
-): Promise<CatalogModel> {
+export async function addCatalogModel(body: CatalogAddBody): Promise<CatalogModel> {
   return api<CatalogModel>('/api/models/catalog', {
     method: 'POST',
     body: JSON.stringify(body),

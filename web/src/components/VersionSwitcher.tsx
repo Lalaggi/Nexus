@@ -73,7 +73,7 @@ export default function VersionSwitcher({
   const ordered = [...versions].sort((a, b) => a.version - b.version);
   const index = Math.max(
     0,
-    ordered.findIndex((version) => version.id === activeVersionId),
+    ordered.findIndex((version) => version.id === activeVersionId)
   );
   const active = ordered[index];
   const canGoBack = !disabled && index > 0;
@@ -85,10 +85,7 @@ export default function VersionSwitcher({
   };
 
   return (
-    <div
-      className={`version-switcher ${align === 'right' ? 'align-right' : ''}`}
-      ref={wrapRef}
-    >
+    <div className={`version-switcher ${align === 'right' ? 'align-right' : ''}`} ref={wrapRef}>
       <button
         type="button"
         className="version-arrow"

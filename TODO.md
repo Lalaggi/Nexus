@@ -69,15 +69,28 @@ Items are grouped roughly in suggested implementation order (lowest risk first),
 - `routes/` — chat endpoints, settings, notes, files (with `TestClient` or `httpx.AsyncClient` against the FastAPI app).
 - `providers.py` — `resolve_provider` selection logic.
 
-### 6. Add frontend type-check and lint
-**Problem:** TypeScript `tsc -b` runs as part of `build`, but there is no separate lint/format step, and no frontend unit tests.
+### 6. Add frontend type-check and lint — done
+**Problem:** TypeScript `tsc -b` runs as part of `build`, but there was no separate lint/format step, and no frontend unit tests.
 
-**Plan:** Add `eslint` + `prettier` to `web/package.json` dev dependencies with `lint` and `format` scripts. Add `tsc --noEmit` as a standalone CI step (separate from `vite build`).
+**Done:**
+- `eslint` + `prettier` + `typescript-eslint` added to `web/package.json` dev dependencies
+- `web/eslint.config.js` — flat config with React hooks, refresh, and TS rules
+- `web/.prettierrc` — prettier config (100 width, single quotes, LF)
+- `npm run lint` — `eslint . --ext .ts,.tsx`
+- `npm run format` — `prettier --write .`
+- `tsc --noEmit` runs standalone as part of `build`
 
-### 7. Add Python linting/formatting
+### 7. Add Python linting/formatting — done
 **Problem:** No `ruff`, `mypy`, `black`, or similar configured.
 
-**Plan:** Add `ruff` (lint + format) and `mypy` to `pyproject.toml` dev dependencies. Add `ruff check`, `ruff format --check`, and `mypy` as CI steps.
+**Done:**
+- `ruff` + `mypy` added to `pyproject.toml` dev dependencies
+- `[tool.ruff]` — lint + format config (E, F, I, N, Q, S, UP, W; line-length 100)
+- `[tool.mypy]` — strict config (warn_return_any, disallow_any_generics, strict_equality)
+- `uv run ruff check src/ tests/` — lint
+- `uv run ruff format src/ tests/` — format
+- `uv run mypy src/` — type check
+
 
 ## Mobile app (Capacitor Android) — polish
 

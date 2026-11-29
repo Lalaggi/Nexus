@@ -49,7 +49,7 @@ function CopyButton({ text }: { text: string }) {
     () => () => {
       if (timer.current) window.clearTimeout(timer.current);
     },
-    [],
+    []
   );
 
   const copy = async () => {
@@ -132,7 +132,12 @@ export default function Markdown({ content, onOpenFile }: MarkdownProps) {
               return <span className="file-link-unavailable">{children}</span>;
             }
             if (citation) {
-              const citeNum = typeof children === 'string' ? children : Array.isArray(children) ? children[0] : '';
+              const citeNum =
+                typeof children === 'string'
+                  ? children
+                  : Array.isArray(children)
+                    ? children[0]
+                    : '';
               const number = citeNum.replace(/^!/, '');
               return (
                 <a
@@ -170,10 +175,7 @@ export default function Markdown({ content, onOpenFile }: MarkdownProps) {
             const languageClass = Array.isArray(classes)
               ? classes.find((c: any) => String(c).startsWith('language-'))
               : null;
-            const language =
-              languageClass
-                ? String(languageClass).replace('language-', '')
-                : '';
+            const language = languageClass ? String(languageClass).replace('language-', '') : '';
             return (
               <div className="code-block">
                 <div className="code-head">

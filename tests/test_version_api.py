@@ -57,9 +57,7 @@ async def test_version_list_create_and_activate(client):
     assert assistant["versions"][0]["version"] == 1
     assert assistant["versions"][0]["content"] == "reply A"
 
-    listed = await http.get(
-        f"/api/chats/{chat_id}/messages/{message_id}/versions"
-    )
+    listed = await http.get(f"/api/chats/{chat_id}/messages/{message_id}/versions")
     assert listed.status_code == 200, listed.text
     data = listed.json()
     assert data["active_version_id"] == active_version_id
@@ -75,9 +73,7 @@ async def test_version_list_create_and_activate(client):
     assert len(created.json()["message"]["versions"]) == 2
     assert created.json()["message"]["content"] == "edited reply"
 
-    activated = await http.post(
-        f"/api/messages/{message_id}/versions/{active_version_id}/activate"
-    )
+    activated = await http.post(f"/api/messages/{message_id}/versions/{active_version_id}/activate")
     assert activated.status_code == 200, activated.text
     assert activated.json()["messages"][0]["active_version_id"] == active_version_id
     assert activated.json()["messages"][0]["content"] == "reply A"

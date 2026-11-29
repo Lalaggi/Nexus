@@ -54,8 +54,8 @@ class ProviderSpec:
 class ResolvedModel:
     """A model fully resolved to a provider, model id, and API key."""
 
-    name: str          # display name
-    model_id: str      # actual model id sent to the API
+    name: str  # display name
+    model_id: str  # actual model id sent to the API
     provider: ProviderSpec
     key: str
     supports_vision: bool = True
@@ -125,9 +125,7 @@ async def resolve_provider(
         )
 
     meta = _PROVIDER_DEFAULTS[provider]
-    override = (
-        CONFIG.nim_base_url if provider == "nim" else CONFIG.openrouter_base_url
-    ).strip()
+    override = (CONFIG.nim_base_url if provider == "nim" else CONFIG.openrouter_base_url).strip()
     base_url = override.rstrip("/") if override else meta["default_base_url"]
 
     spec = ProviderSpec(
@@ -239,9 +237,7 @@ class StreamClient:
             payload["tools"] = tools
             payload["tool_choice"] = tool_choice or "auto"
 
-        timeout = httpx.Timeout(
-            connect=20.0, read=CONFIG.request_timeout, write=60.0, pool=20.0
-        )
+        timeout = httpx.Timeout(connect=20.0, read=CONFIG.request_timeout, write=60.0, pool=20.0)
         attempts = max(1, max_attempts if max_attempts is not None else self.policy.max_attempts)
         timeout_attempts = max(1, self.policy.timeout_attempts)
         timeouts = 0
@@ -252,9 +248,7 @@ class StreamClient:
             if cancel is not None and cancel.is_set():
                 return
             try:
-                async with httpx.AsyncClient(
-                    timeout=timeout, transport=self.transport
-                ) as client:
+                async with httpx.AsyncClient(timeout=timeout, transport=self.transport) as client:
                     request = client.build_request(
                         "POST",
                         f"{self.provider.base_url}/chat/completions",
@@ -308,9 +302,7 @@ class StreamClient:
                             stream_error = _stream_error(chunk)
                             if stream_error is not None:
                                 status, detail = stream_error
-                                message = (
-                                    f"{self.provider.label} stream error: {detail}"
-                                )
+                                message = f"{self.provider.label} stream error: {detail}"
                                 if (
                                     not yielded
                                     and attempt < attempts
@@ -350,22 +342,17 @@ class StreamClient:
                 raise
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last_error = exc
-                message = (
-                    f"Could not reach {self.provider.label}: {exc}. Check your network."
-                )
+                message = f"Could not reach {self.provider.label}: {exc}. Check your network."
                 if yielded:
                     raise ProviderError(
-                        f"{self.provider.label} stream was interrupted after "
-                        f"partial output: {exc}",
+                        f"{self.provider.label} stream was interrupted after partial output: {exc}",
                         code="network",
                         provider=self.provider.id,
                     ) from exc
                 if isinstance(exc, httpx.TimeoutException):
                     timeouts += 1
                 if attempt >= attempts or timeouts >= timeout_attempts:
-                    raise ProviderError(
-                        message, code="network", provider=self.provider.id
-                    ) from exc
+                    raise ProviderError(message, code="network", provider=self.provider.id) from exc
                 delay = self.policy.delay(attempt - 1)
                 await self._notify_retry(
                     on_retry,
@@ -393,9 +380,9 @@ def _stream_error(chunk: dict) -> tuple[int, str] | None:
     if not error:
         return None
     if isinstance(error, dict):
-        message = str(
-            error.get("message") or error.get("detail") or error or "Provider error"
-        )[:600]
+        message = str(error.get("message") or error.get("detail") or error or "Provider error")[
+            :600
+        ]
         raw_status = error.get("status") or error.get("code") or error.get("type")
         status = 0
         if isinstance(raw_status, int):
@@ -410,7 +397,6 @@ def _stream_error(chunk: dict) -> tuple[int, str] | None:
                 status = 402
         return status, message
     return 0, str(error or "Provider error")[:600]
-
 
 
 def _error_detail(body: str) -> str:

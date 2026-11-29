@@ -42,7 +42,9 @@ def db_of(request: Request) -> Database:
 
 
 def _chat_dir(chat_id: str, kind: str) -> Path:
-    return CONFIG.chat_outputs_dir(chat_id) if kind == "outputs" else CONFIG.chat_uploads_dir(chat_id)
+    return (
+        CONFIG.chat_outputs_dir(chat_id) if kind == "outputs" else CONFIG.chat_uploads_dir(chat_id)
+    )
 
 
 async def _require_chat(request: Request, chat_id: str) -> None:
@@ -83,11 +85,16 @@ def _extract_text(name: str, mime: str, raw: bytes) -> str:
             return text[:100_000]
         except Exception:
             return ""
-    if suffix in TEXT_SUFFIXES or mime.startswith("text/") or mime in {
-        "application/json",
-        "application/xml",
-        "application/x-yaml",
-    }:
+    if (
+        suffix in TEXT_SUFFIXES
+        or mime.startswith("text/")
+        or mime
+        in {
+            "application/json",
+            "application/xml",
+            "application/x-yaml",
+        }
+    ):
         if b"\x00" in raw[:4096]:
             return ""
         return raw.decode("utf-8", "replace")[:100_000]
@@ -105,7 +112,9 @@ def _file_response(file_path: Path, download: bool = False) -> FileResponse:
     suffix = file_path.suffix.lower()
     active = suffix in ACTIVE_SUFFIXES
     media_type = (
-        "text/plain" if active else (mimetypes.guess_type(file_path.name)[0] or "application/octet-stream")
+        "text/plain"
+        if active
+        else (mimetypes.guess_type(file_path.name)[0] or "application/octet-stream")
     )
     return FileResponse(
         file_path,

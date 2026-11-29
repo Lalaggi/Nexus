@@ -13,7 +13,10 @@ async def task_create(ctx: ToolContext, args: dict) -> ToolResult:
         return ToolResult(content="A task title is required.", ok=False)
     current = await ctx.db.list_tasks(ctx.chat_id)
     if len(current) >= 25:
-        return ToolResult(content="This conversation already has 25 tasks. Finish or reuse existing ones.", ok=False)
+        return ToolResult(
+            content="This conversation already has 25 tasks. Finish or reuse existing ones.",
+            ok=False,
+        )
     status = str(args.get("status") or "pending")
     if status not in STATUSES:
         status = "pending"
@@ -46,7 +49,9 @@ async def task_update(ctx: ToolContext, args: dict) -> ToolResult:
     updated = await ctx.db.update_task(task_id, **fields)
     await ctx.notify_tasks()
     return ToolResult(
-        content=f"Updated task {task_id}: {updated['title']} [{updated['status']}]" if updated else "Task updated.",
+        content=f"Updated task {task_id}: {updated['title']} [{updated['status']}]"
+        if updated
+        else "Task updated.",
         summary=f"Task → {fields.get('status', 'updated')}",
         data={"task": updated},
     )
@@ -87,7 +92,10 @@ register(
             "type": "object",
             "properties": {
                 "title": {"type": "string", "description": "Short imperative task title."},
-                "detail": {"type": "string", "description": "Optional acceptance criteria or notes."},
+                "detail": {
+                    "type": "string",
+                    "description": "Optional acceptance criteria or notes.",
+                },
                 "status": {"type": "string", "enum": STATUSES},
             },
             "required": ["title"],
@@ -105,7 +113,10 @@ register(
         parameters={
             "type": "object",
             "properties": {
-                "task_id": {"type": "string", "description": "Task ID shown by task_create/task_list."},
+                "task_id": {
+                    "type": "string",
+                    "description": "Task ID shown by task_create/task_list.",
+                },
                 "status": {"type": "string", "enum": STATUSES},
                 "title": {"type": "string"},
                 "detail": {"type": "string"},

@@ -297,9 +297,7 @@ class Database:
         NIM and OpenRouter so a fresh instance has a working model out of the
         box without any sync step.
         """
-        count = await self._fetchone(
-            "SELECT COUNT(*) AS n FROM model_catalog"
-        )
+        count = await self._fetchone("SELECT COUNT(*) AS n FROM model_catalog")
         if count and count["n"] > 0:
             return
         stamp = now()
@@ -486,9 +484,7 @@ class Database:
             ) newest ON newest.chat_id = m.chat_id AND newest.seq = m.seq
             """
         )
-        previews = {
-            row["chat_id"]: self._decrypt(row["content"]) for row in latest_rows
-        }
+        previews = {row["chat_id"]: self._decrypt(row["content"]) for row in latest_rows}
         for row in rows:
             preview = previews.get(row["id"], "")
             row["preview"] = preview.strip().replace("\n", " ")[:120]
@@ -497,7 +493,11 @@ class Database:
         return rows
 
     async def create_chat(
-        self, title: str, goal: str = "", model: str = "nemotron-3.5-super-vl", provider: str = "auto"
+        self,
+        title: str,
+        goal: str = "",
+        model: str = "nemotron-3.5-super-vl",
+        provider: str = "auto",
     ) -> dict:
         chat_id = new_id("c")
         stamp = now()
@@ -899,9 +899,7 @@ class Database:
         return versions.get(message_id, [])
 
     async def get_message_version(self, version_id: str) -> dict | None:
-        row = await self._fetchone(
-            "SELECT * FROM message_versions WHERE id = ?", (version_id,)
-        )
+        row = await self._fetchone("SELECT * FROM message_versions WHERE id = ?", (version_id,))
         return self._decrypt_version(row)
 
     async def latest_version_for_reply(
@@ -1148,9 +1146,7 @@ class Database:
         return rows
 
     async def get_note(self, key: str) -> dict | None:
-        row = await self._fetchone(
-            "SELECT * FROM user_notes WHERE key = ?", (key.strip().lower(),)
-        )
+        row = await self._fetchone("SELECT * FROM user_notes WHERE key = ?", (key.strip().lower(),))
         if row is not None:
             row["value"] = self._decrypt(row.get("value"))
         return row
@@ -1186,21 +1182,15 @@ class Database:
         return await self.get_note(key)  # type: ignore[return-value]
 
     async def delete_note(self, key: str) -> None:
-        await self.conn.execute(
-            "DELETE FROM user_notes WHERE key = ?", (key.strip().lower(),)
-        )
+        await self.conn.execute("DELETE FROM user_notes WHERE key = ?", (key.strip().lower(),))
         await self.conn.commit()
 
     # ---------------------------------------------------------------- custom models
     async def list_custom_models(self) -> list[dict]:
-        return await self._fetchall(
-            "SELECT * FROM custom_models ORDER BY name ASC"
-        )
+        return await self._fetchall("SELECT * FROM custom_models ORDER BY name ASC")
 
     async def get_custom_model(self, model_id: str) -> dict | None:
-        return await self._fetchone(
-            "SELECT * FROM custom_models WHERE model_id = ?", (model_id,)
-        )
+        return await self._fetchone("SELECT * FROM custom_models WHERE model_id = ?", (model_id,))
 
     async def add_custom_model(self, name: str, model_id: str) -> dict | None:
         existing = await self.get_custom_model(model_id)
@@ -1221,15 +1211,11 @@ class Database:
         return await self.get_custom_model(model_id_clean)
 
     async def delete_custom_model(self, model_id: str) -> None:
-        await self.conn.execute(
-            "DELETE FROM custom_models WHERE model_id = ?", (model_id,)
-        )
+        await self.conn.execute("DELETE FROM custom_models WHERE model_id = ?", (model_id,))
         await self.conn.commit()
 
     # ---------------------------------------------------------------- model catalog
-    async def list_model_catalog(
-        self, enabled_only: bool = False
-    ) -> list[dict]:
+    async def list_model_catalog(self, enabled_only: bool = False) -> list[dict]:
         if enabled_only:
             return await self._fetchall(
                 "SELECT * FROM model_catalog WHERE enabled = 1 "
@@ -1241,9 +1227,7 @@ class Database:
         )
 
     async def get_model_catalog_entry(self, catalog_id: str) -> dict | None:
-        return await self._fetchone(
-            "SELECT * FROM model_catalog WHERE id = ?", (catalog_id,)
-        )
+        return await self._fetchone("SELECT * FROM model_catalog WHERE id = ?", (catalog_id,))
 
     async def get_default_model_catalog_entry(self) -> dict | None:
         return await self._fetchone(
@@ -1259,9 +1243,7 @@ class Database:
         )
         return row["model_id"] if row else None
 
-    async def get_model_catalog_entry_by_model(
-        self, provider: str, model_id: str
-    ) -> dict | None:
+    async def get_model_catalog_entry_by_model(self, provider: str, model_id: str) -> dict | None:
         return await self._fetchone(
             "SELECT * FROM model_catalog WHERE provider = ? AND model_id = ?",
             (provider, model_id),
@@ -1329,9 +1311,7 @@ class Database:
 
     async def set_model_catalog_default(self, catalog_id: str) -> None:
         """Make one entry the default and clear the default flag on all others."""
-        await self.conn.execute(
-            "UPDATE model_catalog SET is_default = 0"
-        )
+        await self.conn.execute("UPDATE model_catalog SET is_default = 0")
         await self.conn.execute(
             "UPDATE model_catalog SET is_default = 1, updated_at = ? WHERE id = ?",
             (now(), catalog_id),
@@ -1339,7 +1319,5 @@ class Database:
         await self.conn.commit()
 
     async def delete_model_catalog_entry(self, catalog_id: str) -> None:
-        await self.conn.execute(
-            "DELETE FROM model_catalog WHERE id = ?", (catalog_id,)
-        )
+        await self.conn.execute("DELETE FROM model_catalog WHERE id = ?", (catalog_id,))
         await self.conn.commit()

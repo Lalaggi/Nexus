@@ -234,7 +234,9 @@ async def webfetch(ctx: ToolContext, args: dict) -> ToolResult:
             title, text = _extract_html(raw, current)
 
     if not text.strip():
-        return ToolResult(content=f"No readable text found at {current}.", ok=False, summary="Empty page")
+        return ToolResult(
+            content=f"No readable text found at {current}.", ok=False, summary="Empty page"
+        )
 
     clipped = text[:max_chars]
     suffix = ""

@@ -127,8 +127,7 @@ async def email_list(ctx: ToolContext, args: dict) -> ToolResult:
     for t in items:
         marker = " ●" if t["unread_count"] > 0 else ""
         lines.append(
-            f"  {t['id']} {t['subject'] or '(no subject)'} — "
-            f"{t['unread_count']} unread{marker}"
+            f"  {t['id']} {t['subject'] or '(no subject)'} — {t['unread_count']} unread{marker}"
         )
     return _success("\n".join(lines), "Email threads listed", {"threads": items})
 
@@ -173,7 +172,10 @@ async def email_read(ctx: ToolContext, args: dict) -> ToolResult:
         elif message.text:
             body = message.text
             if len(body) > MAX_BODY_CHARS:
-                body = body[:MAX_BODY_CHARS] + f"\n…[truncated {len(message.text) - MAX_BODY_CHARS:,} chars]"
+                body = (
+                    body[:MAX_BODY_CHARS]
+                    + f"\n…[truncated {len(message.text) - MAX_BODY_CHARS:,} chars]"
+                )
             lines.append(f"    {body}")
         else:
             lines.append("    (no text body)")
@@ -301,7 +303,7 @@ async def email_reply(ctx: ToolContext, args: dict) -> ToolResult:
                 ),
             )
             return _success(
-                f"Replied to {from_address} — \"{subject}\" (status: {result.status}).",
+                f'Replied to {from_address} — "{subject}" (status: {result.status}).',
                 "Email sent",
                 {
                     "thread_id": thread.id,
@@ -333,7 +335,7 @@ async def email_reply(ctx: ToolContext, args: dict) -> ToolResult:
             ),
         )
         return _success(
-            f"Draft created for {from_address} — \"{subject}\". "
+            f'Draft created for {from_address} — "{subject}". '
             "It awaits your approval in Zurchin before anything is sent.",
             "Email draft created",
             {

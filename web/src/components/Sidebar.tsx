@@ -15,17 +15,20 @@ function initials(name: string): string {
   );
 }
 
-export default forwardRef<HTMLDivElement, {
-  chats: Chat[];
-  activeId: string | null;
-  settings: SettingsSnapshot | null;
-  onSelect: (id: string) => void;
-  onNew: () => void;
-  onDelete: (id: string) => void;
-  onRefresh?: () => void;
-  onSettings: () => void;
-  onCollapse: () => void;
-}>(function Sidebar(
+export default forwardRef<
+  HTMLDivElement,
+  {
+    chats: Chat[];
+    activeId: string | null;
+    settings: SettingsSnapshot | null;
+    onSelect: (id: string) => void;
+    onNew: () => void;
+    onDelete: (id: string) => void;
+    onRefresh?: () => void;
+    onSettings: () => void;
+    onCollapse: () => void;
+  }
+>(function Sidebar(
   {
     chats,
     activeId,
@@ -59,7 +62,7 @@ export default forwardRef<HTMLDivElement, {
     return chats.filter(
       (chat) =>
         chat.title.toLowerCase().includes(needle) ||
-        (chat.preview ?? '').toLowerCase().includes(needle),
+        (chat.preview ?? '').toLowerCase().includes(needle)
     );
   }, [chats, query]);
 

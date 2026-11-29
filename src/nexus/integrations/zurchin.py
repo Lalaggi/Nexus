@@ -221,8 +221,7 @@ class ZurchinClient:
             },
         )
         threads = [
-            self._thread_from_payload(row, include_messages=False)
-            for row in data.get("data", [])
+            self._thread_from_payload(row, include_messages=False) for row in data.get("data", [])
         ]
         if unread_only:
             threads = [t for t in threads if t.unread_count > 0]
@@ -249,9 +248,7 @@ class ZurchinClient:
                 f"Zurchin /email/threads/{thread_id} returned an unexpected payload "
                 f"(expected a JSON object, got {type(data).__name__}).",
             )
-        return self._thread_from_payload(
-            data, include_messages=True, raw_messages=raw_messages
-        )
+        return self._thread_from_payload(data, include_messages=True, raw_messages=raw_messages)
 
     @staticmethod
     def _normalize_messages(raw_messages: Any) -> list[dict[str, Any]]:
@@ -308,17 +305,13 @@ class ZurchinClient:
         payload: dict[str, Any] = {"to": to, "subject": subject, "text": text}
         if reply_to:
             payload["reply_to"] = reply_to
-        data = await self._request(
-            "POST", f"/email/inboxes/{self.inbox_id}/drafts", json=payload
-        )
+        data = await self._request("POST", f"/email/inboxes/{self.inbox_id}/drafts", json=payload)
         draft_id = data["id"]
         status = data.get("status", "draft")
 
         # Ask a person to approve it. Returns 202 with status "held".
         try:
-            approved = await self._request(
-                "POST", f"/email/drafts/{draft_id}/approval", json=None
-            )
+            approved = await self._request("POST", f"/email/drafts/{draft_id}/approval", json=None)
             status = approved.get("status", status)
         except ZurchinError as exc:
             # If the key lacks draft approval rights, leave the draft as-is.
@@ -340,9 +333,7 @@ class ZurchinClient:
         headers: dict[str, str] = {}
         if idempotency_key:
             headers["Idempotency-Key"] = idempotency_key
-        data = await self._request(
-            "POST", f"/email/inboxes/{self.inbox_id}/messages", json=payload
-        )
+        data = await self._request("POST", f"/email/inboxes/{self.inbox_id}/messages", json=payload)
         return SendResult(
             message_id=data["id"],
             thread_id=data.get("thread_id"),

@@ -44,9 +44,7 @@ export function useDrag({
     // Never intercept touches on focusable form elements.
     if (
       target &&
-      (target.tagName === 'INPUT' ||
-        target.tagName === 'TEXTAREA' ||
-        target.tagName === 'SELECT')
+      (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')
     ) {
       return;
     }

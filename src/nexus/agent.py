@@ -142,7 +142,9 @@ def _text_of(content: Any) -> str:
         return content
     if isinstance(content, list):
         return " ".join(
-            part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text"
+            part.get("text", "")
+            for part in content
+            if isinstance(part, dict) and part.get("type") == "text"
         )
     return ""
 
@@ -205,7 +207,9 @@ async def build_context(db: Database, chat_id: str, skip_ids: set[str] | None = 
         if notes:
             full_text = (full_text + "\n\n" if full_text else "") + "\n\n".join(notes)
         if parts:
-            parts.insert(0, {"type": "text", "text": full_text or "Please look at the attached image."})
+            parts.insert(
+                0, {"type": "text", "text": full_text or "Please look at the attached image."}
+            )
             messages.append({"role": "user", "content": parts})
         elif full_text.strip():
             messages.append({"role": "user", "content": full_text})
@@ -328,8 +332,7 @@ def _elide_tool_outputs(messages: list[dict], entries: list[dict]) -> None:
         if keep >= len(content):
             continue
         clipped = (
-            content[:keep]
-            + f"\n...[clipped to stay within the {budget:,}-character turn budget]"
+            content[:keep] + f"\n...[clipped to stay within the {budget:,}-character turn budget]"
         )
         messages[entry["index"]]["content"] = clipped
         total -= len(content) - len(clipped)
@@ -483,9 +486,7 @@ async def run_turn(
                     await emit({"type": "reasoning", "text": reasoning})
                 for delta in deltas:
                     index = int(delta.get("index", 0))
-                    entry = calls.setdefault(
-                        index, {"id": "", "name": "", "arguments": ""}
-                    )
+                    entry = calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
                     if delta.get("id"):
                         entry["id"] = delta["id"]
                     function = delta.get("function") or {}
@@ -523,9 +524,7 @@ async def run_turn(
                         "provider": resolved.provider.id,
                     }
                 )
-                messages.append(
-                    {"role": "user", "content": CONTINUE_AFTER_OUTPUT_LIMIT}
-                )
+                messages.append({"role": "user", "content": CONTINUE_AFTER_OUTPUT_LIMIT})
                 continue
 
             if step_finish:
@@ -579,14 +578,23 @@ async def run_turn(
                 event = {
                     "id": call["id"],
                     "name": name,
-                    "args": parsed_args if isinstance(parsed_args, dict) else {"raw": str(parsed_args)[:1000]},
+                    "args": parsed_args
+                    if isinstance(parsed_args, dict)
+                    else {"raw": str(parsed_args)[:1000]},
                     "ok": result.ok,
                     "summary": result.summary,
                     "duration": round(time.monotonic() - tool_started, 2),
                     "data": _compact_data(name, result.data),
                 }
                 tool_events.append(event)
-                await emit({"type": "tool_result", **{k: event[k] for k in ("id", "name", "ok", "summary", "duration", "data")}})
+                await emit(
+                    {
+                        "type": "tool_result",
+                        **{
+                            k: event[k] for k in ("id", "name", "ok", "summary", "duration", "data")
+                        },
+                    }
+                )
                 messages.append(
                     {
                         "role": "tool",
@@ -618,9 +626,7 @@ async def run_turn(
                 remaining = max(0, CONFIG.vision_max_images_per_turn - images_sent)
                 visuals = step_visuals[:remaining]
                 if visuals:
-                    labels = ", ".join(
-                        str(item.get("label") or "image") for item in visuals
-                    )
+                    labels = ", ".join(str(item.get("label") or "image") for item in visuals)
                     visual_parts: list[dict[str, Any]] = [
                         {
                             "type": "text",
@@ -634,9 +640,7 @@ async def run_turn(
                         visual_parts.append(
                             {
                                 "type": "image_url",
-                                "image_url": {
-                                    "url": f"data:{item['mime']};base64,{item['data']}"
-                                },
+                                "image_url": {"url": f"data:{item['mime']};base64,{item['data']}"},
                             }
                         )
                     messages.append({"role": "user", "content": visual_parts})
@@ -728,11 +732,7 @@ async def run_turn(
         # Generate a topic-based chat title on the first nexus turn.
         try:
             chat = await db.get_chat(chat_id)
-            if (
-                not cancelled
-                and chat
-                and chat.get("title") in {"", "New chat"}
-            ):
+            if not cancelled and chat and chat.get("title") in {"", "New chat"}:
                 messages = await db.list_messages(chat_id)
                 assistant_count = sum(1 for m in messages if m["role"] == "assistant")
                 print(f"[title] chat title={chat.get('title')!r} assistant_count={assistant_count}")
@@ -760,7 +760,11 @@ async def run_turn(
             versions = final_message.get("versions", [])
             final_version_id = final_message.get("active_version_id", "")
             final_version = next(
-                (version.get("version", 1) for version in versions if version.get("id") == final_version_id),
+                (
+                    version.get("version", 1)
+                    for version in versions
+                    if version.get("id") == final_version_id
+                ),
                 1,
             )
             await emit(

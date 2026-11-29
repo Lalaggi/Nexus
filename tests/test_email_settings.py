@@ -75,7 +75,9 @@ async def test_email_endpoints(monkeypatch, client):
     import nexus.routes.settings as settings_mod
 
     monkeypatch.setattr(
-        settings_mod, "ZurchinClient", lambda api_key, inbox_id: FakeZurchinClient(api_key, inbox_id)
+        settings_mod,
+        "ZurchinClient",
+        lambda api_key, inbox_id: FakeZurchinClient(api_key, inbox_id),
     )
 
     # No key configured yet.

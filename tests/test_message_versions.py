@@ -78,9 +78,7 @@ async def test_assistant_reply_links_to_active_user_version(tmp_path):
     assert assistant2["versions"][0]["reply_to_version_id"] == edited_user["active_version_id"]
 
     # The latest version replying to the user's active version is assistant2's.
-    latest = await db.latest_version_for_reply(
-        assistant2["id"], edited_user["active_version_id"]
-    )
+    latest = await db.latest_version_for_reply(assistant2["id"], edited_user["active_version_id"])
     assert latest["message_id"] == assistant2["id"]
     await db.close()
 

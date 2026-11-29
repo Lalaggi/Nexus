@@ -104,11 +104,7 @@ export default function Composer({
               const kind = attachmentKind(attachment.mime);
               return (
                 <span key={attachment.id} className={`pending-file ${kind}`}>
-                  {kind === 'image' ? (
-                    <img src={attachment.url} alt="" />
-                  ) : (
-                    <FileText size={15} />
-                  )}
+                  {kind === 'image' ? <img src={attachment.url} alt="" /> : <FileText size={15} />}
                   <span className="pending-name">{attachment.name}</span>
                   <span className="pending-size">{formatBytes(attachment.size)}</span>
                   <button
@@ -128,7 +124,12 @@ export default function Composer({
         {editing && (
           <div className="composer-edit-banner">
             <span>Editing a message</span>
-            <button type="button" onClick={onCancelEdit} aria-label="Cancel editing" title="Cancel editing">
+            <button
+              type="button"
+              onClick={onCancelEdit}
+              aria-label="Cancel editing"
+              title="Cancel editing"
+            >
               <X size={16} />
             </button>
           </div>
@@ -187,7 +188,12 @@ export default function Composer({
           </div>
           <div className="composer-right">
             {streaming ? (
-              <button type="button" className="send-btn stop" onClick={onStop} aria-label="Stop generating">
+              <button
+                type="button"
+                className="send-btn stop"
+                onClick={onStop}
+                aria-label="Stop generating"
+              >
                 <Square size={15} fill="currentColor" />
               </button>
             ) : (

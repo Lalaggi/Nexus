@@ -65,9 +65,7 @@ def _budget_bytes() -> int:
 def _encode_jpeg(image: Image.Image) -> tuple[str, int, int]:
     """Downscale and JPEG-encode one image, staying under the payload budget."""
     image = ImageOps.exif_transpose(image)
-    if image.mode in {"RGBA", "LA"} or (
-        image.mode == "P" and "transparency" in image.info
-    ):
+    if image.mode in {"RGBA", "LA"} or (image.mode == "P" and "transparency" in image.info):
         rgba = image.convert("RGBA")
         flattened = Image.new("RGB", rgba.size, (255, 255, 255))
         flattened.paste(rgba, mask=rgba.split()[-1])
@@ -99,7 +97,9 @@ def _encode_jpeg(image: Image.Image) -> tuple[str, int, int]:
 
 def render_image(path: Path) -> RenderedMedia:
     if path.stat().st_size > CONFIG.vision_max_file_mb * 1024 * 1024:
-        raise MediaError(f"{path.name} is larger than the {CONFIG.vision_max_file_mb} MB vision limit.")
+        raise MediaError(
+            f"{path.name} is larger than the {CONFIG.vision_max_file_mb} MB vision limit."
+        )
     try:
         with Image.open(path) as image:
             image.load()
@@ -133,7 +133,9 @@ def extract_pdf_text(path: Path, max_chars: int = 30_000) -> str:
 
 def render_pdf(path: Path) -> RenderedMedia:
     if path.stat().st_size > CONFIG.vision_max_file_mb * 1024 * 1024:
-        raise MediaError(f"{path.name} is larger than the {CONFIG.vision_max_file_mb} MB vision limit.")
+        raise MediaError(
+            f"{path.name} is larger than the {CONFIG.vision_max_file_mb} MB vision limit."
+        )
     try:
         document = pdfium.PdfDocument(str(path))
     except Exception as exc:

@@ -61,9 +61,10 @@
   --dur-short: 180ms;
   --dur-med: 320ms;
 
-  --font: "Google Sans", "Google Sans Text", system-ui, -apple-system, "Segoe UI", Roboto,
-    "Helvetica Neue", sans-serif;
-  --mono: ui-monospace, "SF Mono", "Cascadia Code", "Roboto Mono", Menlo, monospace;
+  --font:
+    'Google Sans', 'Google Sans Text', system-ui, -apple-system, 'Segoe UI', Roboto,
+    'Helvetica Neue', sans-serif;
+  --mono: ui-monospace, 'SF Mono', 'Cascadia Code', 'Roboto Mono', Menlo, monospace;
   --sidebar-width: 296px;
 
   color-scheme: dark;
@@ -1276,11 +1277,11 @@ a {
   color: var(--on-surface);
 }
 
-.markdown> :first-child {
+.markdown > :first-child {
   margin-top: 0;
 }
 
-.markdown> :last-child {
+.markdown > :last-child {
   margin-bottom: 0;
 }
 
@@ -1399,7 +1400,7 @@ a {
   overflow-y: hidden;
 }
 
-.markdown .katex-display>.katex {
+.markdown .katex-display > .katex {
   font-size: 1.1em;
 }
 
@@ -1564,7 +1565,7 @@ a {
   overflow: hidden;
 }
 
-.worklog>summary {
+.worklog > summary {
   list-style: none;
   display: flex;
   align-items: center;
@@ -1576,11 +1577,11 @@ a {
   font-size: 12px;
 }
 
-.worklog>summary::-webkit-details-marker {
+.worklog > summary::-webkit-details-marker {
   display: none;
 }
 
-.worklog>summary:hover {
+.worklog > summary:hover {
   background: var(--surface-container);
 }
 
@@ -1639,7 +1640,7 @@ a {
   box-shadow: inset 2px 0 0 var(--error);
 }
 
-.work-group>summary {
+.work-group > summary {
   list-style: none;
   display: flex;
   align-items: center;
@@ -1651,11 +1652,11 @@ a {
   font-size: 11.5px;
 }
 
-.work-group>summary::-webkit-details-marker {
+.work-group > summary::-webkit-details-marker {
   display: none;
 }
 
-.work-group>summary:hover {
+.work-group > summary:hover {
   background: var(--surface-container-high);
 }
 
@@ -1675,7 +1676,7 @@ a {
 }
 
 .reasoning-icon::after {
-  content: "";
+  content: '';
   width: 6px;
   height: 6px;
   border-radius: 50%;
@@ -1898,7 +1899,7 @@ a {
   margin-top: 6px;
 }
 
-.tool-stream>span {
+.tool-stream > span {
   font-size: 9.5px;
   text-transform: uppercase;
   letter-spacing: 0.08em;
@@ -2005,7 +2006,6 @@ a {
 }
 
 @keyframes pulse {
-
   0%,
   70%,
   100% {
@@ -3284,9 +3284,9 @@ a {
   opacity: 0.85;
 }
 
-.field input[type="text"],
-.field input[type="password"],
-.field input[type="number"] {
+.field input[type='text'],
+.field input[type='password'],
+.field input[type='number'] {
   height: 38px;
   padding: 0 11px;
   border: 1px solid var(--outline-variant);
@@ -3337,15 +3337,15 @@ a {
   color: var(--error);
 }
 
-.field input[type="range"] {
+.field input[type='range'] {
   width: 100%;
   margin-top: 10px;
 }
 
 /* Material 3 filled text input / select — consistent density per m3 specs */
-.field input[type="text"],
-.field input[type="password"],
-.field input[type="number"],
+.field input[type='text'],
+.field input[type='password'],
+.field input[type='number'],
 .field select {
   height: 40px;
   padding: 0 16px;
@@ -3455,7 +3455,7 @@ a {
   border-bottom: 0;
 }
 
-.kv>span:first-child {
+.kv > span:first-child {
   color: var(--muted);
   flex: none;
 }
@@ -3586,7 +3586,7 @@ a {
   }
 }
 
-.status-pill+.section-note {
+.status-pill + .section-note {
   margin-top: 8px;
 }
 
@@ -3850,26 +3850,28 @@ a {
   height: 18px;
   border-radius: 50%;
   background: var(--on-surface-variant);
-  transition: transform 0.2s var(--ease-emphasized), background 0.2s var(--ease-emphasized);
+  transition:
+    transform 0.2s var(--ease-emphasized),
+    background 0.2s var(--ease-emphasized);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
 }
 
-.catalog-toggle input:checked+.catalog-toggle-thumb {
+.catalog-toggle input:checked + .catalog-toggle-thumb {
   transform: translateX(20px);
   background: var(--primary);
 }
 
-.catalog-toggle input:checked~.catalog-toggle::before {
+.catalog-toggle input:checked ~ .catalog-toggle::before {
   background: var(--primary-container);
 }
 
-.catalog-toggle input:disabled+.catalog-toggle-thumb {
+.catalog-toggle input:disabled + .catalog-toggle-thumb {
   background: #a9a9a9;
   cursor: not-allowed;
   opacity: 0.6;
 }
 
-.catalog-toggle input:disabled~.catalog-toggle::before {
+.catalog-toggle input:disabled ~ .catalog-toggle::before {
   opacity: 0.4;
   cursor: not-allowed;
 }
@@ -4395,7 +4397,7 @@ a {
     gap: 9px;
   }
 
-  .nexus-message>.brandmark {
+  .nexus-message > .brandmark {
     width: 26px !important;
     height: 26px !important;
   }
@@ -4420,7 +4422,6 @@ a {
 }
 
 @media (prefers-reduced-motion: reduce) {
-
   *,
   *::before,
   *::after {

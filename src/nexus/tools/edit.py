@@ -57,8 +57,21 @@ def _normalize_for_match(value: str) -> str:
         .replace("―", "-")
         .replace("−", "-")
     )
-    value = value.replace("\u00A0", " ")
-    for ch in ("\u2002", "\u2003", "\u2004", "\u2005", "\u2006", "\u2007", "\u2008", "\u2009", "\u200A", "\u202F", "\u205F", "\u3000"):
+    value = value.replace("\u00a0", " ")
+    for ch in (
+        "\u2002",
+        "\u2003",
+        "\u2004",
+        "\u2005",
+        "\u2006",
+        "\u2007",
+        "\u2008",
+        "\u2009",
+        "\u200a",
+        "\u202f",
+        "\u205f",
+        "\u3000",
+    ):
         value = value.replace(ch, " ")
     return value
 
@@ -121,11 +134,16 @@ def _find_line_occurrences(content: str, search: str) -> list[tuple[int, int]]:
         last = actual[-1]
         if trailing_newline and not last["newline"]:
             continue
-        candidates.append((actual[0]["start"], last["end"] if trailing_newline else last["content_end"]))
+        candidates.append(
+            (actual[0]["start"], last["end"] if trailing_newline else last["content_end"])
+        )
 
     result: list[tuple[int, int]] = []
     for candidate in candidates:
-        if any(existing["end"] > candidate[0] and existing["start"] < candidate[1] for existing in result):
+        if any(
+            existing["end"] > candidate[0] and existing["start"] < candidate[1]
+            for existing in result
+        ):
             continue
         result.append(candidate)
     return result
@@ -272,9 +290,8 @@ def _miss_hint(source: str, old_string: str, new_string: str) -> str | None:
     """A short hint for a missed ``old_string`` so the next attempt can succeed."""
     view = source.replace(CRLF, "\n")
     replacement = new_string.replace(CRLF, "\n")
-    if (
-        len(replacement.strip()) >= 20
-        and _normalize_for_match(replacement) in _normalize_for_match(view)
+    if len(replacement.strip()) >= 20 and _normalize_for_match(replacement) in _normalize_for_match(
+        view
     ):
         return "new_string is already in the file, so this edit may already be applied."
 
@@ -415,9 +432,7 @@ async def edit_file(ctx: ToolContext, args: dict) -> ToolResult:
         )
     if old_string == "":
         return ToolResult(
-            content=(
-                "old_string must not be empty. Use write_file to create or overwrite a file."
-            ),
+            content=("old_string must not be empty. Use write_file to create or overwrite a file."),
             ok=False,
             summary="Empty old_string",
         )

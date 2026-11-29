@@ -34,11 +34,11 @@ export default function Connect({
       console.error('[Connect] probe failed:', base, err);
       if (err instanceof DOMException && err.name === 'AbortError') {
         setError(
-          'The server did not respond. Check the address and your Wi-Fi/Tailscale connection.',
+          'The server did not respond. Check the address and your Wi-Fi/Tailscale connection.'
         );
       } else if (err instanceof TypeError) {
         setError(
-          'Could not reach that server. Make sure the server is running on 0.0.0.0 (not 127.0.0.1), the address is reachable from this device (try opening it in the device browser), and port 8848 is not blocked by a firewall.',
+          'Could not reach that server. Make sure the server is running on 0.0.0.0 (not 127.0.0.1), the address is reachable from this device (try opening it in the device browser), and port 8848 is not blocked by a firewall.'
         );
       } else {
         setError(err instanceof Error ? err.message : 'Could not reach that server.');
@@ -55,8 +55,8 @@ export default function Connect({
         <span className="sheet-kicker">Nexus for Android</span>
         <h1>Connect to your server</h1>
         <p>
-          Enter the address of your self-hosted Nexus. The app remembers it and talks to that
-          server directly.
+          Enter the address of your self-hosted Nexus. The app remembers it and talks to that server
+          directly.
         </p>
 
         <label className="field">

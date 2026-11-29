@@ -20,10 +20,41 @@ from ..media import (
 from .base import Tool, ToolContext, ToolResult, register
 
 TEXT_SUFFIXES = {
-    ".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".jsonl", ".yaml", ".yml",
-    ".toml", ".ini", ".cfg", ".log", ".xml", ".html", ".htm", ".css", ".js", ".jsx",
-    ".ts", ".tsx", ".py", ".rb", ".go", ".rs", ".java", ".c", ".h", ".cpp", ".sh",
-    ".sql", ".tex", ".rst", ".srt", ".vtt",
+    ".txt",
+    ".md",
+    ".markdown",
+    ".csv",
+    ".tsv",
+    ".json",
+    ".jsonl",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".ini",
+    ".cfg",
+    ".log",
+    ".xml",
+    ".html",
+    ".htm",
+    ".css",
+    ".js",
+    ".jsx",
+    ".ts",
+    ".tsx",
+    ".py",
+    ".rb",
+    ".go",
+    ".rs",
+    ".java",
+    ".c",
+    ".h",
+    ".cpp",
+    ".sh",
+    ".sql",
+    ".tex",
+    ".rst",
+    ".srt",
+    ".vtt",
 }
 
 
@@ -239,9 +270,7 @@ READ_PARAMETERS = {
 }
 
 
-async def _read_visual(
-    ctx: ToolContext, path: Path, max_chars: int
-) -> ToolResult:
+async def _read_visual(ctx: ToolContext, path: Path, max_chars: int) -> ToolResult:
     """Return an image/PDF as native visual content for a vision model."""
     sandbox_path = _sandbox_path(path, ctx.chat_id)
     suffix = path.suffix.lower()
@@ -312,9 +341,7 @@ async def _read_visual(
                 "the request small.]"
             )
         if rendered.text:
-            lines.append(
-                "Extracted text (up to 60 pages):\n\n" + rendered.text[:max_chars]
-            )
+            lines.append("Extracted text (up to 60 pages):\n\n" + rendered.text[:max_chars])
         content = "\n\n".join(lines)
         summary = f"Viewed {len(rendered.items)} page(s) of {path.name}"
 

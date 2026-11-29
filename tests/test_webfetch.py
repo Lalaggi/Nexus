@@ -23,9 +23,7 @@ async def test_prepare_request_pins_the_resolved_address(monkeypatch):
 
     monkeypatch.setattr(webfetch, "_resolve_public", fake_resolve)
 
-    pinned, headers, extensions = await webfetch._prepare_request(
-        "https://example.com/report?id=3"
-    )
+    pinned, headers, extensions = await webfetch._prepare_request("https://example.com/report?id=3")
 
     # The hostname is resolved exactly once; the request itself goes to the
     # validated address so a second DNS answer cannot redirect it to localhost.
@@ -38,9 +36,7 @@ async def test_prepare_request_pins_the_resolved_address(monkeypatch):
 async def test_prepare_request_keeps_explicit_port_and_http_semantics(monkeypatch):
     monkeypatch.setattr(webfetch, "_resolve_public", lambda host, port: "93.184.216.34")
 
-    pinned, headers, extensions = await webfetch._prepare_request(
-        "http://example.com:8080/path"
-    )
+    pinned, headers, extensions = await webfetch._prepare_request("http://example.com:8080/path")
 
     assert pinned == "http://93.184.216.34:8080/path"
     assert headers == {"Host": "example.com:8080"}
@@ -59,9 +55,7 @@ async def test_prepare_request_brackets_ipv6_addresses(monkeypatch):
 async def test_prepare_request_brackets_ipv6_host_header(monkeypatch):
     monkeypatch.setattr(webfetch, "_resolve_public", lambda host, port: "2606:2800:220:1::1")
 
-    pinned, headers, _extensions = await webfetch._prepare_request(
-        "https://[2606:2800:220:1::1]/"
-    )
+    pinned, headers, _extensions = await webfetch._prepare_request("https://[2606:2800:220:1::1]/")
 
     assert pinned == "https://[2606:2800:220:1::1]:443/"
     assert headers["Host"] == "[2606:2800:220:1::1]"

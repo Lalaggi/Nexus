@@ -271,11 +271,7 @@ export default function SettingsDialog({
   };
 
   const handleToggleCatalog = async (catalog_id: string, enabled: boolean) => {
-    setCatalogModels(
-      catalogModels.map((m) =>
-        m.id === catalog_id ? { ...m, enabled } : m,
-      ),
-    );
+    setCatalogModels(catalogModels.map((m) => (m.id === catalog_id ? { ...m, enabled } : m)));
     try {
       await toggleCatalogModel(catalog_id, enabled);
     } catch (error) {
@@ -284,9 +280,7 @@ export default function SettingsDialog({
   };
 
   const handleSetDefaultCatalog = async (catalog_id: string) => {
-    setCatalogModels(
-      catalogModels.map((m) => ({ ...m, is_default: m.id === catalog_id })),
-    );
+    setCatalogModels(catalogModels.map((m) => ({ ...m, is_default: m.id === catalog_id })));
     try {
       await setCatalogModelDefault(catalog_id);
     } catch (error) {
@@ -614,7 +608,10 @@ export default function SettingsDialog({
                       <button
                         type="button"
                         className="btn-ghost"
-                        onClick={() => { onClose(); onSignOut(); }}
+                        onClick={() => {
+                          onClose();
+                          onSignOut();
+                        }}
                       >
                         Change server
                       </button>
@@ -858,10 +855,7 @@ function IntegrationsPanel({
       </label>
       <label className="field">
         <span className="field-label">Default reply mode</span>
-        <select
-          value={emailReplyMode}
-          onChange={(event) => setEmailReplyMode(event.target.value)}
-        >
+        <select value={emailReplyMode} onChange={(event) => setEmailReplyMode(event.target.value)}>
           <option value="approve">Approve — drafts wait for your approval in Pidgeon</option>
           <option value="send">Send — reply directly (needs a send-level key)</option>
         </select>
@@ -907,20 +901,17 @@ function IntegrationsPanel({
           <h3>GitHub / GitLab (agent account)</h3>
         </div>
         <p className="section-note">
-          Fine-grained personal access tokens for the agent&rsquo;s own OpenSource
-          account. Stored encrypted in the database and injected into the code
-          sandbox as <code>GITHUB_TOKEN</code> and <code>GITLAB_TOKEN</code>
-          environment variables &mdash; never written to the workspace or logged.
-          Use repository-scoped fine-grained PATs with read/write contents and
-          read/write issues (+ pull requests on GitHub / merge requests on
-          GitLab).
+          Fine-grained personal access tokens for the agent&rsquo;s own OpenSource account. Stored
+          encrypted in the database and injected into the code sandbox as <code>GITHUB_TOKEN</code>{' '}
+          and <code>GITLAB_TOKEN</code>
+          environment variables &mdash; never written to the workspace or logged. Use
+          repository-scoped fine-grained PATs with read/write contents and read/write issues (+ pull
+          requests on GitHub / merge requests on GitLab).
         </p>
         <label className="field">
           <span className="field-label">
             GitHub PAT
-            {githubConfigured && !clearGitHub && (
-              <em>saved {settings.keys.github.hint}</em>
-            )}
+            {githubConfigured && !clearGitHub && <em>saved {settings.keys.github.hint}</em>}
           </span>
           <input
             type="password"
@@ -955,9 +946,7 @@ function IntegrationsPanel({
         <label className="field">
           <span className="field-label">
             GitLab PAT
-            {gitlabConfigured && !clearGitLab && (
-              <em>saved {settings.keys.gitlab.hint}</em>
-            )}
+            {gitlabConfigured && !clearGitLab && <em>saved {settings.keys.gitlab.hint}</em>}
           </span>
           <input
             type="password"
@@ -1049,7 +1038,11 @@ function ProviderPanel({
             spellCheck={false}
           />
           <span className="field-foot">
-            <a href={settings.providers.find((p) => p.id === 'nim')?.docs} target="_blank" rel="noreferrer">
+            <a
+              href={settings.providers.find((p) => p.id === 'nim')?.docs}
+              target="_blank"
+              rel="noreferrer"
+            >
               Get a free NIM key <ExternalLink size={11} />
             </a>
             {settings.keys.nim.set && (
@@ -1157,10 +1150,10 @@ function ModelCatalogPanel({
   addingCatalogModel: boolean;
 }) {
   const providerById = new Map<string, ProviderInfo>(
-    (settings?.providers ?? []).map((p) => [p.id, p]),
+    (settings?.providers ?? []).map((p) => [p.id, p])
   );
   const available = new Set<string>(
-    (settings?.providers ?? []).filter((p) => p.available).map((p) => p.id),
+    (settings?.providers ?? []).filter((p) => p.available).map((p) => p.id)
   );
   const q = catalogSearch.trim().toLowerCase();
 
@@ -1170,8 +1163,7 @@ function ModelCatalogPanel({
   const enabledModels = catalogModels.filter((m) => m.enabled && !m.is_default);
   const disabledModels = catalogModels.filter((m) => !m.enabled);
 
-  const sortByName = (a: CatalogModel, b: CatalogModel) =>
-    a.name.localeCompare(b.name);
+  const sortByName = (a: CatalogModel, b: CatalogModel) => a.name.localeCompare(b.name);
 
   const [showAll, setShowAll] = useState(false);
 
@@ -1191,7 +1183,7 @@ function ModelCatalogPanel({
       (m) =>
         m.name.toLowerCase().includes(q) ||
         m.model_id.toLowerCase().includes(q) ||
-        m.provider.toLowerCase().includes(q),
+        m.provider.toLowerCase().includes(q)
     );
   }, [catalogModels, defaultModel, enabledModels, disabledModels, showAll, q]);
 
@@ -1207,17 +1199,12 @@ function ModelCatalogPanel({
         <h3>Model catalog</h3>
       </div>
       <p className="section-note">
-        Enable the models you want to use and pick a default (filled star). Only
-        enabled models appear in the message composer. The model ID shown is
-        what's sent to the provider API — it is never renamed.
+        Enable the models you want to use and pick a default (filled star). Only enabled models
+        appear in the message composer. The model ID shown is what's sent to the provider API — it
+        is never renamed.
       </p>
       <div className="catalog-toolbar">
-        <button
-          type="button"
-          className="btn-tonal"
-          onClick={handleSyncCatalog}
-          disabled={syncing}
-        >
+        <button type="button" className="btn-tonal" onClick={handleSyncCatalog} disabled={syncing}>
           {syncing ? <Loader2 size={15} className="spin" /> : <RefreshCw size={15} />}
           Sync models
         </button>
@@ -1271,9 +1258,7 @@ function ModelCatalogPanel({
                     <input
                       type="checkbox"
                       checked={isEnabled}
-                      onChange={(event) =>
-                        handleToggleCatalog(model.id, event.target.checked)
-                      }
+                      onChange={(event) => handleToggleCatalog(model.id, event.target.checked)}
                       disabled={!available.has(model.provider)}
                     />
                     <span className="catalog-toggle-thumb" />
@@ -1301,8 +1286,8 @@ function ModelCatalogPanel({
           <h3>Add model to catalog</h3>
         </div>
         <p className="section-note">
-          Manually add any model ID from NVIDIA NIM or OpenRouter (useful for
-          providers without a public model list). The model is added disabled.
+          Manually add any model ID from NVIDIA NIM or OpenRouter (useful for providers without a
+          public model list). The model is added disabled.
         </p>
         <div className="two-col">
           <label className="field">
@@ -1341,11 +1326,7 @@ function ModelCatalogPanel({
             onClick={handleAddCatalogModel}
             disabled={addingCatalogModel || !addModelId.trim()}
           >
-            {addingCatalogModel ? (
-              <Loader2 size={15} className="spin" />
-            ) : (
-              <Plus size={15} />
-            )}
+            {addingCatalogModel ? <Loader2 size={15} className="spin" /> : <Plus size={15} />}
             Add model
           </button>
         </div>
@@ -1450,8 +1431,8 @@ function PersonalisationPanel({
           <h3>User notes (model memory)</h3>
         </div>
         <p className="section-note">
-          These are facts the nexus remembers about you across conversations. The model may
-          have written some of these itself — review and remove anything incorrect or outdated.
+          These are facts the nexus remembers about you across conversations. The model may have
+          written some of these itself — review and remove anything incorrect or outdated.
         </p>
         {notes.length > 0 ? (
           <div className="custom-model-list">

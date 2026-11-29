@@ -157,10 +157,10 @@ export interface ProviderInfo {
 }
 
 export interface CatalogModel {
-  id: string;            // catalog row id
+  id: string; // catalog row id
   provider: ProviderId;
-  model_id: string;      // id sent to the provider API
-  name: string;          // display name
+  model_id: string; // id sent to the provider API
+  name: string; // display name
   enabled: boolean;
   is_default: boolean;
   source: 'default' | 'discovered' | 'custom';

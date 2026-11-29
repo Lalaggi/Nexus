@@ -448,9 +448,7 @@ async def run_sandbox(ctx: ToolContext, args: dict) -> ToolResult:
             stderr=asyncio.subprocess.PIPE,
         )
         try:
-            stdout_b, stderr_b = await asyncio.wait_for(
-                process.communicate(), timeout=timeout
-            )
+            stdout_b, stderr_b = await asyncio.wait_for(process.communicate(), timeout=timeout)
         except TimeoutError:
             timed_out = True
             process.kill()
@@ -475,7 +473,9 @@ async def run_sandbox(ctx: ToolContext, args: dict) -> ToolResult:
     except FileNotFoundError:
         return ToolResult(content="Podman could not be started.", ok=False)
     except Exception as exc:
-        return ToolResult(content=f"Sandbox failed to start: {exc}", ok=False, summary="Sandbox error")
+        return ToolResult(
+            content=f"Sandbox failed to start: {exc}", ok=False, summary="Sandbox error"
+        )
 
     duration = time.monotonic() - started
     stdout = stdout_b.decode("utf-8", "replace") if stdout_b else ""
@@ -520,14 +520,19 @@ async def run_sandbox(ctx: ToolContext, args: dict) -> ToolResult:
         summary=(
             "Timed out"
             if timed_out
-            else f"Sandbox exit {exit_code}" + (f" · {len(new_outputs)} file(s)" if new_outputs else "")
+            else f"Sandbox exit {exit_code}"
+            + (f" · {len(new_outputs)} file(s)" if new_outputs else "")
         ),
         data={
             "stdout": clip(stdout, 8000),
             "stderr": clip(stderr, 8000),
             "exit_code": exit_code,
             "files": [
-                {"path": _sandbox_path(p, ctx.chat_id), "url": _file_url(p, ctx.chat_id), "name": p.name}
+                {
+                    "path": _sandbox_path(p, ctx.chat_id),
+                    "url": _file_url(p, ctx.chat_id),
+                    "name": p.name,
+                }
                 for p in new_outputs[:25]
             ],
         },

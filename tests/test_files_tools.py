@@ -137,4 +137,3 @@ async def test_blank_pdf_falls_back_to_text_without_vision(ctx):
 
     assert result.ok is False
     assert result.summary == "No text layer"
-

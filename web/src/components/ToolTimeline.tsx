@@ -19,7 +19,8 @@ import type { ToolEvent } from '../types';
 import { fileTargetFromHref, formatBytes, hostOf, type FileTarget } from '../api';
 import { openExternal } from '../server';
 
-type GroupKind = 'goal' | 'tasks' | 'search' | 'fetch' | 'write' | 'read' | 'list' | 'code' | 'other';
+type GroupKind =
+  'goal' | 'tasks' | 'search' | 'fetch' | 'write' | 'read' | 'list' | 'code' | 'other';
 
 interface Group {
   key: string;
@@ -145,7 +146,7 @@ function groupPreview(group: Group): string {
       return String(
         first?.data?.task?.title ??
           args.title ??
-          (group.events.length > 1 ? `${group.events.length} changes` : ''),
+          (group.events.length > 1 ? `${group.events.length} changes` : '')
       ).slice(0, 110);
     case 'search':
       return group.events
@@ -245,7 +246,12 @@ function TasksBody({
   for (const event of events) {
     if (event.name === 'task_list') {
       for (const task of event.data?.tasks ?? []) {
-        entries.push({ key: `list-${task.id}`, title: task.title, status: task.status, detail: task.detail });
+        entries.push({
+          key: `list-${task.id}`,
+          title: task.title,
+          status: task.status,
+          detail: task.detail,
+        });
       }
       continue;
     }
@@ -255,16 +261,19 @@ function TasksBody({
       task?.title ??
         event.args?.title ??
         taskTitles.get(id) ??
-        (id ? `Task ${id}` : event.summary ?? 'Task'),
+        (id ? `Task ${id}` : (event.summary ?? 'Task'))
     );
     entries.push({
       key: event.id,
       title,
-      status: String(task?.status ?? event.args?.status ?? (event.name === 'task_create' ? 'pending' : '')),
+      status: String(
+        task?.status ?? event.args?.status ?? (event.name === 'task_create' ? 'pending' : '')
+      ),
       detail: String(task?.detail ?? event.args?.detail ?? ''),
     });
   }
-  if (!entries.length) return <div className="work-text muted">{events.map((e) => e.summary).join(' · ')}</div>;
+  if (!entries.length)
+    return <div className="work-text muted">{events.map((e) => e.summary).join(' · ')}</div>;
   return (
     <ul className="work-tasks">
       {entries.map((entry) => (
@@ -280,15 +289,20 @@ function TasksBody({
 
 function SearchBody({ events }: { events: ToolEvent[] }) {
   const seen = new Set<string>();
-  const results = events.flatMap((event) => event.data?.results ?? []).filter((result) => {
-    if (!result.url || seen.has(result.url)) return false;
-    seen.add(result.url);
-    return true;
-  });
+  const results = events
+    .flatMap((event) => event.data?.results ?? [])
+    .filter((result) => {
+      if (!result.url || seen.has(result.url)) return false;
+      seen.add(result.url);
+      return true;
+    });
   if (!results.length) {
     return (
       <div className="work-text muted">
-        {events.map((event) => String(event.data?.query ?? event.args?.query ?? '')).filter(Boolean).join(' · ')}
+        {events
+          .map((event) => String(event.data?.query ?? event.args?.query ?? ''))
+          .filter(Boolean)
+          .join(' · ')}
       </div>
     );
   }
@@ -438,7 +452,12 @@ function GroupBody({
     case 'write':
       return <WriteBody events={group.events} onOpenFile={onOpenFile} />;
     case 'read':
-      return <FileLinks files={group.events.flatMap((event) => event.data?.files ?? [])} onOpenFile={onOpenFile} />;
+      return (
+        <FileLinks
+          files={group.events.flatMap((event) => event.data?.files ?? [])}
+          onOpenFile={onOpenFile}
+        />
+      );
     case 'list': {
       const files = group.events.flatMap((event) => event.data?.files ?? []);
       const listing = group.events
@@ -457,7 +476,10 @@ function GroupBody({
     default:
       return (
         <div className="work-text muted">
-          {group.events.map((event) => event.summary).filter(Boolean).join(' · ')}
+          {group.events
+            .map((event) => event.summary)
+            .filter(Boolean)
+            .join(' · ')}
         </div>
       );
   }
@@ -592,12 +614,15 @@ export default function ToolTimeline({
     if (counts.goals) list.push(plural(counts.goals, 'Goal'));
     if (counts.tasks) list.push(plural(counts.tasks, 'Task'));
     if (counts.searches) {
-      list.push(counts.searches === 1 ? 'Searched the Web' : `Searched the Web ×${counts.searches}`);
+      list.push(
+        counts.searches === 1 ? 'Searched the Web' : `Searched the Web ×${counts.searches}`
+      );
     }
     if (counts.fetches) list.push(`Read ${plural(counts.fetches, 'Web Page')}`);
     if (counts.writes) list.push(`Wrote ${plural(counts.writes, 'file')}`);
     if (counts.reads) list.push(`Read ${plural(counts.reads, 'file')}`);
-    if (counts.lists) list.push(counts.lists === 1 ? 'Listed files' : `Listed files ×${counts.lists}`);
+    if (counts.lists)
+      list.push(counts.lists === 1 ? 'Listed files' : `Listed files ×${counts.lists}`);
     if (counts.runs) {
       if (counts.sandboxRuns) {
         list.push(counts.runs === 1 ? 'Ran a command' : `Ran ${counts.runs} commands`);
@@ -631,9 +656,7 @@ export default function ToolTimeline({
         )}
         <span className="worklog-title">{title}</span>
         {parts.length > 0 && <span className="worklog-parts">{parts.join(', ')}</span>}
-        {errorCount > 0 && (
-          <span className="worklog-errors">{plural(errorCount, 'error')}</span>
-        )}
+        {errorCount > 0 && <span className="worklog-errors">{plural(errorCount, 'error')}</span>}
         <ChevronDown size={14} className="worklog-chevron" />
       </summary>
       <div className="worklog-body">
@@ -651,7 +674,12 @@ export default function ToolTimeline({
           </details>
         )}
         {groups.map((group) => (
-          <WorkGroup key={group.key} group={group} onOpenFile={onOpenFile} taskTitles={taskTitles} />
+          <WorkGroup
+            key={group.key}
+            group={group}
+            onOpenFile={onOpenFile}
+            taskTitles={taskTitles}
+          />
         ))}
         {running && !groups.length && !hasReasoning && (
           <div className="work-text muted">Waiting for the model…</div>
@@ -679,5 +707,7 @@ export function sourceList(events: ToolEvent[]): Array<{ title: string; url: str
 }
 
 export function sumFileBytes(files: Array<{ name: string }>): string {
-  return formatBytes(files.reduce((total, file) => total + (('size' in file ? Number(file.size) : 0) || 0), 0));
+  return formatBytes(
+    files.reduce((total, file) => total + (('size' in file ? Number(file.size) : 0) || 0), 0)
+  );
 }

@@ -116,9 +116,7 @@ def test_next_delay_jitter_stays_within_bounds_and_respects_cap():
 
 async def _collect(client: StreamClient, **kwargs):
     chunks = []
-    async for chunk in client.stream(
-        [{"role": "user", "content": "hello"}], **kwargs
-    ):
+    async for chunk in client.stream([{"role": "user", "content": "hello"}], **kwargs):
         chunks.append(chunk)
     return chunks
 
@@ -192,9 +190,7 @@ async def test_stream_does_not_retry_after_partial_output():
     )
     seen: list[dict] = []
     with pytest.raises(ProviderError, match="partial output"):
-        async for chunk in client.stream(
-            [{"role": "user", "content": "hello"}], on_retry=on_retry
-        ):
+        async for chunk in client.stream([{"role": "user", "content": "hello"}], on_retry=on_retry):
             seen.append(chunk)
 
     assert len(requests) == 1
@@ -259,9 +255,7 @@ async def test_stream_raises_errors_delivered_inside_sse():
         return httpx.Response(
             200,
             headers={"content-type": "text/event-stream"},
-            content=(
-                b'data: {"error":{"message":"quota exceeded","code":429}}\n\n'
-            ),
+            content=(b'data: {"error":{"message":"quota exceeded","code":429}}\n\n'),
         )
 
     client = StreamClient(

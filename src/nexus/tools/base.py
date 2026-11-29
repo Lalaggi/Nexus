@@ -97,7 +97,9 @@ async def execute(name: str, raw_args: str | dict, ctx: ToolContext) -> ToolResu
             args = json.loads(raw_args) if raw_args.strip() else {}
         except json.JSONDecodeError as exc:
             return ToolResult(
-                content=f"Invalid JSON arguments for {name}: {exc}", ok=False, summary="Bad arguments"
+                content=f"Invalid JSON arguments for {name}: {exc}",
+                ok=False,
+                summary="Bad arguments",
             )
     else:
         args = raw_args

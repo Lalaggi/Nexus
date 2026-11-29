@@ -16,7 +16,6 @@
 
 import { useEffect, useRef, useState } from 'react';
 import {
-  AlertCircle,
   AlertTriangle,
   Check,
   Copy,
@@ -52,22 +51,6 @@ function extractCitations(content: string): Array<{ number: number; url: string 
   return citations.sort((a, b) => a.number - b.number);
 }
 
-function CitationBubble({ number, url }: { number: number; url: string }) {
-  return (
-    <a
-      href={url}
-      className="citation-chip"
-      onClick={(event) => {
-        event.preventDefault();
-        void openExternal(url);
-      }}
-      title={url}
-    >
-      {number}
-    </a>
-  );
-}
-
 function faviconFor(url: string): string {
   try {
     const host = new URL(url).hostname.replace(/^www\./, '');
@@ -80,11 +63,9 @@ function faviconFor(url: string): string {
 function SourcesBubble({
   cited,
   allSources,
-  onOpenFile,
 }: {
   cited: Array<{ number: number; url: string }>;
   allSources: Array<{ title: string; url: string }>;
-  onOpenFile?: (file: FileTarget) => void;
 }) {
   const citedUrls = new Set(cited.map((c) => c.url));
   const moreSources = allSources.filter((s) => !citedUrls.has(s.url));
@@ -131,7 +112,11 @@ function SourcesBubble({
                       <span className="sources-section-title">All fetched sources</span>
                       <div className="sources-chips">
                         {moreSources.map((source) => (
-                          <SourceChip key={source.url} url={source.url} label={hostOf(source.url)} />
+                          <SourceChip
+                            key={source.url}
+                            url={source.url}
+                            label={hostOf(source.url)}
+                          />
                         ))}
                       </div>
                     </div>
@@ -203,7 +188,13 @@ function AttachmentGrid({
             onClick={() => onOpenFile?.(target)}
             title={attachment.name}
           >
-            {kind === 'pdf' ? <FileText size={15} /> : kind === 'text' ? <FileText size={15} /> : <ImageIcon size={15} />}
+            {kind === 'pdf' ? (
+              <FileText size={15} />
+            ) : kind === 'text' ? (
+              <FileText size={15} />
+            ) : (
+              <ImageIcon size={15} />
+            )}
             <span className="file-chip-name">{attachment.name}</span>
             <span className="file-chip-size">{formatBytes(attachment.size)}</span>
           </button>
@@ -254,13 +245,13 @@ export default function MessageView({
   // their own edits; Nexus messages show only responses to the selected prompt.
   const nexusVersions = controllingUserVersionId
     ? (message.versions || []).filter((v) => v.reply_to_version_id === controllingUserVersionId)
-    : (message.versions || []);
+    : message.versions || [];
 
   useEffect(
     () => () => {
       if (copyTimer.current) window.clearTimeout(copyTimer.current);
     },
-    [],
+    []
   );
 
   const copy = async () => {
@@ -308,11 +299,7 @@ export default function MessageView({
               <span>{copyLabel}</span>
             </button>
             {isLastUser && onEdit && (
-              <button
-                type="button"
-                onClick={handleEdit}
-                title="Edit message"
-              >
+              <button type="button" onClick={handleEdit} title="Edit message">
                 <Edit2 size={14} />
                 <span>Edit</span>
               </button>
@@ -371,7 +358,6 @@ export default function MessageView({
           <SourcesBubble
             cited={extractCitations(message.content)}
             allSources={sourceList(message.tool_events || [])}
-            onOpenFile={onOpenFile}
           />
         )}
 
@@ -411,11 +397,7 @@ export default function MessageView({
               <span>{copyLabel}</span>
             </button>
             {isLast && onRegenerate && (
-              <button
-                type="button"
-                onClick={handleRegenerate}
-                title="Regenerate response"
-              >
+              <button type="button" onClick={handleRegenerate} title="Regenerate response">
                 <RotateCcw size={14} />
                 <span>Regenerate</span>
               </button>

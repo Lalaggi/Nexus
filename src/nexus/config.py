@@ -154,9 +154,7 @@ class Config(BaseSettings):
     @property
     def nim_key(self) -> str:
         return (
-            os.getenv("NVIDIA_API_KEY")
-            or os.getenv("NIM_API_KEY")
-            or self.nvidia_api_key
+            os.getenv("NVIDIA_API_KEY") or os.getenv("NIM_API_KEY") or self.nvidia_api_key
         ).strip()
 
     @property

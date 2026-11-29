@@ -12,7 +12,7 @@ const SERVER_KEY = 'nexus.server_url';
 const TOKEN_KEY = 'nexus.session_token';
 
 const BUILTIN_SERVER = normalizeServerUrl(
-  (import.meta.env.VITE_ASSISTANT_SERVER as string | undefined) ?? '',
+  (import.meta.env.VITE_ASSISTANT_SERVER as string | undefined) ?? ''
 );
 
 function read(key: string): string {

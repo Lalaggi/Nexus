@@ -4,8 +4,10 @@ import Markdown from './Markdown';
 import type { FileTarget } from '../api';
 import { downloadUrl } from '../server';
 
-const TEXT_EXT = /\.(md|markdown|txt|log|csv|tsv|json|jsonl|ya?ml|toml|ini|cfg|py|ts|tsx|js|jsx|css|html?|xml|sh|sql|rs|go|java|c|h|cpp|rb|tex|rst|srt|vtt)$/i;
-const CODE_EXT = /\.(py|ts|tsx|js|jsx|css|html?|xml|sh|sql|rs|go|java|c|h|cpp|rb|json|ya?ml|toml)$/i;
+const TEXT_EXT =
+  /\.(md|markdown|txt|log|csv|tsv|json|jsonl|ya?ml|toml|ini|cfg|py|ts|tsx|js|jsx|css|html?|xml|sh|sql|rs|go|java|c|h|cpp|rb|tex|rst|srt|vtt)$/i;
+const CODE_EXT =
+  /\.(py|ts|tsx|js|jsx|css|html?|xml|sh|sql|rs|go|java|c|h|cpp|rb|json|ya?ml|toml)$/i;
 const IMAGE_EXT = /\.(png|jpe?g|gif|webp|avif|svg|bmp)$/i;
 
 function mimeOf(name: string, provided?: string): string {
@@ -30,7 +32,13 @@ export default function FilePreview({
   const [loading, setLoading] = useState(false);
 
   const mime = file ? mimeOf(file.name, (file as FileTarget & { mime?: string }).mime) : '';
-  const isText = Boolean(file && (mime.startsWith('text/') || mime.includes('json') || mime.includes('xml') || TEXT_EXT.test(file.name)));
+  const isText = Boolean(
+    file &&
+    (mime.startsWith('text/') ||
+      mime.includes('json') ||
+      mime.includes('xml') ||
+      TEXT_EXT.test(file.name))
+  );
   const isMarkdown = Boolean(file && /\.(md|markdown)$/i.test(file.name));
   const isImage = Boolean(file && (mime.startsWith('image/') || IMAGE_EXT.test(file.name)));
   const isPdf = Boolean(file && (mime === 'application/pdf' || /\.pdf$/i.test(file.name)));
@@ -77,7 +85,13 @@ export default function FilePreview({
             <h2 title={file.path}>{file.name}</h2>
           </div>
           <div className="preview-actions">
-            <a className="icon-btn" href={file.url} target="_blank" rel="noreferrer" title="Open raw">
+            <a
+              className="icon-btn"
+              href={file.url}
+              target="_blank"
+              rel="noreferrer"
+              title="Open raw"
+            >
               <ExternalLink size={17} />
             </a>
             <a className="icon-btn" href={downloadUrl(file.url)} title="Download" download>
@@ -103,7 +117,9 @@ export default function FilePreview({
                     <Markdown content={text} />
                   </div>
                 ) : (
-                  <pre className={`preview-code ${CODE_EXT.test(file.name) ? 'code' : ''}`}>{text}</pre>
+                  <pre className={`preview-code ${CODE_EXT.test(file.name) ? 'code' : ''}`}>
+                    {text}
+                  </pre>
                 ))}
             </>
           )}

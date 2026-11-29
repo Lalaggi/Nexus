@@ -42,7 +42,9 @@ async def lifespan(app: FastAPI):
     await db.connect()
     app.state.db = db
     app.state.session_token = _session_token()
-    logger.info("data=%s uploads=%s outputs=%s", CONFIG.data_dir, CONFIG.uploads_dir, CONFIG.outputs_dir)
+    logger.info(
+        "data=%s uploads=%s outputs=%s", CONFIG.data_dir, CONFIG.uploads_dir, CONFIG.outputs_dir
+    )
     logger.info(
         "database encryption enabled (%s)",
         "ASSISTANT_ENCRYPTION_KEY"
@@ -52,7 +54,9 @@ async def lifespan(app: FastAPI):
     if CONFIG.password:
         logger.info("password protection is enabled")
     else:
-        logger.warning("no ASSISTANT_PASSWORD set; bind to 127.0.0.1 or put this behind a reverse proxy")
+        logger.warning(
+            "no ASSISTANT_PASSWORD set; bind to 127.0.0.1 or put this behind a reverse proxy"
+        )
     yield
     await db.close()
 
@@ -114,7 +118,9 @@ async def security_headers(request: Request, call_next):
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
     response.headers.setdefault("Referrer-Policy", "no-referrer")
-    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=(), usb=()")
+    response.headers.setdefault(
+        "Permissions-Policy", "camera=(), microphone=(), geolocation=(), usb=()"
+    )
     response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
     response.headers.setdefault(
         "Content-Security-Policy",

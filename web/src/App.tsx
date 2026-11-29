@@ -15,15 +15,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  AlertCircle,
-  FolderOpen,
-  ListTodo,
-  Loader2,
-  Plus,
-  Sparkles,
-  X,
-} from 'lucide-react';
+import { AlertCircle, FolderOpen, ListTodo, Loader2, Plus, Sparkles, X } from 'lucide-react';
 import { App as NativeApp } from '@capacitor/app';
 import { Browser } from '@capacitor/browser';
 import { StatusBar, Style } from '@capacitor/status-bar';
@@ -88,12 +80,8 @@ export default function App() {
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [streaming, setStreaming] = useState(false);
-  const [isMobile, setIsMobile] = useState(
-    () => window.matchMedia(MOBILE_QUERY).matches,
-  );
-  const [sidebarOpen, setSidebarOpen] = useState(
-    () => !window.matchMedia(MOBILE_QUERY).matches,
-  );
+  const [isMobile, setIsMobile] = useState(() => window.matchMedia(MOBILE_QUERY).matches);
+  const [sidebarOpen, setSidebarOpen] = useState(() => !window.matchMedia(MOBILE_QUERY).matches);
   const [panel, setPanel] = useState<'tasks' | 'files' | null>(null);
   const [panelTab, setPanelTab] = useState<'tasks' | 'files'>('tasks');
   const [files, setFiles] = useState<FileItem[]>([]);
@@ -120,21 +108,38 @@ export default function App() {
     const ids = new Set(enabled.map((m) => m.model_id));
     const models: Array<{ id: string; name: string; provider: string; model_id: string }> = [];
     if (defaultModel && enabled.some((m) => m.model_id === defaultModel.model_id)) {
-      models.push({ id: `${defaultModel.provider}:${defaultModel.model_id}`, name: defaultModel.name, provider: defaultModel.provider, model_id: defaultModel.model_id });
+      models.push({
+        id: `${defaultModel.provider}:${defaultModel.model_id}`,
+        name: defaultModel.name,
+        provider: defaultModel.provider,
+        model_id: defaultModel.model_id,
+      });
     }
     for (const m of enabled.sort((a, b) => a.name.localeCompare(b.name))) {
       if (m.model_id === defaultModel?.model_id) continue;
-      models.push({ id: `${m.provider}:${m.model_id}`, name: m.name, provider: m.provider, model_id: m.model_id });
+      models.push({
+        id: `${m.provider}:${m.model_id}`,
+        name: m.name,
+        provider: m.provider,
+        model_id: m.model_id,
+      });
     }
     for (const custom of settings.custom_models) {
       if (!ids.has(custom.model_id)) {
-        models.push({ id: `custom:${custom.model_id}`, name: custom.name, provider: 'custom', model_id: custom.model_id });
+        models.push({
+          id: `custom:${custom.model_id}`,
+          name: custom.name,
+          provider: 'custom',
+          model_id: custom.model_id,
+        });
       }
     }
     return models;
   }, [settings]);
 
-  const toSelectedModel = (m: { provider: string; model_id: string; name: string } | undefined | null) => {
+  const toSelectedModel = (
+    m: { provider: string; model_id: string; name: string } | undefined | null
+  ) => {
     if (!m) return null;
     return {
       id: `${m.provider}:${m.model_id}`,
@@ -238,10 +243,7 @@ export default function App() {
       dragStartTime.current = Date.now();
       // Cancel any pending release-animation cleanup so a new drag can start.
       if (releaseHandlerRef.current) {
-        sidebarRef.current?.removeEventListener(
-          'transitionend',
-          releaseHandlerRef.current,
-        );
+        sidebarRef.current?.removeEventListener('transitionend', releaseHandlerRef.current);
         releaseHandlerRef.current = null;
       }
       if (sidebarRef.current) {
@@ -319,7 +321,7 @@ export default function App() {
       const list = await api<Chat[]>('/api/chats');
       setChats(list);
       setActiveChat((previous) =>
-        previous ? list.find((chat) => chat.id === previous.id) ?? previous : previous,
+        previous ? (list.find((chat) => chat.id === previous.id) ?? previous) : previous
       );
     } catch {
       /* a stale list is harmless */
@@ -363,27 +365,32 @@ export default function App() {
         return;
       }
       try {
-        const data = await api<{ chat: Chat; messages: Message[]; tasks: TaskItem[]; model_available?: boolean }>(
-          `/api/chats/${id}`,
-        );
+        const data = await api<{
+          chat: Chat;
+          messages: Message[];
+          tasks: TaskItem[];
+          model_available?: boolean;
+        }>(`/api/chats/${id}`);
         setActiveChat(data.chat);
         activeIdRef.current = data.chat.id;
         setMessages(
           data.messages.filter(
-            (message) => message.role === 'user' || message.content || message.tool_events?.length,
-          ),
+            (message) => message.role === 'user' || message.content || message.tool_events?.length
+          )
         );
         setTasks(data.tasks);
         setGoal(data.chat.goal || '');
         setSelectedModel(
           data.chat.model
-            ? availableModels.find((m) => m.model_id === data.chat.model) ??
-              toSelectedModel(settings?.default_model)
-            : toSelectedModel(settings?.default_model),
+            ? (availableModels.find((m) => m.model_id === data.chat.model) ??
+                toSelectedModel(settings?.default_model))
+            : toSelectedModel(settings?.default_model)
         );
-        setStaleModelNotice(data.model_available === false
-          ? `The stored model (${data.chat.model}) is no longer enabled — replies will use the default.`
-          : null);
+        setStaleModelNotice(
+          data.model_available === false
+            ? `The stored model (${data.chat.model}) is no longer enabled — replies will use the default.`
+            : null
+        );
         setPreview(null);
         setFiles([]);
         setEditingMessageId(null);
@@ -393,7 +400,7 @@ export default function App() {
         notify(error instanceof Error ? error.message : 'Could not open that chat.');
       }
     },
-    [notify, streaming],
+    [notify, streaming]
   );
   loadChatRef.current = loadChat;
 
@@ -420,7 +427,7 @@ export default function App() {
       }
       try {
         const health = await api<{ searxng: boolean; sandbox: SettingsSnapshot['sandbox'] }>(
-          '/api/health',
+          '/api/health'
         );
         setSearxngOk(health.searxng);
         setSettings((previous) => (previous ? { ...previous, sandbox: health.sandbox } : previous));
@@ -460,7 +467,7 @@ export default function App() {
     method: 'POST',
     body: Record<string, unknown> | undefined,
     userLocalId?: string,
-    targetAssistantId?: string,
+    targetAssistantId?: string
   ) => {
     // When targetAssistantId is given we stream a new version into an existing
     // assistant message (edit/regenerate on a timeline) instead of creating a
@@ -503,8 +510,8 @@ export default function App() {
                 reasoning: message.reasoning + reasoning,
                 retry: undefined,
               }
-            : message,
-        ),
+            : message
+        )
       );
     };
 
@@ -518,14 +525,14 @@ export default function App() {
           const message = event.message as Message;
           if (userLocalId) {
             setMessages((previous) =>
-              previous.map((item) => (item.id === userLocalId ? message : item)),
+              previous.map((item) => (item.id === userLocalId ? message : item))
             );
           }
           const chat = event.chat as Chat | undefined;
           if (chat) {
             setActiveChat(chat);
             setChats((previous) =>
-              previous.map((item) => (item.id === chat.id ? { ...item, ...chat } : item)),
+              previous.map((item) => (item.id === chat.id ? { ...item, ...chat } : item))
             );
           }
           break;
@@ -541,11 +548,13 @@ export default function App() {
                   ? {
                       ...message,
                       content: '',
-                      active_version_id: String(event.version_id ?? message.active_version_id ?? ''),
+                      active_version_id: String(
+                        event.version_id ?? message.active_version_id ?? ''
+                      ),
                       versions: (event.versions as Message['versions']) ?? message.versions,
                     }
                   : message
-              ),
+              )
             );
           }
           break;
@@ -554,13 +563,9 @@ export default function App() {
           const newTitle = String(event.title ?? '');
           const id = String(event.chat_id ?? '');
           if (newTitle && id) {
-            setActiveChat((previous) =>
-              previous ? { ...previous, title: newTitle } : previous,
-            );
+            setActiveChat((previous) => (previous ? { ...previous, title: newTitle } : previous));
             setChats((previous) =>
-              previous.map((item) =>
-                item.id === id ? { ...item, title: newTitle } : item,
-              ),
+              previous.map((item) => (item.id === id ? { ...item, title: newTitle } : item))
             );
           }
           break;
@@ -589,8 +594,8 @@ export default function App() {
                       message: String(event.message ?? ''),
                     },
                   }
-                : message,
-            ),
+                : message
+            )
           );
           break;
         }
@@ -611,8 +616,8 @@ export default function App() {
                       },
                     ],
                   }
-                : message,
-            ),
+                : message
+            )
           );
           break;
         }
@@ -632,11 +637,11 @@ export default function App() {
                             duration: Number(event.duration ?? 0) || undefined,
                             data: event.data as typeof tool.data,
                           }
-                        : tool,
+                        : tool
                     ),
                   }
-                : message,
-            ),
+                : message
+            )
           );
           break;
         }
@@ -650,10 +655,8 @@ export default function App() {
           notify(text);
           setMessages((previous) =>
             previous.map((message) =>
-              message.id === targetId
-                ? { ...message, error: text, retry: undefined }
-                : message,
-            ),
+              message.id === targetId ? { ...message, error: text, retry: undefined } : message
+            )
           );
           break;
         }
@@ -682,8 +685,8 @@ export default function App() {
                     duration_ms: Number(event.duration_ms ?? message.duration_ms ?? 0) || undefined,
                     retry: undefined,
                   }
-                : message,
-            ),
+                : message
+            )
           );
           setStreaming(false);
           streamingIdRef.current = null;
@@ -705,7 +708,7 @@ export default function App() {
         body: body ? JSON.stringify(body) : undefined,
       },
       handleEvent,
-      controller.signal,
+      controller.signal
     )
       .catch((error) => {
         if (error instanceof DOMException && error.name === 'AbortError') return;
@@ -725,8 +728,8 @@ export default function App() {
               ? { ...message, content: '_No response._', retry: undefined }
               : message.id === targetId
                 ? { ...message, retry: undefined }
-                : message,
-          ),
+                : message
+          )
         );
         void refreshChats();
       });
@@ -763,7 +766,7 @@ export default function App() {
                   active_version_id: message.active_version_id ?? m.active_version_id,
                 }
               : m
-          ),
+          )
         );
       }
       // Start a new response on the edited (alternate) timeline.
@@ -802,13 +805,21 @@ export default function App() {
     setDraft('');
     setDraftAttachments([]);
     const selectedModelId = selectedModel?.id;
-    const selected = selectedModel || settings?.models.find((m) => `${m.provider}:${m.model_id}` === selectedModelId);
-    startStream(chat.id, `/api/chats/${chat.id}/messages`, 'POST', {
-      content,
-      attachment_ids: attachments.map((attachment) => attachment.id),
-      model: selected?.model_id ?? selectedModel?.model_id ?? '',
-      provider: selected?.provider ?? selectedModel?.provider ?? settings?.provider ?? 'auto',
-    }, localUserId);
+    const selected =
+      selectedModel ||
+      settings?.models.find((m) => `${m.provider}:${m.model_id}` === selectedModelId);
+    startStream(
+      chat.id,
+      `/api/chats/${chat.id}/messages`,
+      'POST',
+      {
+        content,
+        attachment_ids: attachments.map((attachment) => attachment.id),
+        model: selected?.model_id ?? selectedModel?.model_id ?? '',
+        provider: selected?.provider ?? selectedModel?.provider ?? settings?.provider ?? 'auto',
+      },
+      localUserId
+    );
   };
 
   const regenerate = () => {
@@ -826,7 +837,14 @@ export default function App() {
       }
     }
     setStreaming(true);
-    startStream(activeChat.id, `/api/chats/${activeChat.id}/regenerate`, 'POST', undefined, undefined, targetId);
+    startStream(
+      activeChat.id,
+      `/api/chats/${activeChat.id}/regenerate`,
+      'POST',
+      undefined,
+      undefined,
+      targetId
+    );
   };
 
   const continueMessage = (messageId: string) => {
@@ -841,7 +859,7 @@ export default function App() {
       'POST',
       { model_id: selectedModel?.model_id ?? '' },
       undefined,
-      messageId,
+      messageId
     );
   };
 
@@ -880,8 +898,8 @@ export default function App() {
       previous.map((message) =>
         message.id === streamingId
           ? { ...message, content: message.content || '_Stopped._', retry: undefined }
-          : message,
-      ),
+          : message
+      )
     );
     streamingIdRef.current = null;
   };
@@ -895,9 +913,7 @@ export default function App() {
         const attachment = await uploadFile(file);
         setDraftAttachments((previous) => [...previous, attachment]);
       } catch (error) {
-        notify(
-          `${file.name}: ${error instanceof Error ? error.message : 'upload failed'}`,
-        );
+        notify(`${file.name}: ${error instanceof Error ? error.message : 'upload failed'}`);
       }
     }
     setUploading(false);
@@ -916,20 +932,23 @@ export default function App() {
     }
   };
 
-  const fetchFiles = useCallback(async (kind: 'outputs' | 'uploads') => {
-    setLoadingFiles(true);
-    try {
-      const url = activeChat?.id
-        ? `/api/files/list?kind=${kind}&chat_id=${encodeURIComponent(activeChat.id)}`
-        : `/api/files/list?kind=${kind}`;
-      const data = await api<{ files: FileItem[] }>(url);
-      setFiles(data.files);
-    } catch (error) {
-      notify(error instanceof Error ? error.message : 'Could not list files.');
-    } finally {
-      setLoadingFiles(false);
-    }
-  }, [notify, activeChat?.id]);
+  const fetchFiles = useCallback(
+    async (kind: 'outputs' | 'uploads') => {
+      setLoadingFiles(true);
+      try {
+        const url = activeChat?.id
+          ? `/api/files/list?kind=${kind}&chat_id=${encodeURIComponent(activeChat.id)}`
+          : `/api/files/list?kind=${kind}`;
+        const data = await api<{ files: FileItem[] }>(url);
+        setFiles(data.files);
+      } catch (error) {
+        notify(error instanceof Error ? error.message : 'Could not list files.');
+      } finally {
+        setLoadingFiles(false);
+      }
+    },
+    [notify, activeChat?.id]
+  );
 
   // Files are scoped to a chat. Refresh when switching chats while the file
   // panel is open so the list never shows another conversation's files.
@@ -1000,12 +1019,7 @@ export default function App() {
   };
 
   if (IS_NATIVE && connected === false) {
-    return (
-      <Connect
-        initialUrl={getServerUrl() || ''}
-        onConnect={handleConnect}
-      />
-    );
+    return <Connect initialUrl={getServerUrl() || ''} onConnect={handleConnect} />;
   }
 
   if (boot === 'login') return <Login onLogin={login} />;
@@ -1170,7 +1184,7 @@ export default function App() {
               }}
               onOpenFile={setPreview}
               onActivateVersion={handleActivateVersion}
-            onContinue={continueMessage}
+              onContinue={continueMessage}
             />
             <div className="composer-dock">
               {staleModelNotice && (
@@ -1197,7 +1211,7 @@ export default function App() {
                 onUpload={(files) => void upload(files)}
                 onRemoveAttachment={(id) =>
                   setDraftAttachments((previous) =>
-                    previous.filter((attachment) => attachment.id !== id),
+                    previous.filter((attachment) => attachment.id !== id)
                   )
                 }
                 onOpenSettings={() => setSettingsOpen(true)}
@@ -1232,7 +1246,7 @@ export default function App() {
               onUpload={(files) => void upload(files)}
               onRemoveAttachment={(id) =>
                 setDraftAttachments((previous) =>
-                  previous.filter((attachment) => attachment.id !== id),
+                  previous.filter((attachment) => attachment.id !== id)
                 )
               }
               onOpenSettings={() => setSettingsOpen(true)}

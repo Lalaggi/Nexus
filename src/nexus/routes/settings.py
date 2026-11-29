@@ -107,12 +107,8 @@ _MODEL_NAME_ACRONYMS = {
 
 def _provider_base_url(provider: str) -> str:
     if provider == "nim":
-        return (
-            CONFIG.nim_base_url.strip() or "https://integrate.api.nvidia.com/v1"
-        ).rstrip("/")
-    return (
-        CONFIG.openrouter_base_url.strip() or "https://openrouter.ai/api/v1"
-    ).rstrip("/")
+        return (CONFIG.nim_base_url.strip() or "https://integrate.api.nvidia.com/v1").rstrip("/")
+    return (CONFIG.openrouter_base_url.strip() or "https://openrouter.ai/api/v1").rstrip("/")
 
 
 def _pretty_model_name(model_id: str) -> str:
@@ -134,9 +130,7 @@ def _pretty_model_name(model_id: str) -> str:
         # GPU-ish tokens such as "a12b" or "h100" read better fully uppercased.
         chip = re.fullmatch(r"([a-z])(\d+)([a-z]*)", lowered)
         if chip:
-            words.append(
-                chip.group(1).upper() + chip.group(2) + chip.group(3).upper()
-            )
+            words.append(chip.group(1).upper() + chip.group(2) + chip.group(3).upper())
             continue
         words.append(token[:1].upper() + token[1:])
     return " ".join(words) or model_id
@@ -446,9 +440,7 @@ async def list_custom_models_endpoint(request: Request) -> list[dict]:
 
 
 @router.post("/models/custom")
-async def add_custom_model_endpoint(
-    request: Request, body: CustomModelBody
-) -> dict | None:
+async def add_custom_model_endpoint(request: Request, body: CustomModelBody) -> dict | None:
     db = db_of(request)
     result = await db.add_custom_model(body.name, body.model_id)
     if result is None:
@@ -478,9 +470,7 @@ class SyncBody(BaseModel):
 
 
 @router.post("/models/catalog/sync")
-async def sync_model_catalog_endpoint(
-    request: Request, body: SyncBody | None = None
-) -> dict:
+async def sync_model_catalog_endpoint(request: Request, body: SyncBody | None = None) -> dict:
     """Fetch each provider's model list and upsert it into the catalog.
 
     Both NVIDIA NIM and OpenRouter expose an OpenAI-compatible ``/models``
@@ -551,17 +541,13 @@ async def _sync_provider_models(db: Database, provider: str, key: str) -> int:
             # NIM only returns ids. Keep curated names (e.g. the seeded
             # Nemotron entry) and derive a readable name for new models.
             name = (existing or {}).get("name") or _pretty_model_name(model_id)
-        await db.upsert_model_catalog_entry(
-            provider, model_id, name, source="discovered"
-        )
+        await db.upsert_model_catalog_entry(provider, model_id, name, source="discovered")
         synced += 1
     return synced
 
 
 @router.post("/models/catalog")
-async def add_model_catalog_endpoint(
-    request: Request, body: CatalogAddBody
-) -> dict:
+async def add_model_catalog_endpoint(request: Request, body: CatalogAddBody) -> dict:
     """Manually add a model to the catalog.
 
     Useful for models that are not returned by a provider's ``/models``
@@ -600,9 +586,7 @@ async def toggle_model_catalog_endpoint(
 
 
 @router.patch("/models/catalog/{catalog_id}/default")
-async def set_model_catalog_default_endpoint(
-    request: Request, catalog_id: str
-) -> dict:
+async def set_model_catalog_default_endpoint(request: Request, catalog_id: str) -> dict:
     db = db_of(request)
     entry = await db.get_model_catalog_entry(catalog_id)
     if entry is None:

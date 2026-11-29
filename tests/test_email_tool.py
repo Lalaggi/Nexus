@@ -103,15 +103,15 @@ class FakeZurchinClient:
         )
 
     async def create_draft(self, to, subject, text, reply_to=None):
-        self.calls.append({"op": "create_draft", "to": to, "subject": subject, "reply_to": reply_to})
+        self.calls.append(
+            {"op": "create_draft", "to": to, "subject": subject, "reply_to": reply_to}
+        )
         from nexus.integrations.zurchin import DraftResult
 
         return DraftResult(draft_id="draft-1", status="held")
 
     async def send_reply(self, to, subject, text, reply_to=None, idempotency_key=None):
-        self.calls.append(
-            {"op": "send_reply", "to": to, "subject": subject, "reply_to": reply_to}
-        )
+        self.calls.append({"op": "send_reply", "to": to, "subject": subject, "reply_to": reply_to})
         from nexus.integrations.zurchin import SendResult
 
         return SendResult(message_id="msg-out", thread_id="thread-1", status="sent")
@@ -242,6 +242,7 @@ async def test_email_reply_no_inbound_message(configured_ctx):
         created_at="2026-11-26T10:00:00Z",
         sent_at="2026-11-26T10:00:00Z",
     )
+
     async def fake_get_thread(thread_id, message_limit=20):
         return ZurchinThread(
             id=thread_id,
@@ -256,6 +257,7 @@ async def test_email_reply_no_inbound_message(configured_ctx):
             created_at="2026-11-26T10:00:00Z",
             messages=[outbound],
         )
+
     client.get_thread = fake_get_thread
     result = await email_tools.email_reply(ctx, {"thread_id": "thread-1", "text": "Hi"})
     assert result.ok is False
@@ -307,6 +309,7 @@ async def test_email_reply_refuses_suspicious_in_send_mode(configured_ctx, monke
         created_at="2026-11-26T10:00:00Z",
         sent_at=None,
     )
+
     async def fake_get_thread(thread_id, message_limit=20):
         return ZurchinThread(
             id=thread_id,
@@ -321,6 +324,7 @@ async def test_email_reply_refuses_suspicious_in_send_mode(configured_ctx, monke
             created_at="2026-11-26T10:00:00Z",
             messages=[inbound],
         )
+
     client.get_thread = fake_get_thread
     result = await email_tools.email_reply(ctx, {"thread_id": "thread-1", "text": "Hi"})
     assert result.ok is False
