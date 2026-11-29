@@ -137,6 +137,27 @@ Stop silently truncating long answers when a provider hits its output cap; make 
 - `agent.py`: the `run_turn` `finally` block now logs persistence failures with `logger.exception` instead of silently swallowing them.
 - `db.py` / `routes/chats.py`: `delete_chat` explicitly deletes `messages`, `tasks`, and `uploads` rows rather than relying on cascade, and workspace/outputs/uploads removal logs an `OSError` warning instead of using `ignore_errors=True`.
 
+## Testing & tooling ✅
+
+### Backend tests (`tests/`)
+Added pytest/pytest-asyncio test coverage for previously untested backend surface:
+- `tests/test_db_core.py` — chat/message/task/upload/note CRUD, message versions (create/activate/list), settings, custom models, model catalog seeding/toggle/default, encryption at rest.
+- `tests/test_search_tool.py` — `web_search` with mocked SearXNG HTTP (ranked results, num_results clamping, empty query, HTTP error, invalid JSON, time_range pass-through).
+- `tests/test_sandbox_tool.py` — sandbox precondition logic (empty command, size limit, disabled sandbox, private-IP block, network-recon block, no podman, missing image) without running Podman.
+- `tests/test_providers.py` — `resolve_provider` selection logic (unknown provider, missing API key, NIM/OpenRouter resolution, shorthand model fallthrough to catalog default).
+- `tests/test_chats_routes.py` — chat CRUD, tasks, message versions, message patch via ASGI transport against the FastAPI app.
+- Existing coverage: `test_encryption.py`, `test_files_tools.py`, `test_message_versions.py`, `test_notes_api.py`, `test_prompt.py`, `test_retry.py`, `test_version_api.py`, `test_webfetch.py`, `test_edit_file_tool.py`, `test_email_tool.py`, `test_email_settings.py`, `test_harness_hardening.py`.
+
+Suite: `uv run pytest` — 141 passing.
+
+### Linting / type-check (TODO #6, #7)
+- Frontend: `eslint` + `prettier` + `typescript-eslint` in `web/package.json`; `web/eslint.config.js`; `web/.prettierrc`; `npm run lint`, `npm run format`; `tsc --noEmit` standalone as part of `build`.
+- Python: `ruff` + `mypy` in `pyproject.toml` dev dependencies; `[tool.ruff]` lint + format config; `[tool.mypy]` strict config; `uv run ruff check src/ tests/`, `uv run ruff format src/ tests/`, `uv run mypy src/`.
+
+## Code host contributions ✅
+The agent's sandbox already has the configured GitLab/GitHub token injected into its environment, so `gh` and `glab` CLIs authenticate automatically. Code host contributions work out of the box for public repositories without an interactive auth step.
+
+
 ## Mobile app (Capacitor Android) ✅
 
 ### Mixed content / networking
