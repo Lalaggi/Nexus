@@ -51,6 +51,11 @@ CREATE TABLE IF NOT EXISTS messages (
     tool_events TEXT NOT NULL DEFAULT '[]',
     attachments TEXT NOT NULL DEFAULT '[]',
     duration_ms INTEGER NOT NULL DEFAULT 0,
+    model TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL DEFAULT '',
+    model_label TEXT NOT NULL DEFAULT '',
+    finish_reason TEXT NOT NULL DEFAULT '',
+    truncated INTEGER NOT NULL DEFAULT 0,
     seq INTEGER NOT NULL,
     created_at TEXT NOT NULL,
     active_version_id TEXT NOT NULL DEFAULT ''
@@ -66,6 +71,11 @@ CREATE TABLE IF NOT EXISTS message_versions (
     tool_events TEXT NOT NULL DEFAULT '[]',
     attachments TEXT NOT NULL DEFAULT '[]',
     duration_ms INTEGER NOT NULL DEFAULT 0,
+    model TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL DEFAULT '',
+    model_label TEXT NOT NULL DEFAULT '',
+    finish_reason TEXT NOT NULL DEFAULT '',
+    truncated INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'complete',
     source TEXT NOT NULL DEFAULT 'original',
     reply_to_version_id TEXT NOT NULL DEFAULT '',
@@ -193,27 +203,92 @@ class Database:
         conn = await aiosqlite.connect(self.path)
         conn.row_factory = aiosqlite.Row
         await conn.executescript(SCHEMA)
-        # Small forward-only migration for databases created before the timeline
-        # started recording how long a turn took.
-        cursor = await conn.execute("PRAGMA table_info(messages)")
-        columns = {row[1] for row in await cursor.fetchall()}
-        await cursor.close()
-        if "duration_ms" not in columns:
-            await conn.execute(
-                "ALTER TABLE messages ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0"
-            )
-        # Message editing and regeneration keep every version. Older databases
-        # get a single version for each existing message, plus links between an
-        # assistant reply and the user version it answered.
-        if "active_version_id" not in columns:
-            await conn.execute(
-                "ALTER TABLE messages ADD COLUMN active_version_id TEXT NOT NULL DEFAULT ''"
-            )
+        # Small forward-only migrations for databases created by older versions.
+        await self._ensure_columns(
+            conn,
+            "messages",
+            {
+                # How long a turn took on the timeline.
+                "duration_ms": "INTEGER NOT NULL DEFAULT 0",
+                # Which version of an edited message is active.
+                "active_version_id": "TEXT NOT NULL DEFAULT ''",
+                # Which model/provider produced the reply, and whether it was
+                # cut off by the provider's output limit.
+                "model": "TEXT NOT NULL DEFAULT ''",
+                "provider": "TEXT NOT NULL DEFAULT ''",
+                "model_label": "TEXT NOT NULL DEFAULT ''",
+                "finish_reason": "TEXT NOT NULL DEFAULT ''",
+                "truncated": "INTEGER NOT NULL DEFAULT 0",
+            },
+        )
+        await self._ensure_columns(
+            conn,
+            "message_versions",
+            {
+                "model": "TEXT NOT NULL DEFAULT ''",
+                "provider": "TEXT NOT NULL DEFAULT ''",
+                "model_label": "TEXT NOT NULL DEFAULT ''",
+                "finish_reason": "TEXT NOT NULL DEFAULT ''",
+                "truncated": "INTEGER NOT NULL DEFAULT 0",
+            },
+        )
         await conn.commit()
         self._conn = conn
         await self._migrate_message_versions()
+        await self._migrate_message_provenance()
         await self._encrypt_plaintext()
         await self._seed_model_catalog()
+
+    @staticmethod
+    async def _ensure_columns(
+        conn: aiosqlite.Connection, table: str, columns: dict[str, str]
+    ) -> None:
+        cursor = await conn.execute(f"PRAGMA table_info({table})")  # noqa: S608 - fixed table
+        existing = {row[1] for row in await cursor.fetchall()}
+        await cursor.close()
+        for name, ddl in columns.items():
+            if name not in existing:
+                await conn.execute(
+                    f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"  # noqa: S608 - fixed identifiers
+                )
+
+    async def _migrate_message_provenance(self) -> None:
+        """Fill model/provider on pre-provenance assistant messages.
+
+        Older rows did not record which model answered. The chat's stored pair
+        is the best available approximation, but only when the provider was
+        explicit; ``auto`` rows stay blank rather than claiming a provider that
+        may not have been used.
+        """
+        rows = await self._fetchall(
+            """
+            SELECT m.id AS id, c.model AS model, c.provider AS provider
+            FROM messages m
+            JOIN chats c ON c.id = m.chat_id
+            WHERE m.role = 'assistant'
+              AND c.provider IN ('nim', 'openrouter')
+              AND (m.model = '' OR m.provider = '')
+            """
+        )
+        for row in rows:
+            await self.conn.execute(
+                "UPDATE messages SET model = ?, provider = ?"
+                " WHERE id = ? AND (model = '' OR provider = '')",
+                (row["model"], row["provider"], row["id"]),
+            )
+        await self.conn.execute(
+            """
+            UPDATE message_versions
+               SET model = (SELECT m.model FROM messages m WHERE m.id = message_versions.message_id),
+                   provider = (SELECT m.provider FROM messages m WHERE m.id = message_versions.message_id)
+             WHERE model = ''
+               AND EXISTS (
+                   SELECT 1 FROM messages m
+                   WHERE m.id = message_versions.message_id AND m.model != ''
+               )
+            """
+        )
+        await self.conn.commit()
 
     async def _seed_model_catalog(self) -> None:
         """Seed the model catalog with sensible defaults when empty.
@@ -476,6 +551,7 @@ class Database:
             row["reasoning"] = self._decrypt(row.get("reasoning"))
             row["tool_events"] = _loads(self._decrypt(row.get("tool_events")), [])
             row["attachments"] = _loads(self._decrypt(row.get("attachments")), [])
+            row["truncated"] = bool(row.get("truncated") or 0)
             row.setdefault("versions", [])
             row.setdefault("active_version_id", "")
         return row
@@ -486,6 +562,7 @@ class Database:
             row["reasoning"] = self._decrypt(row.get("reasoning"))
             row["tool_events"] = _loads(self._decrypt(row.get("tool_events")), [])
             row["attachments"] = _loads(self._decrypt(row.get("attachments")), [])
+            row["truncated"] = bool(row.get("truncated") or 0)
         return row
 
     async def _versions_for(self, message_ids: list[str]) -> dict[str, list[dict]]:
@@ -535,6 +612,9 @@ class Database:
         source: str = "original",
         reply_to_version_id: str = "",
         status: str = "complete",
+        model: str = "",
+        provider: str = "",
+        model_label: str = "",
     ) -> dict:
         row = await self._fetchone(
             "SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM messages WHERE chat_id = ?", (chat_id,)
@@ -550,8 +630,8 @@ class Database:
         await self.conn.execute(
             """INSERT INTO messages
                (id,chat_id,role,content,reasoning,tool_events,attachments,
-                duration_ms,seq,created_at,active_version_id)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                duration_ms,model,provider,model_label,seq,created_at,active_version_id)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 message_id,
                 chat_id,
@@ -561,6 +641,9 @@ class Database:
                 self._encrypt(_json(tool_events or [])),
                 self._encrypt(_json(attachments or [])),
                 0,
+                model,
+                provider,
+                model_label,
                 seq,
                 stamp,
                 version_id,
@@ -569,8 +652,8 @@ class Database:
         await self.conn.execute(
             """INSERT INTO message_versions
                (id,message_id,version,content,reasoning,tool_events,attachments,
-                duration_ms,status,source,reply_to_version_id,created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                duration_ms,model,provider,model_label,status,source,reply_to_version_id,created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 version_id,
                 message_id,
@@ -580,6 +663,9 @@ class Database:
                 self._encrypt(_json(tool_events or [])),
                 self._encrypt(_json(attachments or [])),
                 0,
+                model,
+                provider,
+                model_label,
                 status,
                 source,
                 reply_to_version_id,
@@ -597,6 +683,12 @@ class Database:
         reasoning: str = "",
         tool_events: list[dict] | None = None,
         duration_ms: int = 0,
+        *,
+        model: str | None = None,
+        provider: str | None = None,
+        model_label: str | None = None,
+        finish_reason: str | None = None,
+        truncated: bool | None = None,
     ) -> None:
         """Write the finished turn into the message's active version."""
         row = await self._fetchone(
@@ -606,27 +698,51 @@ class Database:
         encrypted_content = self._encrypt(content)
         encrypted_reasoning = self._encrypt(reasoning)
         encrypted_tools = self._encrypt(_json(tool_events or []))
+
+        extra: list[str] = []
+        extra_values: list[Any] = []
+        if model is not None:
+            extra.append("model = ?")
+            extra_values.append(model)
+        if provider is not None:
+            extra.append("provider = ?")
+            extra_values.append(provider)
+        if model_label is not None:
+            extra.append("model_label = ?")
+            extra_values.append(model_label)
+        if finish_reason is not None:
+            extra.append("finish_reason = ?")
+            extra_values.append(finish_reason)
+        if truncated is not None:
+            extra.append("truncated = ?")
+            extra_values.append(1 if truncated else 0)
+        extra_sql = (", " + ", ".join(extra)) if extra else ""
+
         if version_id:
             await self.conn.execute(
-                """UPDATE message_versions
+                f"""UPDATE message_versions
                    SET content = ?, reasoning = ?, tool_events = ?, duration_ms = ?,
-                       status = 'complete'
-                   WHERE id = ?""",
+                       status = 'complete'{extra_sql}
+                   WHERE id = ?""",  # noqa: S608 - fixed fragments only
                 (
                     encrypted_content,
                     encrypted_reasoning,
                     encrypted_tools,
                     duration_ms,
+                    *extra_values,
                     version_id,
                 ),
             )
         await self.conn.execute(
-            "UPDATE messages SET content = ?, reasoning = ?, tool_events = ?, duration_ms = ? WHERE id = ?",
+            f"""UPDATE messages
+               SET content = ?, reasoning = ?, tool_events = ?, duration_ms = ?{extra_sql}
+               WHERE id = ?""",  # noqa: S608 - fixed fragments only
             (
                 encrypted_content,
                 encrypted_reasoning,
                 encrypted_tools,
                 duration_ms,
+                *extra_values,
                 message_id,
             ),
         )
@@ -660,6 +776,11 @@ class Database:
         reply_to_version_id: str = "",
         status: str = "complete",
         activate: bool = True,
+        model: str | None = None,
+        provider: str | None = None,
+        model_label: str | None = None,
+        finish_reason: str | None = None,
+        truncated: bool | None = None,
     ) -> dict | None:
         """Append a new version to a message and optionally make it active."""
         message = await self.get_message(message_id)
@@ -671,6 +792,17 @@ class Database:
             source = "edit"
         if status not in {"complete", "streaming", "error"}:
             status = "complete"
+        # An edit keeps the provenance of the message it edits; a regenerate
+        # can pass the model that actually produced the new version.
+        if model is None:
+            model = message.get("model") or ""
+        if provider is None:
+            provider = message.get("provider") or ""
+        if model_label is None:
+            model_label = message.get("model_label") or ""
+        if finish_reason is None:
+            finish_reason = ""
+        truncated_flag = 1 if truncated else 0
         version_id = new_id("v")
         stamp = now()
         # Allocate the next version number inside the same INSERT so concurrent
@@ -681,11 +813,12 @@ class Database:
         await self.conn.execute(
             """INSERT INTO message_versions
                (id,message_id,version,content,reasoning,tool_events,attachments,
-                duration_ms,status,source,reply_to_version_id,created_at)
+                duration_ms,model,provider,model_label,finish_reason,truncated,
+                status,source,reply_to_version_id,created_at)
                SELECT ?, ?,
                       COALESCE((SELECT MAX(version) FROM message_versions
                                 WHERE message_id = ?), 0) + 1,
-                      ?, ?, ?, ?, ?, ?, ?, ?, ?""",
+                      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?""",
             (
                 version_id,
                 message_id,
@@ -695,6 +828,11 @@ class Database:
                 self._encrypt(_json(tool_events or [])),
                 self._encrypt(_json(attachments)),
                 duration_ms,
+                model,
+                provider,
+                model_label,
+                finish_reason,
+                truncated_flag,
                 status,
                 source,
                 reply_to_version_id,
@@ -704,7 +842,9 @@ class Database:
         if activate:
             await self.conn.execute(
                 """UPDATE messages SET content = ?, reasoning = ?, tool_events = ?,
-                       attachments = ?, duration_ms = ?, active_version_id = ?
+                       attachments = ?, duration_ms = ?, model = ?, provider = ?,
+                       model_label = ?, finish_reason = ?, truncated = ?,
+                       active_version_id = ?
                    WHERE id = ?""",
                 (
                     self._encrypt(content),
@@ -712,6 +852,11 @@ class Database:
                     self._encrypt(_json(tool_events or [])),
                     self._encrypt(_json(attachments)),
                     duration_ms,
+                    model,
+                    provider,
+                    model_label,
+                    finish_reason,
+                    truncated_flag,
                     version_id,
                     message_id,
                 ),
@@ -727,7 +872,9 @@ class Database:
             return None
         await self.conn.execute(
             """UPDATE messages SET content = ?, reasoning = ?, tool_events = ?,
-                   attachments = ?, duration_ms = ?, active_version_id = ?
+                   attachments = ?, duration_ms = ?, model = ?, provider = ?,
+                   model_label = ?, finish_reason = ?, truncated = ?,
+                   active_version_id = ?
                WHERE id = ?""",
             (
                 self._encrypt(version.get("content") or ""),
@@ -735,6 +882,11 @@ class Database:
                 self._encrypt(_json(version.get("tool_events") or [])),
                 self._encrypt(_json(version.get("attachments") or [])),
                 version.get("duration_ms") or 0,
+                version.get("model") or "",
+                version.get("provider") or "",
+                version.get("model_label") or "",
+                version.get("finish_reason") or "",
+                1 if version.get("truncated") else 0,
                 version_id,
                 message_id,
             ),

@@ -16,6 +16,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   FolderOpen,
   ListTodo,
   Loader2,
@@ -69,7 +70,13 @@ export default function App() {
   const [bootError, setBootError] = useState('');
   const [connected, setConnected] = useState<boolean | null>(null);
   const [settings, setSettings] = useState<SettingsSnapshot | null>(null);
-  const [selectedModelId, setSelectedModelId] = useState<string>('');
+  const [selectedModel, setSelectedModel] = useState<{
+    id: string;
+    provider: string;
+    model_id: string;
+    name: string;
+  } | null>(null);
+  const [staleModelNotice, setStaleModelNotice] = useState<string | null>(null);
   const [searxngOk, setSearxngOk] = useState<boolean | null>(null);
   const [chats, setChats] = useState<Chat[]>([]);
   const [activeChat, setActiveChat] = useState<Chat | null>(null);
@@ -111,21 +118,31 @@ export default function App() {
     const enabled = settings.models.filter((m) => m.enabled);
     const defaultModel = settings.default_model;
     const ids = new Set(enabled.map((m) => m.model_id));
-    const models: Array<{ id: string; name: string }> = [];
+    const models: Array<{ id: string; name: string; provider: string; model_id: string }> = [];
     if (defaultModel && enabled.some((m) => m.model_id === defaultModel.model_id)) {
-      models.push({ id: defaultModel.model_id, name: defaultModel.name });
+      models.push({ id: `${defaultModel.provider}:${defaultModel.model_id}`, name: defaultModel.name, provider: defaultModel.provider, model_id: defaultModel.model_id });
     }
     for (const m of enabled.sort((a, b) => a.name.localeCompare(b.name))) {
       if (m.model_id === defaultModel?.model_id) continue;
-      models.push({ id: m.model_id, name: m.name });
+      models.push({ id: `${m.provider}:${m.model_id}`, name: m.name, provider: m.provider, model_id: m.model_id });
     }
     for (const custom of settings.custom_models) {
       if (!ids.has(custom.model_id)) {
-        models.push({ id: custom.model_id, name: custom.name });
+        models.push({ id: `custom:${custom.model_id}`, name: custom.name, provider: 'custom', model_id: custom.model_id });
       }
     }
     return models;
   }, [settings]);
+
+  const toSelectedModel = (m: { provider: string; model_id: string; name: string } | undefined | null) => {
+    if (!m) return null;
+    return {
+      id: `${m.provider}:${m.model_id}`,
+      provider: m.provider,
+      model_id: m.model_id,
+      name: m.name,
+    };
+  };
   const toastTimer = useRef<number | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const appRef = useRef<HTMLDivElement>(null);
@@ -331,7 +348,7 @@ export default function App() {
     setDraft('');
     setDraftAttachments([]);
     setEditingMessageId(null);
-    setSelectedModelId(settings?.default_model?.model_id || '');
+    setSelectedModel(settings?.default_model ?? null);
     setPanel(null);
     setPreview(null);
     setFiles([]);
@@ -346,7 +363,7 @@ export default function App() {
         return;
       }
       try {
-        const data = await api<{ chat: Chat; messages: Message[]; tasks: TaskItem[] }>(
+        const data = await api<{ chat: Chat; messages: Message[]; tasks: TaskItem[]; model_available?: boolean }>(
           `/api/chats/${id}`,
         );
         setActiveChat(data.chat);
@@ -358,7 +375,15 @@ export default function App() {
         );
         setTasks(data.tasks);
         setGoal(data.chat.goal || '');
-        setSelectedModelId(data.chat.model || settings?.default_model?.model_id || '');
+        setSelectedModel(
+          data.chat.model
+            ? availableModels.find((m) => m.model_id === data.chat.model) ??
+              toSelectedModel(settings?.default_model)
+            : toSelectedModel(settings?.default_model),
+        );
+        setStaleModelNotice(data.model_available === false
+          ? `The stored model (${data.chat.model}) is no longer enabled — replies will use the default.`
+          : null);
         setPreview(null);
         setFiles([]);
         setEditingMessageId(null);
@@ -386,7 +411,7 @@ export default function App() {
         api<Chat[]>('/api/chats'),
       ]);
       setSettings(snapshot);
-      setSelectedModelId(snapshot.default_model?.model_id || '');
+      setSelectedModel(toSelectedModel(snapshot.default_model));
       setChats(list);
       setBoot('ready');
       const id = new URLSearchParams(window.location.search).get('c');
@@ -776,12 +801,13 @@ export default function App() {
     setMessages((previous) => [...previous, optimistic]);
     setDraft('');
     setDraftAttachments([]);
-    const selected = settings?.models.find((m) => m.model_id === selectedModelId);
+    const selectedModelId = selectedModel?.id;
+    const selected = selectedModel || settings?.models.find((m) => `${m.provider}:${m.model_id}` === selectedModelId);
     startStream(chat.id, `/api/chats/${chat.id}/messages`, 'POST', {
       content,
       attachment_ids: attachments.map((attachment) => attachment.id),
-      model: selectedModelId,
-      provider: selected?.provider ?? settings?.provider ?? 'auto',
+      model: selected?.model_id ?? selectedModel?.model_id ?? '',
+      provider: selected?.provider ?? selectedModel?.provider ?? settings?.provider ?? 'auto',
     }, localUserId);
   };
 
@@ -801,6 +827,22 @@ export default function App() {
     }
     setStreaming(true);
     startStream(activeChat.id, `/api/chats/${activeChat.id}/regenerate`, 'POST', undefined, undefined, targetId);
+  };
+
+  const continueMessage = (messageId: string) => {
+    if (!activeChat || streaming) return;
+    const message = messages.find((m) => m.id === messageId);
+    if (!message || message.role !== 'assistant') return;
+    // Start a continuation run that appends to the existing assistant message.
+    setStreaming(true);
+    startStream(
+      activeChat.id,
+      `/api/chats/${activeChat.id}/messages/${messageId}/continue`,
+      'POST',
+      { model_id: selectedModel?.model_id ?? '' },
+      undefined,
+      messageId,
+    );
   };
 
   const handleActivateVersion = async (messageId: string, versionId: string) => {
@@ -1128,8 +1170,15 @@ export default function App() {
               }}
               onOpenFile={setPreview}
               onActivateVersion={handleActivateVersion}
+            onContinue={continueMessage}
             />
             <div className="composer-dock">
+              {staleModelNotice && (
+                <div className="composer-warning" role="status">
+                  <AlertCircle size={14} />
+                  <span>{staleModelNotice}</span>
+                </div>
+              )}
               <Composer
                 value={draft}
                 onChange={setDraft}
@@ -1138,9 +1187,10 @@ export default function App() {
                 streaming={streaming}
                 providerReady={providerReady}
                 models={availableModels}
-                selectedModelId={selectedModelId}
-                onModelChange={(modelId) => {
-                  setSelectedModelId(modelId);
+                selectedModel={selectedModel}
+                onModelChange={(key) => {
+                  const m = availableModels.find((m) => m.id === key);
+                  setSelectedModel(m ?? null);
                 }}
                 onSend={() => void send()}
                 onStop={stopStream}
@@ -1172,9 +1222,10 @@ export default function App() {
               streaming={streaming}
               providerReady={providerReady}
               models={availableModels}
-              selectedModelId={selectedModelId}
-              onModelChange={(modelId) => {
-                setSelectedModelId(modelId);
+              selectedModel={selectedModel}
+              onModelChange={(key) => {
+                const m = availableModels.find((m) => m.id === key);
+                setSelectedModel(m ?? null);
               }}
               onSend={() => void send()}
               onStop={stopStream}

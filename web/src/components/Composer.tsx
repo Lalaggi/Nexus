@@ -20,7 +20,7 @@ export default function Composer({
   streaming,
   providerReady,
   models,
-  selectedModelId,
+  selectedModel,
   onModelChange,
   onSend,
   onStop,
@@ -37,9 +37,19 @@ export default function Composer({
   uploading: boolean;
   streaming: boolean;
   providerReady: boolean;
-  models: Array<{ id: string; name: string }>;
-  selectedModelId: string;
-  onModelChange: (modelId: string) => void;
+  models: Array<{
+    id: string;
+    name: string;
+    provider: string;
+    model_id: string;
+  }>;
+  selectedModel: {
+    id: string;
+    name: string;
+    provider: string;
+    model_id: string;
+  } | null;
+  onModelChange: (key: string) => void;
   onSend: () => void;
   onStop: () => void;
   onUpload: (files: FileList | File[]) => void;
@@ -158,14 +168,14 @@ export default function Composer({
             </button>
             <select
               className="model-pill"
-              value={selectedModelId}
+              value={selectedModel?.id ?? ''}
               onChange={(event) => onModelChange(event.target.value)}
               disabled={!providerReady}
               title="Select model"
             >
               {models.map((model) => (
                 <option key={model.id} value={model.id}>
-                  {model.name}
+                  {model.name} · {model.provider}
                 </option>
               ))}
             </select>

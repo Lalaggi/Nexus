@@ -1182,6 +1182,12 @@ a {
   margin: 0 0 5px;
 }
 
+.nexus-caption {
+  font-size: 9.5px;
+  color: var(--muted);
+  margin: 0 0 8px;
+}
+
 .attachments {
   display: flex;
   flex-wrap: wrap;
@@ -1378,6 +1384,29 @@ a {
   max-width: 100%;
   border-radius: 12px;
   border: 1px solid var(--outline-variant);
+}
+
+/* -------------------------------------------------------------- math (KaTeX) */
+.markdown .katex {
+  font-size: 1.05em;
+}
+
+/* Display equations can be wider than the message column on phones. */
+.markdown .katex-display {
+  margin: 0.75em 0;
+  padding: 0.15em 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.markdown .katex-display>.katex {
+  font-size: 1.1em;
+}
+
+.markdown .katex-error {
+  color: var(--error);
+  font-family: var(--mono);
+  font-size: 0.9em;
 }
 
 .markdown .table-wrap {
@@ -2135,6 +2164,156 @@ a {
   flex: none;
 }
 
+.markdown a.citation-bubble {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 18px;
+  padding: 0 5px;
+  margin: 0 1px;
+  border: 1px solid var(--outline-variant);
+  border-radius: var(--shape-full);
+  background: var(--surface-container-low);
+  color: var(--on-surface-variant);
+  font-size: 10px;
+  font-weight: 700;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.markdown a.citation-bubble:hover {
+  background: var(--surface-container-high);
+  color: var(--on-surface);
+  border-color: var(--outline);
+}
+
+/* Sources popout — the panel pops over adjacent content instead of pushing it down. */
+.sources-bubble {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 10px 0 0;
+}
+
+.sources-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--outline-variant);
+  border-radius: var(--shape-full);
+  background: var(--surface-container-low);
+  color: var(--on-surface-variant);
+  font-size: 11px;
+  cursor: pointer;
+  text-decoration: none;
+}
+
+.sources-toggle:hover {
+  background: var(--surface-container-high);
+  color: var(--on-surface);
+}
+
+.sources-count {
+  font-weight: 700;
+  color: var(--on-surface-variant);
+}
+
+.sources-panel {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  z-index: 20;
+  padding: 10px;
+  border: 1px solid var(--outline-variant);
+  border-radius: 8px;
+  background: var(--surface-container-low);
+  min-width: 220px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+}
+
+.sources-section {
+  margin-bottom: 10px;
+}
+
+.sources-section-title {
+  font-size: 9.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--muted);
+  margin-bottom: 6px;
+  display: block;
+}
+
+.sources-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.source-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 8px 0 5px;
+  border: 1px solid var(--outline-variant);
+  border-radius: var(--shape-full);
+  background: var(--surface-container);
+  color: var(--on-surface);
+  font-size: 10.5px;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.source-chip img {
+  display: block;
+}
+
+.source-chip:hover {
+  background: var(--surface-container-high);
+  border-color: var(--outline);
+}
+
+.source-favicon {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  object-fit: cover;
+  flex: none;
+}
+
+.source-domain {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 150px;
+}
+
+.sources-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--outline-variant);
+  border-radius: var(--shape-full);
+  background: transparent;
+  color: var(--primary);
+  font-size: 11px;
+  cursor: pointer;
+  margin-top: 6px;
+}
+
+.sources-more:hover {
+  background: var(--surface-container-high);
+}
+
 .message-actions {
   display: flex;
   gap: 4px;
@@ -2174,6 +2353,32 @@ a {
 .message-actions button:hover {
   background: var(--surface-container-high);
   color: var(--on-surface);
+}
+
+.truncated-banner {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin: 8px 0 0;
+  padding: 6px 10px;
+  border-radius: var(--shape-full);
+  background: var(--surface-container-high);
+  color: var(--on-surface);
+  font-size: 10.5px;
+}
+
+.truncated-banner button {
+  background: none;
+  border: 0;
+  color: var(--primary);
+  cursor: pointer;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 0;
+}
+
+.truncated-banner button:hover {
+  text-decoration: underline;
 }
 
 /* --------------------------------------------------------------- version switcher */

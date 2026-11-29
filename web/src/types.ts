@@ -26,6 +26,7 @@ export interface Chat {
   updated_at: string;
   message_count?: number;
   preview?: string;
+  model_available?: boolean;
 }
 
 export interface Attachment {
@@ -83,6 +84,11 @@ export interface MessageVersion {
   source?: VersionSource;
   reply_to_version_id?: string;
   created_at?: string;
+  model?: string;
+  provider?: string;
+  model_label?: string;
+  finish_reason?: string;
+  truncated?: boolean;
 }
 
 export interface Message {
@@ -101,6 +107,11 @@ export interface Message {
   versions?: MessageVersion[];
   active_version_id?: string;
   version?: number;
+  model?: string;
+  provider?: string;
+  model_label?: string;
+  finish_reason?: string;
+  truncated?: boolean;
 }
 
 export interface RetryStatus {
@@ -108,6 +119,8 @@ export interface RetryStatus {
   max_attempts: number;
   delay_ms: number;
   message?: string;
+  code?: string;
+  provider?: string;
 }
 
 export type TaskStatus = 'pending' | 'in_progress' | 'done' | 'blocked';

@@ -8,7 +8,7 @@
 #     http://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
+# distributed under the License is distributed under the License is distributed on an "AS IS" BASIS,
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
@@ -60,6 +60,11 @@ class SendMessage(BaseModel):
     provider: str | None = None
 
 
+class RegenerateBody(BaseModel):
+    model: str | None = None
+    provider: str | None = None
+
+
 class TaskPatch(BaseModel):
     status: str | None = None
     title: str | None = None
@@ -94,10 +99,20 @@ async def get_chat(request: Request, chat_id: str) -> dict:
     chat = await db.get_chat(chat_id)
     if chat is None:
         raise HTTPException(404, "Chat not found")
+    # Warn the frontend if the chat's stored model is no longer enabled, so it
+    # can show a stale-selection notice and fall back to the default.
+    model_available = True
+    if chat.get("model") and chat.get("provider") and chat["provider"] != "auto":
+        catalog = await db.list_model_catalog()
+        model_available = any(
+            row["model_id"] == chat["model"] and row["provider"] == chat["provider"] and bool(row["enabled"])
+            for row in catalog
+        )
     return {
         "chat": chat,
         "messages": await db.list_messages(chat_id),
         "tasks": await db.list_tasks(chat_id),
+        "model_available": model_available,
     }
 
 
@@ -155,6 +170,7 @@ def _sse_stream(
     state,
     model_id: str | None = None,
     first_event: dict | None = None,
+    continuation: bool = False,
 ) -> StreamingResponse:
     async def generator():
         queue: asyncio.Queue[dict | None] = asyncio.Queue()
@@ -163,7 +179,15 @@ def _sse_stream(
             await queue.put(event)
 
         task = asyncio.create_task(
-            run_turn(db_of(request), chat_id, assistant_id, emit, state, model_id=model_id)
+            run_turn(
+                db_of(request),
+                chat_id,
+                assistant_id,
+                emit,
+                state,
+                model_id=model_id,
+                continuation=continuation,
+            )
         )
 
         try:
@@ -278,6 +302,9 @@ async def send_message(request: Request, chat_id: str, body: SendMessage):
         "assistant",
         "",
         reply_to_version_id=user_message.get("active_version_id", ""),
+        model=resolved.model_id,
+        provider=resolved.provider.id,
+        model_label=resolved.name,
     )
     state = start_run(chat_id)
     return _sse_stream(
@@ -299,7 +326,7 @@ async def send_message(request: Request, chat_id: str, body: SendMessage):
 
 
 @router.post("/chats/{chat_id}/regenerate")
-async def regenerate(request: Request, chat_id: str):
+async def regenerate(request: Request, chat_id: str, body: RegenerateBody | None = None):
     db = db_of(request)
     chat = await db.get_chat(chat_id)
     if chat is None:
@@ -320,6 +347,24 @@ async def regenerate(request: Request, chat_id: str):
     user_message = messages[last_user_index]
     reply_to_version_id = user_message.get("active_version_id", "")
 
+    # An explicit model/provider on regenerate lets "retry this reply with
+    # another model" become a new version of the same message rather than a
+    # chat-wide switch.
+    override_model = (body.model if body else None) or None
+    override_provider = (body.provider if body else None) or None
+
+    selected_model = override_model or chat.get("model") or DEFAULT_MODEL
+    selected_provider = (override_provider or chat.get("provider") or "").strip().lower()
+    if selected_provider not in {"nim", "openrouter"}:
+        default_entry = await db.get_default_model_catalog_entry()
+        selected_provider = (default_entry or {}).get("provider") or "nim"
+    try:
+        resolved = await resolve_provider(db, selected_provider, selected_model)
+    except ProviderError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if override_model or override_provider:
+        await db.update_chat(chat_id, model=selected_model, provider=selected_provider)
+
     # Regeneration appends a new version to the existing assistant message
     # instead of creating a duplicate sibling. Previous versions are kept so
     # each user version can carry its own chain of responses (alternate
@@ -337,6 +382,9 @@ async def regenerate(request: Request, chat_id: str):
             source="regenerate",
             reply_to_version_id=reply_to_version_id,
             status="streaming",
+            model=resolved.model_id,
+            provider=resolved.provider.id,
+            model_label=resolved.name,
         )
         if assistant_message is None:
             raise HTTPException(404, "Assistant message not found")
@@ -348,17 +396,10 @@ async def regenerate(request: Request, chat_id: str):
             source="regenerate",
             reply_to_version_id=reply_to_version_id,
             status="streaming",
+            model=resolved.model_id,
+            provider=resolved.provider.id,
+            model_label=resolved.name,
         )
-
-    selected_model = chat.get("model") or DEFAULT_MODEL
-    selected_provider = (chat.get("provider") or "").strip().lower()
-    if selected_provider not in {"nim", "openrouter"}:
-        default_entry = await db.get_default_model_catalog_entry()
-        selected_provider = (default_entry or {}).get("provider") or "nim"
-    try:
-        await resolve_provider(db, selected_provider, selected_model)
-    except ProviderError as exc:
-        raise HTTPException(400, str(exc)) from exc
 
     state = start_run(chat_id)
     return _sse_stream(
@@ -367,6 +408,32 @@ async def regenerate(request: Request, chat_id: str):
         assistant_message["id"],
         state,
         model_id=selected_model,
+    )
+
+
+@router.post("/chats/{chat_id}/continue")
+async def continue_message(
+    request: Request,
+    chat_id: str,
+    message_id: str,
+    body: dict,
+):
+    db = db_of(request)
+    message = await db.get_message(message_id)
+    if message is None:
+        raise HTTPException(404, "Message not found")
+    if message["role"] != "assistant":
+        raise HTTPException(400, "Can only continue assistant messages")
+    # The continuation message will be created by run_turn, so we just need to
+    # tell the state to continue with the same chat_id and assistant_id.
+    state = start_run(chat_id)
+    return await _sse_stream(
+        request,
+        chat_id,
+        message["id"],
+        state,
+        model_id=body.get("model_id"),
+        continuation=True,
     )
 
 

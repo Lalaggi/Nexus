@@ -106,6 +106,8 @@ approve mode). You have the account and key; run Nexus and test the connection i
 ### 9. GitHub / GitLab contributions
 (planned, not started — see `AGENT_IDENTITY_PLAN.md`)
 
+## Next up (planned)
+
 ## Notes
 
 - `CLEANUP_PLAN.md` item 6 (add public `db.get_message()`) and item 7 (move `import re` to top of `tools/notes.py`) are already done in the current code.

@@ -79,6 +79,10 @@ class Config(BaseSettings):
     provider: str = "auto"
     temperature: float = 0.6
     max_tokens: int = 8192
+    # When a provider stops at its output cap (finish_reason "length"), ask the
+    # model to continue rather than persisting a silently truncated answer.
+    # Two continuations matches OpenCode's budget (three truncated steps total).
+    output_limit_continuations: int = 2
     request_timeout: float = 300.0
 
     # Provider retry policy. Rate limits and temporary outages back off with

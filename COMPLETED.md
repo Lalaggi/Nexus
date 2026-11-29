@@ -4,6 +4,20 @@ Canonical record of features and polish items that have been implemented and shi
 
 ## Core features
 
+### LaTeX math rendering ✅
+Assistant replies and Markdown file previews render LaTeX with KaTeX instead of showing raw `$…$` source.
+- `web/src/components/Markdown.tsx` adds `remark-math` + `rehype-katex` to the ReactMarkdown pipeline; KaTeX errors render inline in `--error` rather than throwing mid-stream.
+- `web/src/mathDelimiters.ts` normalises `\(…\)` → `$…$` and `\[…\]` → `$$…$$` before parsing, skipping fenced code blocks and inline code spans.
+- Currency heuristic: a `$…$` span whose body ends in whitespace (`$5 and $10`) is escaped as literal text instead of parsed as an equation; well-formed spans are copied whole so a closing `$` is never mistaken for an opener.
+- `web/src/main.tsx` imports `katex/dist/katex.min.css`; `web/src/styles.css` sizes maths to the message typography and lets wide display equations scroll horizontally.
+- Dependencies: `katex`, `remark-math`, `rehype-katex`.
+
+### Cited sources (deterministic collection) ✅
+- System prompt tells the model to cite inline as `[!N](url)` after each factual claim, with no footnotes and no separate "Sources" section.
+- `Markdown.tsx` renders `[!N](url)` as clickable citation bubbles (`<a class="citation-bubble">`) that open the URL in a new tab via `openExternal`. Footnote anchor links (`href="#"`) from old `[^N]` footnotes render as plain text so they never break navigation.
+- `MessageView.tsx` collects citations deterministically: `extractCitations()` parses `[!N](url)` from message content; `sourceList()` pulls tool-event sources from search/fetch results. Both feed into `SourcesBubble`, which shows a globe-icon toggle with cited sources as chips and a "more sources" dropdown for fetched-but-uncited results.
+- Replaced the old `Sources` numbered list component.
+
 ### Message editing & regeneration with version history ✅
 Every edit or regenerate appends a new version to a message instead of overwriting it, and the user can switch between versions.
 - `messages` gained an `active_version_id` column; new `message_versions` table stores each version (`version`, `content`, `reasoning`, `tool_events`, `attachments`, `status`, `source`, `reply_to_version_id`, `created_at`).
@@ -23,6 +37,24 @@ Every edit or regenerate appends a new version to a message instead of overwriti
 - No request is retried after any output has been streamed to the client.
 - Settings: `retry_max_attempts`, `retry_base_delay`, `retry_max_delay`, `retry_after_max`, `retry_jitter`, `retry_timeout_attempts`.
 - Tests: `tests/test_retry.py`.
+
+### Mid-conversation model switching ✅
+Change provider/model at any point in an existing chat (e.g. when an OpenRouter daily quota runs out) without starting over, and record which model wrote each reply.
+- `messages` and `message_versions` gained `model`, `provider`, `model_label`, `finish_reason`, and `truncated` columns; existing rows are migrated by copying the chat's pair.
+- `agent.run_turn` persists the resolved model/provider on the assistant message and includes them in `done`; `finish_reason` and `truncated` are captured.
+- `routes/chats.py`: `send_message` stores provenance on the assistant message; `regenerate` accepts optional `model`/`provider` override so "retry with another model" becomes a new version; new `POST /chats/{id}/messages/{message_id}/continue` endpoint continues a truncated reply; `GET /chats/{id}` returns `model_available` warning when the stored model is no longer enabled.
+- `retry.py`/`providers.py`: `error_code(status, body)` classifies terminal failures (`quota`, `auth`, `rate_limit`, `server`, `request`); `ProviderError` carries `code` and `provider`; SSE `error` event includes them.
+- Frontend: picker keys models by `provider:model_id` (`{key, model_id, provider, label, name}`) so NIM/OpenRouter copies are separate entries; dropdown shows provider labels; `selectedModel` state uses the composite key; chat-load uses `chat.model`+`chat.provider`; stale-model notice shown when `model_available` is false; `MessageView` shows a model caption and a truncated badge with Continue button.
+- Files: `src/nexus/db.py`, `src/nexus/routes/chats.py`, `src/nexus/agent.py`, `src/nexus/providers.py`, `src/nexus/retry.py`, `src/nexus/config.py`, `web/src/App.tsx`, `web/src/components/Composer.tsx`, `web/src/components/MessageView.tsx`, `web/src/components/ChatView.tsx`, `web/src/types.ts`, `web/src/styles.css`.
+
+### Output-token-limit continuation ✅
+Stop silently truncating long answers when a provider hits its output cap; make truncation visible and recoverable.
+- `agent.py` captures `finish_reason` from `extract_delta`; on `length`, truncated tool calls are dropped (opencode behavior), the partial assistant text is kept, a continuation user message is injected ("Your last response hit the output token limit… do not apologise, recap, or repeat yourself; break the remaining work into smaller pieces."), and the loop continues up to `output_limit_continuations` (default 2) using a separate counter that does not consume `max_tool_steps`.
+- SSE `output_limit` event (`{attempt, max, provider}`) emitted per continuation; `done` carries `truncated`, `continuations`, `finish_reason`, `model`, `model_label`, `provider`.
+- `finish_reason` and `truncated` persisted on `messages` and `message_versions`; survive reloads.
+- Frontend: `MessageView` shows a "Truncated" badge + Continue button on truncated messages; Continue starts a normal run via `POST /chats/{id}/messages/{id}/continue`.
+- `config.py`: new `output_limit_continuations: int = 2` setting.
+- `prompt.py`: system-prompt rule to keep answers within the output budget and write long artefacts with `write_file` instead of printing them into chat.
 
 ### Native PDF/image reading in `read_file` ✅
 - `src/nexus/media.py` renders images and PDF pages (pypdfium2 + Pillow) as base64 JPEG image parts for vision-capable models.

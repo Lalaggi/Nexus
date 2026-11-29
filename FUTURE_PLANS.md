@@ -6,7 +6,9 @@ implementation detail for items 2 and 3 stays in `MOBILE_APP_PLANS.md`.
 Current focus: native PDF/image reading in `read_file` (implemented). Items 2
 (mobile gestures) and 3 (mobile settings redesign) are now implemented; item 5
 (429/retry hardening) is implemented; item 6 (message editing) is now
-implemented below; suggested next: item 4 (provider backend remake).
+implemented below; items 7 (mid-conversation model switching) and 8
+(output-token-limit continuation) are now implemented below; item 4 (provider
+backend remake) remains.
 
 ## Readiness snapshot
 
@@ -18,6 +20,8 @@ implemented below; suggested next: item 4 (provider backend remake).
 | 4 | Provider backend remake | Done | High: provider quirks, metadata, picker | Model catalog DB table + catalog endpoints done; SettingsDialog OpenCode-style picker + Composer filter done |
 | 5 | 429/retry handling | Done | — | `src/nexus/retry.py` policy + tests, retry status event in the UI |
 | 6 | Message editing with version history | Done | — | Version column/table + a "switch version" control on one assistant message |
+| 7 | Mid-conversation model switching | Done | — | `(provider, model_id)` selection identity + per-message model columns |
+| 8 | Output-token-limit continuation | Done | — | Capture `finish_reason` + opencode-style continuation message and cap |
 
 ---
 
@@ -276,4 +280,92 @@ instant content updates; switching versions creates no new messages and sends
 nothing to the model; the active version is the context for later turns;
 deactivating a draft falls back to the last active version.
 
+---
 
+## 7. Switch models mid-conversation — implemented ✅
+
+**Goal:** change provider/model at any point in an existing chat — especially
+when one provider's free daily quota runs out — without starting over, and keep
+an accurate record of which model wrote each reply.
+
+**What was shipped**
+
+**Backend:**
+- `messages` and `message_versions` gained `model`, `provider`, `model_label`,
+  `finish_reason`, and `truncated` columns. Existing rows are migrated on
+  startup by copying the chat's `(provider, model_id)` pair for assistant
+  messages.
+- `agent.run_turn` persists the resolved model/provider on the assistant
+  message and includes them in `done`; `finish_reason` and `truncated` are
+  captured from `extract_delta`.
+- `routes/chats.py`: `send_message` stores provenance on the assistant message;
+  `regenerate` accepts optional `model`/`provider` override so "retry this
+  reply with another model" becomes a new version of that message rather than a
+  chat-wide switch; new `POST /chats/{id}/messages/{message_id}/continue`
+  endpoint continues a truncated reply; `GET /chats/{id}` returns
+  `model_available` warning when the stored model is no longer enabled.
+- `retry.py`/`providers.py`: `error_code(status, body)` classifies terminal
+  failures (`quota`, `auth`, `rate_limit`, `server`, `request`); `ProviderError`
+  carries `code` and `provider`; SSE `error` event includes them.
+- `config.py`: new `output_limit_continuations: int = 2` setting.
+
+**Frontend:**
+- `availableModels` entries are `{key, model_id, provider, label, name}` where
+  `key = `${provider}:${model_id}``; React keys and `selectedModel` state use
+  `key`, so NIM and OpenRouter copies of the same model are separate picker
+  entries.
+- Dropdown shows provider labels ("Nemotron 3.5 VL · NVIDIA", "· OpenRouter").
+- `selectedModel` state uses the composite key; chat-load uses
+  `chat.model`+`chat.provider`.
+- When a loaded chat's model is no longer enabled, a one-line composer notice
+  is shown and the default model is used.
+- `MessageView` shows a model caption on assistant messages and a truncated
+  badge with Continue button on truncated messages.
+
+**Acceptance criteria:** NIM and OpenRouter copies of the same model id are
+separate picker entries and the request really goes to the chosen provider;
+every assistant message records and displays its model; switching mid-chat
+keeps the same context and history; a quota failure offers a one-click
+switch-and-retry; provenance survives reloads; a stale model selection is
+explained instead of silently swapped.
+
+---
+
+## 8. Getting past the output-token limit — implemented ✅
+
+**Goal:** stop losing the tail of long answers when a provider stops at its
+output cap, and make truncation visible and recoverable instead of silent.
+
+**What was shipped**
+
+**Backend:**
+- `agent.run_turn` captures `finish_reason` from `extract_delta`; on
+  `finish_reason: "length"`, tool calls parsed from that step are dropped (they
+  may be half-serialised JSON); the partial assistant text is appended to
+  `messages`; a continuation user message with opencode's verbatim wording
+  ("Your last response hit the output token limit (stop reason: length). Do not
+  apologise, recap, or repeat yourself. Break the remaining work into smaller
+  pieces.") is injected; the loop continues.
+- A separate `continuations` counter caps at `output_limit_continuations`
+  (default 2) so continuations do not consume the `max_tool_steps` budget.
+- After the cap, the partial text is kept and the message is marked
+  `truncated = true`.
+- SSE `output_limit` event `{attempt, max, provider}` emitted per continuation;
+  `done` carries `truncated`, `continuations`, `finish_reason`, `model`,
+  `model_label`, `provider`.
+- `finish_reason` and `truncated` persisted on `messages` and
+  `message_versions`; survive reloads.
+- `prompt.py`: system-prompt rule to keep answers within the output budget,
+  split long deliverables into sections, and write long artefacts with
+  `write_file` then summarise them instead of printing them into chat.
+
+**Frontend:**
+- `MessageView` shows a "Truncated" badge + Continue button on truncated
+  messages; Continue starts a normal run via `POST /chats/{id}/messages/{id}/continue`.
+
+**Acceptance criteria:** a reply that hits the cap is continued automatically up
+to twice with no apology or recap; truncated tool calls never execute; after the
+cap the message is marked truncated and offers a working Continue action; long
+outputs prefer files over chat text; reloading preserves the truncation state.
+
+---

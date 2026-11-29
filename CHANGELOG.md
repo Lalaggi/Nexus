@@ -7,9 +7,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ## [Unreleased]
 
 ### Added
+- LaTeX maths rendering in chat and file previews via KaTeX (`remark-math` + `rehype-katex`): `$…$` inline, `$$…$$` display, plus automatic normalisation of the `\(…\)` / `\[…\]` delimiters many models emit. Code fences and inline code are left untouched, and prose dollar amounts such as `$5 and $10` stay text. Display equations scroll horizontally on narrow screens.
 - Model catalog (`model_catalog` table) so any model on NVIDIA NIM or OpenRouter can be used; Nemotron 3.5 Super VL seeded as enabled + default on NIM and enabled on OpenRouter.
 - `GET /api/models/catalog`, `POST /api/models/catalog/sync` (NVIDIA NIM and OpenRouter `/models`), `PATCH /api/models/catalog/{id}/toggle`, `PATCH /api/models/catalog/{id}/default`, `DELETE /api/models/catalog/{id}`.
 - `GET /api/settings` returns the full catalog plus `default_model`; `POST /api/settings/test` uses the provider's default enabled model.
+- Mid-conversation model switching: `POST /chats/{id}/regenerate` and `POST /messages` accept `model`/`provider` override; the picker keys models by `provider:model_id` so NIM and OpenRouter copies of the same model are separate entries; per-message model/provider is persisted and shown in message captions; quota failures (`code: "quota"`) are classified on the SSE `error` event.
+- `POST /chats/{id}/messages/{message_id}/continue` — continue a reply that hit the provider's output token limit.
+- Output-token-limit continuation: when a provider stops at `finish_reason: "length"`, the partial answer is kept, truncated tool calls are dropped, and an opencode-style continuation message is injected (up to `output_limit_continuations`, default 2); `done` carries `truncated`, `continuations`, `finish_reason`; truncated messages show a badge and Continue button.
 
 ### Changed
 - `resolve_provider` now takes an explicit provider + API model id; the hardcoded Nemotron registry (`CuratedModel`/`MODELS`) is removed.

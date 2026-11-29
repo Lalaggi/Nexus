@@ -12,7 +12,7 @@ import httpx
 
 from .config import CONFIG
 from .db import Database
-from .retry import RetryPolicy
+from .retry import RetryPolicy, error_code
 
 RetryCallback = Callable[[dict[str, Any]], Awaitable[None] | None]
 
@@ -27,7 +27,17 @@ class _RetryRequest(Exception):
 
 
 class ProviderError(RuntimeError):
-    pass
+    """A provider failure with an optional machine-readable classification.
+
+    ``code`` is one of ``quota``, ``auth``, ``rate_limit``, ``server``,
+    ``request``, ``network`` (or empty when unknown). ``provider`` is the
+    provider id that failed, so the UI can offer switching to another one.
+    """
+
+    def __init__(self, message: str, *, code: str = "", provider: str = ""):
+        super().__init__(message)
+        self.code = code
+        self.provider = provider
 
 
 @dataclass(frozen=True)
@@ -272,7 +282,11 @@ class StreamClient:
                                     self.policy.retry_after_ms(response.headers),
                                 )
                                 raise _RetryRequest(message, delay)
-                            raise ProviderError(message)
+                            raise ProviderError(
+                                message,
+                                code=error_code(response.status_code, body),
+                                provider=self.provider.id,
+                            )
 
                         retry_message: str | None = None
                         retry_delay = 0.0
@@ -308,7 +322,11 @@ class StreamClient:
                                         self.policy.retry_after_ms(response.headers),
                                     )
                                     break
-                                raise ProviderError(message)
+                                raise ProviderError(
+                                    message,
+                                    code=error_code(status, detail),
+                                    provider=self.provider.id,
+                                )
                             yielded = True
                             yield chunk
 
@@ -338,12 +356,16 @@ class StreamClient:
                 if yielded:
                     raise ProviderError(
                         f"{self.provider.label} stream was interrupted after "
-                        f"partial output: {exc}"
+                        f"partial output: {exc}",
+                        code="network",
+                        provider=self.provider.id,
                     ) from exc
                 if isinstance(exc, httpx.TimeoutException):
                     timeouts += 1
                 if attempt >= attempts or timeouts >= timeout_attempts:
-                    raise ProviderError(message) from exc
+                    raise ProviderError(
+                        message, code="network", provider=self.provider.id
+                    ) from exc
                 delay = self.policy.delay(attempt - 1)
                 await self._notify_retry(
                     on_retry,
@@ -356,7 +378,11 @@ class StreamClient:
                     return
                 continue
 
-        raise ProviderError(f"{self.provider.label} request failed: {last_error}")
+        raise ProviderError(
+            f"{self.provider.label} request failed: {last_error}",
+            code="network",
+            provider=self.provider.id,
+        )
 
 
 def _stream_error(chunk: dict) -> tuple[int, str] | None:

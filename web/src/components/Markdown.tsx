@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import remarkMath from 'remark-math';
 import rehypeHighlight from 'rehype-highlight';
+import rehypeKatex from 'rehype-katex';
 import { Check, Copy } from 'lucide-react';
 import { fileTargetFromHref, type FileTarget } from '../api';
 import { copyText } from '../clipboard';
 import { openExternal } from '../server';
+import { normalizeMathDelimiters } from '../mathDelimiters';
 
 function hastText(node: any): string {
   if (!node) return '';
@@ -74,30 +77,42 @@ interface MarkdownProps {
   onOpenFile?: (file: FileTarget) => void;
 }
 
-/** Detect numbered citation links: [1](url), [2](url), etc. */
+/** Detect numbered citation links: [!1](url), [!2](url), etc. */
 function isCitationLink(href: string | undefined, children: ReactNode): boolean {
   if (!href) return false;
-  if (typeof children === 'string') return /^\d+$/.test(children.trim());
+  if (typeof children === 'string') return /^!\d+$/.test(children.trim());
   if (Array.isArray(children)) {
-    return children.every((c) => typeof c === 'string' && /^\d+$/.test(c.trim()));
+    return children.every((c) => typeof c === 'string' && /^!\d+$/.test(c.trim()));
   }
   return false;
 }
 
 export default function Markdown({ content, onOpenFile }: MarkdownProps) {
+  const source = normalizeMathDelimiters(content);
   return (
     <div className="markdown">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        rehypePlugins={[[rehypeHighlight, { detect: true, ignoreMissing: true }]]}
+        remarkPlugins={[remarkGfm, remarkMath]}
+        rehypePlugins={[
+          [rehypeHighlight, { detect: true, ignoreMissing: true }],
+          [rehypeKatex, { throwOnError: false, strict: false, errorColor: '#ffb4ab' }],
+        ]}
         urlTransform={safeUrlTransform}
         components={{
           a({ href, children, ...props }) {
+            // Footnote anchor links (e.g. #user-content-fn-1) are same-page
+            // anchors that react-markdown generates for [^1] footnotes. They
+            // are not real URLs, so render them as plain text instead of
+            // trying to open them externally.
+            if (href?.startsWith('#')) {
+              return <span>{children}</span>;
+            }
             const citation = isCitationLink(href, children);
             const target = href ? fileTargetFromHref(href) : null;
             if (target) {
               return (
                 <a
+                  {...props}
                   href={target.url}
                   className="file-link"
                   onClick={(event) => {
@@ -106,7 +121,6 @@ export default function Markdown({ content, onOpenFile }: MarkdownProps) {
                       onOpenFile(target);
                     }
                   }}
-                  {...props}
                 >
                   {children}
                 </a>
@@ -118,27 +132,31 @@ export default function Markdown({ content, onOpenFile }: MarkdownProps) {
               return <span className="file-link-unavailable">{children}</span>;
             }
             if (citation) {
+              const citeNum = typeof children === 'string' ? children : Array.isArray(children) ? children[0] : '';
+              const number = citeNum.replace(/^!/, '');
               return (
                 <a
+                  {...props}
                   href={href}
-                  className="citation"
-                  data-cite={typeof children === 'string' ? children : Array.isArray(children) ? children[0] : ''}
+                  className="citation-bubble"
+                  data-cite={citeNum}
                   onClick={(event) => {
                     event.preventDefault();
                     void openExternal(href ?? '');
                   }}
-                  {...props}
-                />
+                >
+                  {number}
+                </a>
               );
             }
             return (
               <a
+                {...props}
                 href={href}
                 onClick={(event) => {
                   event.preventDefault();
                   void openExternal(href ?? '');
                 }}
-                {...props}
               >
                 {children}
               </a>
@@ -190,7 +208,7 @@ export default function Markdown({ content, onOpenFile }: MarkdownProps) {
           },
         }}
       >
-        {content}
+        {source}
       </ReactMarkdown>
     </div>
   );

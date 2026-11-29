@@ -114,6 +114,28 @@ def parse_retry_after_ms(
     return _clamp_ms((parsed - current).total_seconds() * 1000.0, limit)
 
 
+AUTH_STATUSES = frozenset({401, 403})
+
+
+def error_code(status: int, body: str = "") -> str:
+    """Classify a terminal provider failure for the UI.
+
+    The code lets the frontend react without parsing provider prose: ``quota``
+    offers a provider switch, ``auth`` points at Settings, and everything else
+    is shown as a plain error.
+    """
+    text = (body or "").lower()
+    if status == 402 or any(marker in text for marker in QUOTA_MARKERS):
+        return "quota"
+    if status in AUTH_STATUSES:
+        return "auth"
+    if status == 429:
+        return "rate_limit"
+    if status >= 500:
+        return "server"
+    return "request"
+
+
 def is_retryable(
     status: int,
     body: str = "",

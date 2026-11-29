@@ -61,8 +61,9 @@ Sensitive chat content, notes, tasks, upload metadata, and stored API keys are e
 | Variable | Default | Notes |
 |----------|---------|-------|
 | `ASSISTANT_TEMPERATURE` | `0.6` | Sampling temperature (0–1.5 in the UI) |
-| `ASSISTANT_MAX_TOKENS` | `8192` | Max completion tokens |
+| `ASSISTANT_MAX_TOKENS` | `8192` | Max completion tokens per turn |
 | `ASSISTANT_MAX_TOOL_STEPS` | `50` | Max tool-calling steps per turn |
+| `ASSISTANT_OUTPUT_LIMIT_CONTINUATIONS` | `2` | How many times to continue after a provider stops at its output cap (`finish_reason: "length"`); set to `0` to disable continuation |
 | `ASSISTANT_MAX_TOOL_OUTPUT_CHARS` | `80000` | Tool output kept in the live prompt per turn; older results collapse to stubs |
 | `ASSISTANT_TOOL_RESULT_KEEP_RECENT` | `3` | Newest tool results kept whole; older ones elided |
 

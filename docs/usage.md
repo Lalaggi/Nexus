@@ -43,7 +43,7 @@ The system prompt instructs the model to:
 
 1. **Use tools instead of guessing.** For multi-step work, first `set_goal`, then create 2–6 concrete tasks. Keep exactly one task `in_progress`, update it as you go, and mark it done immediately when finished. Do not create tasks for simple one-shot questions.
 2. **Never invent search results, file contents, or code output.** If a tool fails, say what failed and try a sensible alternative.
-3. **Prefer primary sources.** Cite the URLs you actually used as normal Markdown links.
+3. **Prefer primary sources.** Cite the URLs you actually used inline as `[!1](https://example.com)`, numbered sequentially starting from 1, placed immediately after each claim. Citations are collected automatically into clickable source bubbles beneath each reply — do not write a separate "Sources" section or footnotes. Do not cite URLs you did not fetch or see in results.
 4. **For current information, search even if you think you know the answer.** Training data may be stale.
 5. **Use Python for complex math.** Multi-step arithmetic, algebra, statistics, unit conversions, and financial calculations go in the sandbox, not in reasoning.
 6. **Be concise by default.** Use Markdown structure only when it helps. Do not narrate every tool call.
@@ -64,9 +64,36 @@ Always link files exactly as:
 
 Use the link returned by `write_file`. Never claim a file exists unless you actually wrote it.
 
+## Rendering
+
+Replies are rendered as GitHub-flavoured Markdown with syntax-highlighted code blocks, tables, and LaTeX maths. Maths uses KaTeX and accepts `$…$` for inline and `$$…$$` for display equations; the `\(…\)` and `\[…\]` delimiter styles that many models emit are normalised automatically. Fenced code blocks and inline code are never rewritten, so shell snippets containing `\(` or `\[` stay intact. Dollar amounts written as prose (for example `$5 and $10`) are detected and left as text rather than being parsed as an equation. Long display equations scroll horizontally instead of overflowing the message column.
+
 ## Message versions (editing & regeneration)
 
 Every edit or regenerate appends a new version to a message instead of overwriting it. The user can switch between versions with the version switcher on each message. Switching versions re-renders the message without contacting the model; the active version is what's sent as context in later turns.
+
+## Model switching mid-conversation
+
+You can change provider/model at any point in an existing chat without starting over — for example, when an OpenRouter daily free quota runs out, switch to NVIDIA NIM mid-chat.
+
+- In the message composer, the model dropdown lists each enabled `(provider, model_id)` pair as a separate entry (e.g. "Nemotron 3.5 VL · NVIDIA" and "Nemotron 3.5 VL · OpenRouter"), so copies of the same model on different providers are distinguishable.
+- The selected provider is sent with each message, so the request really goes to the chosen provider.
+- Every assistant message records which model produced it; a caption below each Nexus reply shows the model and provider.
+- If a chat's stored model is later disabled, a one-line notice appears in the composer and the default model is used instead.
+- On a quota error (`402` / quota-exhausted), the SSE `error` event carries `code: "quota"` and the failing provider. The frontend can offer a "switch provider and retry" action.
+
+## Output-token-limit continuation
+
+When a provider stops generating because it hit its output token limit (`finish_reason: "length"`), Nexus no longer silently truncates the reply. Instead:
+
+1. The partial answer is kept as-is.
+2. Truncated tool calls are dropped (they may be half-serialised JSON and unsafe to execute).
+3. An continuation message is injected asking the model to pick up where it left off — without apologising, recapping, or repeating itself.
+4. This repeats up to `ASSISTANT_OUTPUT_LIMIT_CONTINUATIONS` (default 2) times using a separate counter that does not consume the tool-call budget.
+5. After the cap, the message is marked truncated and shows a "Truncated" badge with a **Continue** button. Clicking Continue starts a normal run that appends to the same message.
+
+Truncation state persists in the database and survives reloads. To avoid hitting the cap in the first place, the system prompt instructs the model to keep answers concise, split long deliverables into sections, and write long artefacts with `write_file` instead of printing them into chat.
+
 
 ## Settings
 

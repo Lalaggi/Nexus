@@ -40,6 +40,21 @@ from .tools.base import ToolContext, execute, schemas
 
 Emit = Callable[[dict], Awaitable[None]]
 
+# Ported from OpenCode: when a provider stops at its output cap, the partial
+# answer is kept and the model is told to continue without repeating itself.
+CONTINUE_AFTER_OUTPUT_LIMIT = (
+    "Your last response hit the output token limit (stop reason: length). "
+    "Do not apologize, recap, or repeat yourself. Break the remaining work "
+    "into smaller pieces."
+)
+
+# Used when the user presses Continue on a truncated message. Slightly softer
+# than the automatic nudge because the user explicitly asked for a resumption.
+CONTINUE_MANUALLY = (
+    "Continue exactly where you stopped. Do not apologize, recap, or repeat "
+    "text you already wrote. Break the remaining work into smaller pieces."
+)
+
 
 def _extract_user_text(history: list[dict]) -> str:
     """Get the latest user message text from history."""
@@ -328,6 +343,7 @@ async def run_turn(
     emit: Emit,
     state: RunState,
     model_id: str | None = None,
+    continuation: bool = False,
 ) -> None:
     all_content: list[str] = []
     all_reasoning: list[str] = []
@@ -338,6 +354,11 @@ async def run_turn(
     cancelled = False
     images_sent = 0
     started = time.monotonic()
+    resolved = None
+    finish_reason: str | None = None
+    truncated = False
+    continuations = 0
+    max_continuations = max(0, CONFIG.output_limit_continuations)
 
     try:
         chat = await db.get_chat(chat_id)
@@ -370,6 +391,11 @@ async def run_turn(
             },
             *history,
         ]
+        if continuation:
+            # The truncated reply is already the last history message; this
+            # synthetic prompt asks the model to pick up from there without a
+            # visible user bubble in the transcript.
+            messages.append({"role": "user", "content": CONTINUE_MANUALLY})
         tools = schemas()
         client = StreamClient(resolved.provider, resolved.key)
         ctx = ToolContext(
@@ -402,6 +428,9 @@ async def run_turn(
                 "version_source": active_version.get("source", "original"),
                 "reply_to_version_id": active_version.get("reply_to_version_id", ""),
                 "versions": active_message.get("versions", []),
+                "tool_count": len(tool_events),
+                "model": resolved.name,
+                "provider": resolved.provider.label,
             }
         )
 
@@ -413,15 +442,23 @@ async def run_turn(
             else:
                 all_content.append(text)
 
-        for step in range(CONFIG.max_tool_steps):
+        step = 0
+        tool_steps = 0
+        budget_exhausted = False
+        while True:
             if state.cancel.is_set():
                 cancelled = True
                 break
+            if tool_steps >= CONFIG.max_tool_steps:
+                budget_exhausted = True
+                break
+            step += 1
 
             step_text: list[str] = []
             step_reasoning: list[str] = []
             step_visuals: list[dict[str, Any]] = []
             calls: dict[int, dict] = {}
+            step_finish: str | None = None
 
             async for chunk in client.stream(
                 messages,
@@ -433,7 +470,9 @@ async def run_turn(
                 if state.cancel.is_set():
                     cancelled = True
                     break
-                text, reasoning, deltas, _finish, chunk_usage = extract_delta(chunk)
+                text, reasoning, deltas, chunk_finish, chunk_usage = extract_delta(chunk)
+                if chunk_finish:
+                    step_finish = chunk_finish
                 if chunk_usage:
                     usage = chunk_usage
                 if text:
@@ -463,9 +502,39 @@ async def run_turn(
                 cancelled = True
                 break
 
+            if step_finish == "length":
+                # The provider stopped at its output cap. A step like this can
+                # end mid-tool-call, so its arguments are not trustworthy:
+                # keep the text, drop the calls, and ask for a smaller
+                # continuation instead of executing partial JSON.
+                truncated = True
+                finish_reason = "length"
+                partial = "".join(step_text)
+                if partial:
+                    messages.append({"role": "assistant", "content": partial})
+                if continuations >= max_continuations:
+                    break
+                continuations += 1
+                await emit(
+                    {
+                        "type": "output_limit",
+                        "attempt": continuations,
+                        "max": max_continuations,
+                        "provider": resolved.provider.id,
+                    }
+                )
+                messages.append(
+                    {"role": "user", "content": CONTINUE_AFTER_OUTPUT_LIMIT}
+                )
+                continue
+
+            if step_finish:
+                finish_reason = step_finish
+
             if not calls:
                 break
 
+            tool_steps += 1
             ordered = [calls[index] for index in sorted(calls)]
             assistant_calls = []
             for index, call in enumerate(ordered):
@@ -574,7 +643,8 @@ async def run_turn(
                     images_sent += len(visuals)
             if cancelled:
                 break
-        else:
+
+        if budget_exhausted and not cancelled:
             # Tool budget exhausted: ask for a final answer with tools disabled.
             messages.append(
                 {
@@ -595,9 +665,12 @@ async def run_turn(
                 if state.cancel.is_set():
                     cancelled = True
                     break
-                text, reasoning, _deltas, _finish, chunk_usage = extract_delta(chunk)
+                text, reasoning, _deltas, final_finish, chunk_usage = extract_delta(chunk)
                 if chunk_usage:
                     usage = chunk_usage
+                if final_finish:
+                    finish_reason = final_finish
+                    truncated = truncated or final_finish == "length"
                 if text:
                     await emit({"type": "delta", "text": text})
                     step_add_text(text)
@@ -607,7 +680,14 @@ async def run_turn(
 
     except ProviderError as exc:
         error_message = str(exc)
-        await emit({"type": "error", "message": error_message})
+        await emit(
+            {
+                "type": "error",
+                "message": error_message,
+                "code": exc.code,
+                "provider": exc.provider or (resolved.provider.id if resolved else ""),
+            }
+        )
     except asyncio.CancelledError:
         cancelled = True
         raise
@@ -624,7 +704,22 @@ async def run_turn(
             content = "_Stopped._"
         try:
             await db.update_message(
-                assistant_message_id, content, reasoning, tool_events, duration_ms=duration_ms
+                assistant_message_id,
+                content,
+                reasoning,
+                tool_events,
+                duration_ms=duration_ms,
+                **(
+                    {
+                        "model": resolved.model_id,
+                        "provider": resolved.provider.id,
+                        "model_label": resolved.name,
+                    }
+                    if resolved is not None
+                    else {}
+                ),
+                finish_reason=finish_reason or "",
+                truncated=truncated,
             )
             await db.touch_chat(chat_id)
         except Exception as exc:
@@ -678,6 +773,12 @@ async def run_turn(
                     "duration_ms": duration_ms,
                     "usage": usage,
                     "cancelled": cancelled,
+                    "truncated": truncated,
+                    "finish_reason": finish_reason or "",
+                    "continuations": continuations,
+                    "model": resolved.model_id if resolved else "",
+                    "model_label": resolved.name if resolved else "",
+                    "provider": resolved.provider.id if resolved else "",
                     "version_id": final_version_id,
                     "version": final_version,
                     "versions": versions,

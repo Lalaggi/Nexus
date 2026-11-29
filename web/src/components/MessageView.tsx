@@ -16,10 +16,13 @@
 
 import { useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
+  AlertTriangle,
   Check,
   Copy,
   Edit2,
   FileText,
+  Globe2,
   Image as ImageIcon,
   Loader2,
   RotateCcw,
@@ -33,36 +36,130 @@ import VersionSwitcher from './VersionSwitcher';
 import { Brandmark } from './Brandmark';
 import { openExternal } from '../server';
 
-function Sources({
-  sources,
+/** Extract [!N](url) citations from message content, deduplicated by URL, in citation order. */
+function extractCitations(content: string): Array<{ number: number; url: string }> {
+  const citations: Array<{ number: number; url: string }> = [];
+  const seen = new Set<string>();
+  const regex = /\[!(\d+)\]\(([^)]+)\)/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(content)) !== null) {
+    const url = match[2];
+    if (!seen.has(url)) {
+      seen.add(url);
+      citations.push({ number: parseInt(match[1], 10), url });
+    }
+  }
+  return citations.sort((a, b) => a.number - b.number);
+}
+
+function CitationBubble({ number, url }: { number: number; url: string }) {
+  return (
+    <a
+      href={url}
+      className="citation-chip"
+      onClick={(event) => {
+        event.preventDefault();
+        void openExternal(url);
+      }}
+      title={url}
+    >
+      {number}
+    </a>
+  );
+}
+
+function faviconFor(url: string): string {
+  try {
+    const host = new URL(url).hostname.replace(/^www\./, '');
+    return `https://www.google.com/s2/favicons?domain=${host}&sz=128`;
+  } catch {
+    return '';
+  }
+}
+
+function SourcesBubble({
+  cited,
+  allSources,
   onOpenFile,
 }: {
-  sources: Array<{ title: string; url: string }>;
+  cited: Array<{ number: number; url: string }>;
+  allSources: Array<{ title: string; url: string }>;
   onOpenFile?: (file: FileTarget) => void;
 }) {
-  if (!sources.length) return null;
+  const citedUrls = new Set(cited.map((c) => c.url));
+  const moreSources = allSources.filter((s) => !citedUrls.has(s.url));
+  const [open, setOpen] = useState(false);
+  const [showMore, setShowMore] = useState(false);
+
+  if (!cited.length && !moreSources.length) return null;
+
   return (
-    <div className="sources">
-      <span className="sources-label">Sources</span>
-      <ol className="source-list">
-        {sources.map((source, index) => (
-          <li key={source.url} className="source-item">
-            <a
-              href={source.url}
-              className="source-link"
-              onClick={(event) => {
-                event.preventDefault();
-                void openExternal(source.url);
-              }}
-              title={source.title}
-            >
-              {source.title || hostOf(source.url)}
-            </a>
-            <span className="source-url">{hostOf(source.url)}</span>
-          </li>
-        ))}
-      </ol>
+    <div className="sources-bubble">
+      <button
+        type="button"
+        className="sources-toggle"
+        onClick={() => setOpen(!open)}
+        aria-expanded={open}
+        aria-label="Show sources"
+      >
+        <Globe2 size={13} />
+        <span className="sources-count">{cited.length}</span>
+      </button>
+      {open && (
+        <div className="sources-panel">
+          {cited.length > 0 && (
+            <>
+              <div className="sources-section">
+                <span className="sources-section-title">Sources</span>
+                <div className="sources-chips">
+                  {cited.map((c) => (
+                    <SourceChip key={c.url} url={c.url} label={hostOf(c.url)} />
+                  ))}
+                </div>
+              </div>
+              {moreSources.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    className="sources-more"
+                    onClick={() => setShowMore(!showMore)}
+                  >
+                    {showMore ? 'Show fewer' : `More sources (${moreSources.length})`}
+                  </button>
+                  {showMore && (
+                    <div className="sources-section">
+                      <span className="sources-section-title">All fetched sources</span>
+                      <div className="sources-chips">
+                        {moreSources.map((source) => (
+                          <SourceChip key={source.url} url={source.url} label={hostOf(source.url)} />
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </>
+          )}
+        </div>
+      )}
     </div>
+  );
+}
+
+function SourceChip({ url, label }: { url: string; label: string }) {
+  return (
+    <a
+      href={url}
+      className="source-chip"
+      onClick={(event) => {
+        event.preventDefault();
+        void openExternal(url);
+      }}
+      title={url}
+    >
+      <img src={faviconFor(url)} alt="" className="source-favicon" loading="lazy" />
+      <span className="source-domain">{label}</span>
+    </a>
   );
 }
 
@@ -133,6 +230,7 @@ export default function MessageView({
   onEdit,
   onOpenFile,
   onActivateVersion,
+  onContinue,
   controllingUserVersionId,
 }: {
   message: Message;
@@ -143,6 +241,7 @@ export default function MessageView({
   onEdit?: (message: Message) => void;
   onOpenFile?: (file: FileTarget) => void;
   onActivateVersion?: (messageId: string, versionId: string) => void;
+  onContinue?: (messageId: string) => void;
   controllingUserVersionId?: string;
 }) {
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'error'>('idle');
@@ -229,6 +328,12 @@ export default function MessageView({
       <Brandmark />
       <div className="nexus-body">
         <div className="nexus-name">Nexus</div>
+        {!isUser && message.model_label && (
+          <div className="nexus-caption">
+            {message.model_label}
+            {message.provider && ` · ${message.provider}`}
+          </div>
+        )}
 
         <ToolTimeline
           events={message.tool_events || []}
@@ -263,7 +368,11 @@ export default function MessageView({
         {streaming && hasVisibleContent && <span className="stream-cursor" />}
 
         {!streaming && hasVisibleContent && (
-          <Sources sources={sourceList(message.tool_events || [])} onOpenFile={onOpenFile} />
+          <SourcesBubble
+            cited={extractCitations(message.content)}
+            allSources={sourceList(message.tool_events || [])}
+            onOpenFile={onOpenFile}
+          />
         )}
 
         {!streaming && (
@@ -272,6 +381,22 @@ export default function MessageView({
             activeVersionId={message.active_version_id}
             onActivate={(versionId) => onActivateVersion?.(message.id, versionId)}
           />
+        )}
+
+        {!streaming && hasVisibleContent && message.truncated && (
+          <div className="truncated-banner" role="status">
+            <AlertTriangle size={13} />
+            <span>
+              Output limit reached — this reply was cut off{' '}
+              <button
+                type="button"
+                onClick={() => onContinue?.(message.id)}
+                aria-label="Continue response"
+              >
+                Continue
+              </button>
+            </span>
+          </div>
         )}
 
         {!streaming && hasVisibleContent && (
