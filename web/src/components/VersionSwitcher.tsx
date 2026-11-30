@@ -53,6 +53,10 @@ export default function VersionSwitcher({
   requestClose?: (closeFn: () => void) => void;
 }) {
   const [open, setOpen] = useState(false);
+  // Keep the menu mounted long enough to play its closing animation instead
+  // of unmounting the instant `open` flips to false.
+  const [rendered, setRendered] = useState(open);
+  const [closing, setClosing] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<(() => void) | null>(null);
   closeRef.current = () => setOpen(false);
@@ -72,6 +76,21 @@ export default function VersionSwitcher({
       document.removeEventListener('keydown', onKey);
     };
   }, [open]);
+
+  useEffect(() => {
+    if (open) {
+      setRendered(true);
+      setClosing(false);
+      return;
+    }
+    if (!rendered) return;
+    setClosing(true);
+    const timer = window.setTimeout(() => {
+      setRendered(false);
+      setClosing(false);
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [open, rendered]);
 
   // Register the close function with the parent so the system back button can
   // dismiss open version menus.
@@ -129,8 +148,8 @@ export default function VersionSwitcher({
         <ChevronRight size={14} />
       </button>
 
-      {open && (
-        <div className="version-menu" role="menu">
+      {rendered && (
+        <div className={`version-menu${closing ? ' is-closing' : ''}`} role="menu">
           <div className="version-menu-title">Message versions</div>
           {ordered.map((version) => {
             const isActive = version.id === activeVersionId;

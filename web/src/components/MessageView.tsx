@@ -71,6 +71,25 @@ function SourcesBubble({
   const moreSources = allSources.filter((s) => !citedUrls.has(s.url));
   const [open, setOpen] = useState(false);
   const [showMore, setShowMore] = useState(false);
+  // Keep the panel mounted long enough to play its closing animation instead
+  // of unmounting the instant `open` flips to false.
+  const [rendered, setRendered] = useState(open);
+  const [closing, setClosing] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setRendered(true);
+      setClosing(false);
+      return;
+    }
+    if (!rendered) return;
+    setClosing(true);
+    const timer = window.setTimeout(() => {
+      setRendered(false);
+      setClosing(false);
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [open, rendered]);
 
   if (!cited.length && !moreSources.length) return null;
 
@@ -86,8 +105,8 @@ function SourcesBubble({
         <Globe2 size={13} />
         <span className="sources-count">{cited.length}</span>
       </button>
-      {open && (
-        <div className="sources-panel">
+      {rendered && (
+        <div className={`sources-panel${closing ? ' is-closing' : ''}`}>
           {cited.length > 0 && (
             <>
               <div className="sources-section">

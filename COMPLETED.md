@@ -131,6 +131,14 @@ Stop silently truncating long answers when a provider hits its output cap; make 
 - Removed the duplicate `CustomModel` interface in `web/src/types.ts`; a single declaration remains.
 - Removed the dead `run_python` mapping from `KIND_ORDER` and the unreachable "Ran Python" title branch in `ToolTimeline.tsx` (the backend registers `sandbox`, not `run_python`).
 
+### Interaction animations (TODO #5)
+- Source bubbles (`SourcesBubble` in `MessageView.tsx`) now fade/slide in when opened and fade/slide out when dismissed; stays mounted during exit via `rendered`/`closing` state.
+- Switching chats cross-fades: `.chat-thread` gets `fadeUp` on remount (keyed by `chatId`), so a new conversation slides in instead of swapping instantly.
+- Toasts (`App.tsx`) now fade/scale out on dismiss instead of unmounting instantly; stays mounted during exit via `rendered`/`closing` state.
+- Version switcher dropdown (`VersionSwitcher.tsx`) now fades out on close instead of unmounting instantly; stays mounted during exit via `rendered`/`closing` state.
+- All new animations reuse existing tokens (`--dur-short`, `--dur-med`, `--ease-emphasized`, `--ease-emphasized-decel`) and new keyframes (`sourcePanelIn/Out`, `toastOut`) in `web/src/styles.css`, and respect `prefers-reduced-motion` via the existing global override.
+- Files: `web/src/styles.css`, `web/src/App.tsx`, `web/src/components/ChatView.tsx`, `web/src/components/MessageView.tsx`, `web/src/components/VersionSwitcher.tsx`.
+
 ### Backend robustness
 - `tools/sandbox.py`: resolved the sandbox account's real `pw_uid`/`pw_gid` via `pwd.getpwnam(CONFIG.sandbox_account)` and used them for `--userns=keep-id` and `--user`, with a `1000:1000` development fallback instead of hardcoding.
 - `tools/sandbox.py`: sandbox timeouts now kill the process, wait up to 10s for `communicate()`, then `terminate()` if still alive before the final wait, so a stuck container can no longer hang the tool.

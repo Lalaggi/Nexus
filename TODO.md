@@ -69,16 +69,7 @@ Items are grouped roughly in suggested implementation order (lowest risk first),
 
 ## Next up (planned)
 
-### 5. Add animations for every interaction
-
-**Problem:** Some interactions (menu, sidebar) are animated and look good, but smaller things like source bubbles, switching chats, etc. have no animation, making the app feel inconsistent and rough.
-
-**Plan:** Audit all interactive elements and add transitions/animations consistent with the existing sidebar/menu animation style:
-- Source bubbles (appear/dismiss)
-- Switching chats (cross-fade/slide)
-- Any remaining instant UI changes (toasts, toggles, dropdowns, etc.)
-
-### 6. Smart loading of chats to avoid lag with long chats
+### 5. Smart loading of chats to avoid lag with long chats
 
 **Problem:** Long chats render all messages at once, causing lag on load and while scrolling.
 

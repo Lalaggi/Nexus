@@ -90,6 +90,10 @@ export default function App() {
   const [preview, setPreview] = useState<FileTarget | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  // Keep the toast mounted long enough to play its closing animation instead
+  // of unmounting the instant the message clears.
+  const [toastRendered, setToastRendered] = useState(false);
+  const [toastClosing, setToastClosing] = useState(false);
   const [versionEdit, setVersionEdit] = useState<{
     messageId: string;
     versionId: string;
@@ -242,9 +246,23 @@ export default function App() {
 
   const notify = useCallback((message: string) => {
     setToast(message);
+    setToastRendered(true);
+    setToastClosing(false);
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => setToast(null), 4500);
   }, []);
+
+  // Keep the toast mounted while its exit animation plays, then unmount.
+  useEffect(() => {
+    if (toast) return;
+    if (!toastRendered) return;
+    setToastClosing(true);
+    const timer = window.setTimeout(() => {
+      setToastRendered(false);
+      setToastClosing(false);
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [toast, toastRendered]);
 
   useEffect(() => {
     const media = window.matchMedia(MOBILE_QUERY);
@@ -1357,8 +1375,8 @@ export default function App() {
         onSignOut={handleSignOut}
       />
 
-      {toast && (
-        <div className="toast" role="status">
+      {toastRendered && toast !== null && (
+        <div className={`toast${toastClosing ? ' is-closing' : ''}`} role="status">
           <Sparkles size={15} />
           <span>{toast}</span>
           <button type="button" onClick={() => setToast(null)} aria-label="Dismiss">

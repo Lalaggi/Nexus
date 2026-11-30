@@ -80,7 +80,7 @@ export default function ChatView({
   return (
     <div className="chat-area">
       <div className="chat-scroll" ref={viewportRef}>
-        <div className="chat-thread" ref={contentRef}>
+        <div className="chat-thread" ref={contentRef} key={chatId}>
           {messages.map((message, index) => (
             <MessageView
               key={message.id}

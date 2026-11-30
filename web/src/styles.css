@@ -1124,6 +1124,8 @@ a {
   display: flex;
   flex-direction: column;
   gap: 26px;
+  /* Cross-fade/slide when switching to a different chat. */
+  animation: fadeUp var(--dur-med) var(--ease-emphasized-decel);
 }
 
 .thread-end {
@@ -2250,6 +2252,12 @@ a {
   background: var(--surface-container-low);
   min-width: 220px;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+  animation: sourcePanelIn var(--dur-short) var(--ease-emphasized);
+}
+
+.sources-panel.is-closing {
+  pointer-events: none;
+  animation: sourcePanelOut var(--dur-short) var(--ease-emphasized) forwards;
 }
 
 .sources-section {
@@ -2464,6 +2472,11 @@ a {
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
   overflow: hidden;
   animation: fadeIn var(--dur-short) var(--ease-emphasized);
+}
+
+.version-menu.is-closing {
+  pointer-events: none;
+  animation: fadeOut var(--dur-short) var(--ease-emphasized) forwards;
 }
 
 .version-menu-title {
@@ -4059,6 +4072,11 @@ a {
   color: var(--on-surface);
 }
 
+.toast.is-closing {
+  pointer-events: none;
+  animation: toastOut var(--dur-short) var(--ease-emphasized) forwards;
+}
+
 /* ------------------------------------------------------------- animations */
 @keyframes fadeIn {
   from {
@@ -4079,6 +4097,25 @@ a {
   to {
     opacity: 1;
     transform: none;
+  }
+}
+
+@keyframes sourcePanelIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes sourcePanelOut {
+  to {
+    opacity: 0;
+    transform: translateY(-4px);
   }
 }
 
@@ -4142,6 +4179,13 @@ a {
   to {
     opacity: 1;
     transform: translate(-50%, 0) scale(1);
+  }
+}
+
+@keyframes toastOut {
+  to {
+    opacity: 0;
+    transform: translate(-50%, 12px) scale(0.96);
   }
 }
 
