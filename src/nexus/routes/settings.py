@@ -497,12 +497,12 @@ async def sync_model_catalog_endpoint(request: Request, body: SyncBody | None = 
             }
             continue
         try:
-            synced = await _sync_provider_models(db, provider, key)
+            result = await _sync_provider_models(db, provider, key)
         except Exception as exc:
-            results[provider] = {"ok": False, "synced": 0, "error": str(exc)}
+            results[provider] = {"ok": False, "synced": 0, "removed": 0, "error": str(exc)}
             continue
-        results[provider] = {"ok": True, "synced": synced}
-        total += synced
+        results[provider] = {"ok": True, "synced": result["synced"], "removed": result["removed"]}
+        total += result["synced"]
 
     if total == 0 and all(not result["ok"] for result in results.values()):
         errors = "; ".join(
@@ -512,7 +512,13 @@ async def sync_model_catalog_endpoint(request: Request, body: SyncBody | None = 
         )
         raise HTTPException(400, f"Model sync failed. {errors}")
 
-    return {"ok": True, "synced": total, "providers": results}
+    total_removed = sum(result.get("removed", 0) for result in results.values() if result["ok"])
+    return {
+        "ok": True,
+        "synced": total,
+        "removed": total_removed,
+        "providers": results,
+    }
 
 
 async def _sync_provider_models(db: Database, provider: str, key: str) -> int:
@@ -527,12 +533,14 @@ async def _sync_provider_models(db: Database, provider: str, key: str) -> int:
 
     items = payload.get("data", []) if isinstance(payload, dict) else payload
     synced = 0
+    current_model_ids: set[str] = set()
     for item in items:
         if not isinstance(item, dict):
             continue
         model_id = item.get("id")
         if not model_id:
             continue
+        current_model_ids.add(model_id)
         existing = await db.get_model_catalog_entry_by_model(provider, model_id)
         if provider == "openrouter":
             # OpenRouter publishes a proper display name; prefer it.
@@ -543,7 +551,29 @@ async def _sync_provider_models(db: Database, provider: str, key: str) -> int:
             name = (existing or {}).get("name") or _pretty_model_name(model_id)
         await db.upsert_model_catalog_entry(provider, model_id, name, source="discovered")
         synced += 1
-    return synced
+
+    # Remove discovered models that are no longer reported by the provider API
+    # (e.g. a free model that OpenRouter has retired). Seeded defaults and
+    # manually added custom models are never removed by sync.
+    removed = 0
+    stale = await db.get_stale_discovered_catalog_entries(provider, current_model_ids)
+    for entry in stale:
+        if entry.get("is_default"):
+            # Pick a new default from remaining enabled models for this provider,
+            # or clear the default entirely if none remain.
+            remaining = await db.list_model_catalog(enabled_only=True)
+            remaining = [r for r in remaining if r["provider"] == provider]
+            if remaining:
+                await db.set_model_catalog_default(remaining[0]["id"])
+            else:
+                await db.conn.execute(
+                    "UPDATE model_catalog SET is_default = 0 WHERE id = ?",
+                    (entry["id"],),
+                )
+        await db.delete_model_catalog_entry(entry["id"])
+        removed += 1
+
+    return {"synced": synced, "removed": removed}
 
 
 @router.post("/models/catalog")

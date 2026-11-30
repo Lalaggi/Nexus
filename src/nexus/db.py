@@ -1257,6 +1257,22 @@ class Database:
             (provider, model_id),
         )
 
+    async def get_stale_discovered_catalog_entries(
+        self, provider: str, current_model_ids: set[str]
+    ) -> list[dict]:
+        """Return discovered catalog entries for ``provider`` no longer reported by the provider API.
+
+        Only ``source = 'discovered'`` entries are considered. Seeded defaults
+        (``source = 'default'``) and manually added custom models
+        (``source = 'custom'``) are never removed by sync, since they may be
+        unavailable from the public list yet still valid or intentionally kept.
+        """
+        rows = await self._fetchall(
+            "SELECT * FROM model_catalog WHERE provider = ? AND source = 'discovered'",
+            (provider,),
+        )
+        return [row for row in rows if row["model_id"] not in current_model_ids]
+
     async def upsert_model_catalog_entry(
         self,
         provider: str,

@@ -279,7 +279,14 @@ export default function SettingsDialog({
         .filter(([, value]) => !value.ok)
         .map(([id]) => (id === 'nim' ? 'NVIDIA NIM' : id === 'openrouter' ? 'OpenRouter' : id));
       if (skipped.length) {
-        onNotify(`Synced ${result.synced} models. Skipped ${skipped.join(' and ')}.`);
+        onNotify(
+          `Synced ${result.synced} models${result.removed ? `, removed ${result.removed}` : ''}. ` +
+            `Skipped ${skipped.join(' and ')}.`
+        );
+      } else if (result.removed > 0) {
+        onNotify(
+          `Synced ${result.synced} models from NVIDIA NIM and OpenRouter. Removed ${result.removed} no longer available.`
+        );
       } else {
         onNotify(`Synced ${result.synced} models from NVIDIA NIM and OpenRouter.`);
       }

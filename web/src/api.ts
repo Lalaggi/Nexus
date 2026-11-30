@@ -265,12 +265,14 @@ export async function deleteCatalogModel(catalog_id: string): Promise<void> {
 export interface CatalogSyncProviderResult {
   ok: boolean;
   synced: number;
+  removed: number;
   error?: string;
 }
 
 export interface CatalogSyncResult {
   ok: boolean;
   synced: number;
+  removed: number;
   providers?: Record<string, CatalogSyncProviderResult>;
 }
 
