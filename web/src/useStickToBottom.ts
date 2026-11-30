@@ -64,12 +64,15 @@ export default function useStickToBottom(deps: DependencyList, resetKey?: string
   }, []);
 
   // Follow each new token or message, but only while the user is at the
-  // bottom. Direct assignment is intentional: programmatic smooth scrolling
-  // on every token is what made the old implementation fight the user.
+  // bottom. Re-check the live scroll position so a user who has just started
+  // scrolling up isn't snapped back down by a delta that lands in the same
+  // frame, and so a mid smooth-scroll isn't cut short. Direct assignment is
+  // intentional: programmatic smooth scrolling on every token is what made the
+  // old implementation fight the user.
   useLayoutEffect(() => {
-    if (!stickRef.current) return;
+    if (!stickRef.current || Date.now() < smoothUntilRef.current) return;
     const node = viewportRef.current;
-    if (node) node.scrollTop = node.scrollHeight;
+    if (node && isNearBottom(node)) node.scrollTop = node.scrollHeight;
   }, deps);
 
   // A different conversation always starts at its newest message.
