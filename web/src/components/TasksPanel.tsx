@@ -120,7 +120,7 @@ export default function TasksPanel({
         width: `${activeBtn.offsetWidth}px`,
       });
     }
-  }, [tab]);
+  }, [tab, rendered]);
 
   // Measure the active file-kind tab so its indicator slides precisely.
   useEffect(() => {
@@ -135,7 +135,7 @@ export default function TasksPanel({
         width: `${activeBtn.offsetWidth}px`,
       });
     }
-  }, [fileKind]);
+  }, [fileKind, rendered]);
 
   if (!rendered) return null;
 
