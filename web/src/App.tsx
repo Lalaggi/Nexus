@@ -158,6 +158,17 @@ export default function App() {
       name: m.name,
     };
   };
+  // Keep the composer's model selection in sync with the enabled catalog. If
+  // the currently selected model is disabled or removed while a chat is open,
+  // fall back to the default so the picker never shows a blank selection and
+  // sends always use an enabled model.
+  useEffect(() => {
+    if (!settings) return;
+    const stillAvailable = availableModels.some((m) => m.id === selectedModel?.id);
+    if (selectedModel && !stillAvailable) {
+      setSelectedModel(toSelectedModel(settings.default_model));
+    }
+  }, [availableModels, selectedModel, settings, toSelectedModel]);
   const toastTimer = useRef<number | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const appRef = useRef<HTMLDivElement>(null);
@@ -573,23 +584,10 @@ export default function App() {
       };
       setMessages((previous) => [...previous, placeholder]);
     } else {
-      // Regenerating into an existing assistant message: clear the previous
-      // version's content, reasoning and tool events right away so the UI
-      // shows a clean slate instead of stale reasoning/search results until
-      // the new stream's meta event arrives.
-      setMessages((previous) =>
-        previous.map((message) =>
-          message.id === targetAssistantId
-            ? {
-                ...message,
-                content: '',
-                reasoning: '',
-                tool_events: [],
-                duration_ms: undefined,
-              }
-            : message
-        )
-      );
+      // Regenerating into an existing assistant message: keep the previous
+      // content visible until the server confirms the new run (the meta
+      // event). Destroying a good answer before the replacement is guaranteed
+      // feels like data loss if the stream then fails.
     }
     setStreaming(true);
 
@@ -939,11 +937,20 @@ export default function App() {
       }
     }
     setStreaming(true);
+    // Honor the model the user picked in the composer, falling back to the
+    // chat's stored model / default like a fresh send would.
+    const selectedModelId = selectedModel?.id;
+    const selected =
+      selectedModel ||
+      settings?.models.find((m) => `${m.provider}:${m.model_id}` === selectedModelId);
     startStream(
       activeChat.id,
       `/api/chats/${activeChat.id}/regenerate`,
       'POST',
-      undefined,
+      {
+        model: selected?.model_id ?? selectedModel?.model_id ?? '',
+        provider: selected?.provider ?? selectedModel?.provider ?? settings?.provider ?? 'auto',
+      },
       undefined,
       targetId
     );
