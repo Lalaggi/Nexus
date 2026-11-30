@@ -142,7 +142,7 @@ export default function TasksPanel({
         </div>
 
         {tab === 'tasks' ? (
-          <div className="sheet-body">
+          <div className="sheet-body segmented-panel">
             {goal && (
               <div className="goal-card">
                 <span className="card-kicker">Goal</span>
@@ -200,7 +200,7 @@ export default function TasksPanel({
             )}
           </div>
         ) : (
-          <div className="sheet-body">
+          <div className="sheet-body segmented-panel">
             <div className="files-bar">
               <div className="segmented small">
                 <button

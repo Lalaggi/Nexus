@@ -251,7 +251,8 @@ export default function MessageView({
   onRegenerate?: () => void;
   onEdit?: (message: Message) => void;
   onOpenFile?: (file: FileTarget) => void;
-  onActivateVersion?: (messageId: string, versionId: string) => void;
+  /** Called with the flip direction ('next' | 'prev') and the version id to activate. */
+  onActivateVersion?: (direction: 'next' | 'prev', messageId: string, versionId: string) => void;
   onContinue?: (messageId: string) => void;
   controllingUserVersionId?: string;
   /** Registers a callback that closes all version switchers in this MessageView. */
@@ -326,7 +327,9 @@ export default function MessageView({
             versions={message.versions}
             activeVersionId={message.active_version_id}
             align="right"
-            onActivate={(versionId) => onActivateVersion?.(message.id, versionId)}
+            onActivate={(direction, versionId) =>
+              onActivateVersion?.(direction, message.id, versionId)
+            }
             requestClose={registerVersionClose}
           />
         )}
@@ -338,7 +341,11 @@ export default function MessageView({
               title="Copy message"
               aria-label={copyState === 'error' ? 'Copy failed' : 'Copy message'}
             >
-              {copyState === 'copied' ? <Check size={14} /> : <Copy size={14} />}
+              {copyState === 'copied' ? (
+                <span className="copy-flash"><Check size={14} /></span>
+              ) : (
+                <Copy size={14} />
+              )}
               <span>{copyLabel}</span>
             </button>
             {isLastUser && onEdit && (
@@ -408,7 +415,9 @@ export default function MessageView({
           <VersionSwitcher
             versions={nexusVersions}
             activeVersionId={message.active_version_id}
-            onActivate={(versionId) => onActivateVersion?.(message.id, versionId)}
+            onActivate={(direction, versionId) =>
+              onActivateVersion?.(direction, message.id, versionId)
+            }
             requestClose={registerVersionClose}
           />
         )}
@@ -437,7 +446,11 @@ export default function MessageView({
               title="Copy response"
               aria-label={copyState === 'error' ? 'Copy failed' : 'Copy response'}
             >
-              {copyState === 'copied' ? <Check size={14} /> : <Copy size={14} />}
+              {copyState === 'copied' ? (
+                <span className="copy-flash"><Check size={14} /></span>
+              ) : (
+                <Copy size={14} />
+              )}
               <span>{copyLabel}</span>
             </button>
             {isLast && onRegenerate && (

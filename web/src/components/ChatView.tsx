@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowDown } from 'lucide-react';
 import type { Message } from '../types';
 import type { FileTarget } from '../api';
@@ -38,7 +38,8 @@ export default function ChatView({
   onRegenerate: () => void;
   onEdit: (message: Message) => void;
   onOpenFile: (file: FileTarget) => void;
-  onActivateVersion: (messageId: string, versionId: string) => void;
+  /** Called with the flip direction ('next' | 'prev') and the version id to activate. */
+  onActivateVersion: (direction: 'next' | 'prev', messageId: string, versionId: string) => void;
   onContinue?: (messageId: string) => void;
   onCloseVersionSwitchers?: (closeAll: () => void) => void;
 }) {
@@ -47,9 +48,27 @@ export default function ChatView({
     chatId
   );
 
+  // Tracks the direction of a version switch so the chat-thread can slide
+  // sideways like turning a page. Cleared after the animation plays.
+  const [versionFlip, setVersionFlip] = useState<'next' | 'prev' | null>(null);
+
   const lastAssistant = [...messages].reverse().find((message) => message.role === 'assistant');
   const lastMessage = messages[messages.length - 1];
   const lastUserMessage = [...messages].reverse().find((message) => message.role === 'user');
+
+  // Wrap version activation so a direction is recorded before the switch and
+  // cleared once the slide animation has played.
+  const handleActivateVersion = useCallback(
+    async (direction: 'next' | 'prev', messageId: string, versionId: string) => {
+      setVersionFlip(direction);
+      try {
+        await onActivateVersion(direction, messageId, versionId);
+      } finally {
+        window.setTimeout(() => setVersionFlip(null), 260);
+      }
+    },
+    [onActivateVersion]
+  );
 
   // Sending a message always reveals it, even when the user was reading older
   // history before hitting enter.
@@ -80,7 +99,12 @@ export default function ChatView({
   return (
     <div className="chat-area">
       <div className="chat-scroll" ref={viewportRef}>
-        <div className="chat-thread" ref={contentRef} key={chatId}>
+        <div
+          className="chat-thread"
+          ref={contentRef}
+          key={chatId}
+          data-flip={versionFlip ?? undefined}
+        >
           {messages.map((message, index) => (
             <MessageView
               key={message.id}
@@ -92,7 +116,7 @@ export default function ChatView({
               onRegenerate={onRegenerate}
               onEdit={onEdit}
               onOpenFile={onOpenFile}
-              onActivateVersion={onActivateVersion}
+              onActivateVersion={handleActivateVersion}
               onContinue={onContinue}
               onCloseVersionSwitchers={onCloseVersionSwitchers}
             />

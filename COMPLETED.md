@@ -132,12 +132,19 @@ Stop silently truncating long answers when a provider hits its output cap; make 
 - Removed the dead `run_python` mapping from `KIND_ORDER` and the unreachable "Ran Python" title branch in `ToolTimeline.tsx` (the backend registers `sandbox`, not `run_python`).
 
 ### Interaction animations (TODO #5)
-- Source bubbles (`SourcesBubble` in `MessageView.tsx`) now fade/slide in when opened and fade/slide out when dismissed; stays mounted during exit via `rendered`/`closing` state.
-- Switching chats cross-fades: `.chat-thread` gets `fadeUp` on remount (keyed by `chatId`), so a new conversation slides in instead of swapping instantly.
-- Toasts (`App.tsx`) now fade/scale out on dismiss instead of unmounting instantly; stays mounted during exit via `rendered`/`closing` state.
-- Version switcher dropdown (`VersionSwitcher.tsx`) now fades out on close instead of unmounting instantly; stays mounted during exit via `rendered`/`closing` state.
-- All new animations reuse existing tokens (`--dur-short`, `--dur-med`, `--ease-emphasized`, `--ease-emphasized-decel`) and new keyframes (`sourcePanelIn/Out`, `toastOut`) in `web/src/styles.css`, and respect `prefers-reduced-motion` via the existing global override.
-- Files: `web/src/styles.css`, `web/src/App.tsx`, `web/src/components/ChatView.tsx`, `web/src/components/MessageView.tsx`, `web/src/components/VersionSwitcher.tsx`.
+- Source bubbles (`SourcesBubble` in `MessageView.tsx`) fade/slide in on open, fade/slide out on dismiss; stays mounted during exit via `rendered`/`closing` state.
+- Switching chats cross-fades: `.chat-thread` gets `fadeUp` on remount (keyed by `chatId`).
+- Toasts (`App.tsx`) fade/scale out on dismiss instead of unmounting instantly; stays mounted during exit via `rendered`/`closing` state.
+- Version switcher dropdown (`VersionSwitcher.tsx`) fades out on close instead of unmounting instantly; stays mounted during exit via `rendered`/`closing` state.
+- Segmented tabs (TasksPanel Tasks/Files, settings Outputs/Uploads): content panels cross-fade (`panelFade`), tab buttons scale on press and active tab scales up.
+- Settings category buttons (`settings-cat`): scale on hover/press, active category scales up, all transitions use CSS duration/easing tokens.
+- Chat timeline version switching: sideways page-flip slide (`timelineSlideNext`/`timelineSlidePrev`) driven by `data-flip` on `.chat-thread`, direction tracked via `versionFlip` state in `ChatView.tsx`.
+- Model enable/disable slider (`catalog-toggle`): uses CSS duration/easing tokens instead of hardcoded 0.2s, thumb scales on state change.
+- Model catalog star (`catalog-star`): fill animation (`starFill`) when set as default, scale on press.
+- Buttons (`btn-primary`, `btn-tonal`, `btn-ghost`, `.message-actions button`, `.segmented button`): active press scale (0.92–0.96) so every button reacts when clicked.
+- Copy button flashes (`copyFlash` keyframe) briefly when copy reports success.
+- All animations reuse existing tokens (`--dur-short`, `--dur-med`, `--ease-emphasized`, `--ease-emphasized-decel`, `--ease-spring`) and respect `prefers-reduced-motion` via the existing global override.
+- Files: `web/src/styles.css`, `web/src/App.tsx`, `web/src/components/ChatView.tsx`, `web/src/components/MessageView.tsx`, `web/src/components/SettingsDialog.tsx`, `web/src/components/TasksPanel.tsx`, `web/src/components/VersionSwitcher.tsx`.
 
 ### Backend robustness
 - `tools/sandbox.py`: resolved the sandbox account's real `pw_uid`/`pw_gid` via `pwd.getpwnam(CONFIG.sandbox_account)` and used them for `--userns=keep-id` and `--user`, with a `1000:1000` development fallback instead of hardcoding.

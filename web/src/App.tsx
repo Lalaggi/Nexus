@@ -947,7 +947,11 @@ export default function App() {
     );
   };
 
-  const handleActivateVersion = async (messageId: string, versionId: string) => {
+  const handleActivateVersion = async (
+    _direction: 'next' | 'prev',
+    messageId: string,
+    versionId: string
+  ) => {
     setStreaming(false);
     try {
       const data = await api<{ messages: Message[] }>(

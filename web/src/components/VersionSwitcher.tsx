@@ -48,7 +48,8 @@ export default function VersionSwitcher({
   activeVersionId?: string;
   disabled?: boolean;
   align?: 'left' | 'right';
-  onActivate: (versionId: string) => void;
+  /** Called with the flip direction ('next' | 'prev') and the version id to activate. */
+  onActivate: (direction: 'next' | 'prev', versionId: string) => void;
   /** External request to close the version menu (e.g. system back button). */
   requestClose?: (closeFn: () => void) => void;
 }) {
@@ -111,7 +112,7 @@ export default function VersionSwitcher({
 
   const go = (delta: number) => {
     const next = ordered[index + delta];
-    if (next) onActivate(next.id);
+    if (next) onActivate(delta > 0 ? 'next' : 'prev', next.id);
   };
 
   return (
@@ -160,7 +161,9 @@ export default function VersionSwitcher({
                 role="menuitem"
                 className={`version-item ${isActive ? 'is-active' : ''}`}
                 onClick={() => {
-                  onActivate(version.id);
+                  const targetIndex = ordered.findIndex((v) => v.id === version.id);
+                  const direction = targetIndex > index ? 'next' : 'prev';
+                  onActivate(direction, version.id);
                   setOpen(false);
                 }}
               >

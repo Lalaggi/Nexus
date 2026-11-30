@@ -714,8 +714,9 @@ export default function SettingsDialog({
 
               <main className="settings-content">
                 {category === 'provider' && (
-                  <>
-                    <ProviderPanel
+                  <div className="segmented-panel">
+                    <>
+                      <ProviderPanel
                       settings={settings}
                       provider={provider}
                       setProvider={setProvider}
@@ -751,9 +752,11 @@ export default function SettingsDialog({
                       addingCatalogModel={addingCatalogModel}
                     />
                   </>
+                  </div>
                 )}
                 {category === 'personalisation' && (
-                  <PersonalisationPanel
+                  <div className="segmented-panel">
+                    <PersonalisationPanel
                     settings={settings}
                     userName={userName}
                     setUserName={setUserName}
@@ -770,12 +773,16 @@ export default function SettingsDialog({
                     addNote={addNote}
                     removeNote={removeNote}
                   />
+                  </div>
                 )}
                 {category === 'stats' && (
-                  <StatsPanel settings={settings} sandbox={sandbox} searxngOk={searxngOk} />
+                  <div className="segmented-panel">
+                    <StatsPanel settings={settings} sandbox={sandbox} searxngOk={searxngOk} />
+                  </div>
                 )}
                 {category === 'integrations' && (
-                  <IntegrationsPanel
+                  <div className="segmented-panel">
+                    <IntegrationsPanel
                     settings={settings}
                     emailKey={emailKey}
                     setEmailKey={setEmailKey}
@@ -799,6 +806,7 @@ export default function SettingsDialog({
                     clearGitLab={clearGitLab}
                     setClearGitLab={setClearGitLab}
                   />
+                  </div>
                 )}
               </main>
             </>
