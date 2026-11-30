@@ -585,6 +585,7 @@ export default function App() {
                 content: '',
                 reasoning: '',
                 tool_events: [],
+                duration_ms: undefined,
               }
             : message
         )
