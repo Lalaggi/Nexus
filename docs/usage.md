@@ -66,7 +66,9 @@ Use the link returned by `write_file`. Never claim a file exists unless you actu
 
 ## Rendering
 
-Replies are rendered as GitHub-flavoured Markdown with syntax-highlighted code blocks, tables, and LaTeX maths. Maths uses KaTeX and accepts `$…$` for inline and `$$…$$` for display equations; the `\(…\)` and `\[…\]` delimiter styles that many models emit are normalised automatically. Fenced code blocks and inline code are never rewritten, so shell snippets containing `\(` or `\[` stay intact. Dollar amounts written as prose (for example `$5 and $10`) are detected and left as text rather than being parsed as an equation. Long display equations scroll horizontally instead of overflowing the message column.
+Replies are rendered as GitHub-flavoured Markdown with syntax-highlighted code blocks, tables, and LaTeX maths. Maths uses KaTeX and accepts `$…$` for inline and `$$…$$` for display equations; the `\(…\)` and `\[…\]` delimiter styles that many models emit are normalised automatically. Fenced code blocks and inline code are never rewritten, so shell snippets containing `\(` or `\[` stay intact.
+
+Use `$…$` for equations and `\$` for literal pricing outside math spans (for example `\$5.00` renders as `$5.00`). Dollar amounts written as prose (for example `$5 and $10`) are detected and left as text rather than being parsed as an equation. Never put `\$` inside a `$…$` span — it breaks equation detection; write pricing outside math instead. Long display equations scroll horizontally instead of overflowing the message column.
 
 ## Attachments and scrolling
 

@@ -84,12 +84,6 @@ Items are grouped roughly in suggested implementation order (lowest risk first),
 
 **Plan:** Implement virtualized/windowed rendering: load and unload chat messages based on scroll position, keeping only the visible window plus a small buffer in the DOM, hydrating/dehydrating messages as the user scrolls.
 
-### 7. Ensure the model understands it has KaTeX support
-
-**Problem:** The model defaults to `codesegments` instead of `$katex$` for math, meaning it doesn't know it has KaTeX support.
-
-**Plan:** Update the system prompt in `prompt.py` to explicitly tell the model it has KaTeX support and should use `$katex$` for math rather than codesegments/backtick code blocks.
-
 ## Notes
 
 - `CLEANUP_PLAN.md` item 6 (add public `db.get_message()`) and item 7 (move `import re` to top of `tools/notes.py`) are already done in the current code.

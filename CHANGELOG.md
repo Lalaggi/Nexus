@@ -15,6 +15,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - `POST /chats/{id}/messages/{message_id}/continue` — continue a reply that hit the provider's output token limit.
 - Output-token-limit continuation: when a provider stops at `finish_reason: "length"`, the partial answer is kept, truncated tool calls are dropped, and an opencode-style continuation message is injected (up to `output_limit_continuations`, default 2); `done` carries `truncated`, `continuations`, `finish_reason`; truncated messages show a badge and Continue button.
 
+### Added
+- System prompt now guides the model to use KaTeX (`$…$` for inline maths, `$$…$$` for display), never wrap maths in backtick code blocks, and write literal pricing as `\$` outside math spans so dollars render as plain `$` instead of being swallowed into equations.
+
 ### Changed
 - `resolve_provider` now takes an explicit provider + API model id; the hardcoded Nemotron registry (`CuratedModel`/`MODELS`) is removed.
 - Chats persist both `model` and `provider`; composer dropdown shows only enabled models.

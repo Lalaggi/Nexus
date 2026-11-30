@@ -232,6 +232,12 @@ The agent's sandbox already has the configured GitLab/GitHub token injected into
 - This fixes a later `image.png` upload silently overwriting an earlier screenshot with the same name when it was moved from `tempuploads` into the chat.
 - Tests: `tests/test_upload_attachments.py`.
 
+### System prompt guides KaTeX maths (TODO 9) ✅
+- `src/nexus/prompt.py`: new "Maths (KaTeX)" section tells the model to write inline equations with `$...$`, display equations with `$$...$$`, and never wrap maths in backtick code blocks/codesegments (they are copied verbatim and KaTeX won't render).
+- Pricing/literal dollars: use `\$` **outside** math spans (renders as plain `$`). Explicit warning not to put `\$` inside a `$...$` span, since it breaks closing-delimiter detection — pricing goes outside math instead. Matches the frontend's `normalizeMathDelimiters`, which already escapes whitespace-ending `$` spans as `\$` and passes `\$` through to KaTeX as a literal `$`.
+- Tests: `tests/test_prompt.py` asserts the section is present.
+- Docs: `docs/usage.md` maths section documents `$…$` for equations and `\$` for pricing.
+
 ## Process / licensing
 
 ### License updated to Apache 2.0 ✅

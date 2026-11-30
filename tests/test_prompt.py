@@ -16,3 +16,13 @@ def test_prompt_requires_python_for_complex_math():
 
     assert "Use Python for complex math" in prompt
     assert "write and run a short script in the sandbox" in prompt
+
+
+def test_prompt_advertises_katex_math_support():
+    prompt = system_prompt()
+
+    assert "Maths is rendered with KaTeX" in prompt
+    assert "$...$" in prompt
+    assert "$$...$$" in prompt
+    assert "\\$" in prompt
+    assert "backtick code blocks" in prompt or "codesegments" in prompt
