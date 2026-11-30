@@ -1051,6 +1051,14 @@ class Database:
             "created_at": stamp,
         }
 
+    async def attach_upload(self, upload_id: str, chat_id: str, filename: str) -> None:
+        """Move an upload into a chat, recording its final on-disk filename."""
+        await self.conn.execute(
+            "UPDATE uploads SET chat_id = ?, filename = ? WHERE id = ?",
+            (chat_id, self._encrypt(filename), upload_id),
+        )
+        await self.conn.commit()
+
     def _decrypt_upload(self, row: dict | None) -> dict | None:
         if row is not None:
             row["filename"] = self._decrypt(row.get("filename"))

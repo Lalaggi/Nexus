@@ -14,13 +14,15 @@
  * limitations under the License.
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef } from 'react';
 import { ArrowDown } from 'lucide-react';
 import type { Message } from '../types';
 import type { FileTarget } from '../api';
+import useStickToBottom from '../useStickToBottom';
 import MessageView from './MessageView';
 
 export default function ChatView({
+  chatId,
   messages,
   streaming,
   onRegenerate,
@@ -30,6 +32,7 @@ export default function ChatView({
   onContinue,
   onCloseVersionSwitchers,
 }: {
+  chatId: string | null;
   messages: Message[];
   streaming: boolean;
   onRegenerate: () => void;
@@ -39,26 +42,23 @@ export default function ChatView({
   onContinue?: (messageId: string) => void;
   onCloseVersionSwitchers?: (closeAll: () => void) => void;
 }) {
-  const scroller = useRef<HTMLDivElement>(null);
-  const [atBottom, setAtBottom] = useState(true);
-
-  useEffect(() => {
-    const node = scroller.current;
-    if (!node) return;
-    if (atBottom) {
-      node.scrollTop = node.scrollHeight;
-    }
-  }, [messages, streaming, atBottom]);
-
-  const onScroll = () => {
-    const node = scroller.current;
-    if (!node) return;
-    setAtBottom(node.scrollTop + node.clientHeight >= node.scrollHeight - 120);
-  };
+  const { viewportRef, contentRef, detached, scrollToBottom } = useStickToBottom(
+    [messages, streaming],
+    chatId
+  );
 
   const lastAssistant = [...messages].reverse().find((message) => message.role === 'assistant');
   const lastMessage = messages[messages.length - 1];
   const lastUserMessage = [...messages].reverse().find((message) => message.role === 'user');
+
+  // Sending a message always reveals it, even when the user was reading older
+  // history before hitting enter.
+  const lastUserIdRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!lastUserMessage || lastUserMessage.id === lastUserIdRef.current) return;
+    lastUserIdRef.current = lastUserMessage.id;
+    scrollToBottom();
+  }, [lastUserMessage, scrollToBottom]);
 
   // The user version that "controls" a given message. For a user message it's its
   // own active version; for a Nexus message it's the active version of the nearest
@@ -78,38 +78,38 @@ export default function ChatView({
   };
 
   return (
-    <div className="chat-scroll" ref={scroller} onScroll={onScroll}>
-      <div className="chat-thread">
-        {messages.map((message, index) => (
-          <MessageView
-            key={message.id}
-            message={message}
-            streaming={streaming && message.id === lastAssistant?.id}
-            isLast={message.id === lastMessage?.id}
-            isLastUser={message.id === lastUserMessage?.id}
-            controllingUserVersionId={getControllingUserVersionId(index)}
-            onRegenerate={onRegenerate}
-            onEdit={onEdit}
-            onOpenFile={onOpenFile}
-            onActivateVersion={onActivateVersion}
-            onContinue={onContinue}
-            onCloseVersionSwitchers={onCloseVersionSwitchers}
-          />
-        ))}
-        <div className="thread-end" />
+    <div className="chat-area">
+      <div className="chat-scroll" ref={viewportRef}>
+        <div className="chat-thread" ref={contentRef}>
+          {messages.map((message, index) => (
+            <MessageView
+              key={message.id}
+              message={message}
+              streaming={streaming && message.id === lastAssistant?.id}
+              isLast={message.id === lastMessage?.id}
+              isLastUser={message.id === lastUserMessage?.id}
+              controllingUserVersionId={getControllingUserVersionId(index)}
+              onRegenerate={onRegenerate}
+              onEdit={onEdit}
+              onOpenFile={onOpenFile}
+              onActivateVersion={onActivateVersion}
+              onContinue={onContinue}
+              onCloseVersionSwitchers={onCloseVersionSwitchers}
+            />
+          ))}
+          <div className="thread-end" />
+        </div>
       </div>
-      {!atBottom && (
+      {detached && (
         <button
           type="button"
           className="scroll-down"
-          onClick={() => {
-            const node = scroller.current;
-            if (node) node.scrollTop = node.scrollHeight;
-            setAtBottom(true);
-          }}
+          onClick={() => scrollToBottom(true)}
           aria-label="Scroll to latest"
+          title="Scroll to latest"
         >
-          <ArrowDown size={17} />
+          <ArrowDown size={16} />
+          <span>Jump to latest</span>
         </button>
       )}
     </div>

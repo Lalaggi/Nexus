@@ -221,6 +221,17 @@ The agent's sandbox already has the configured GitLab/GitHub token injected into
 - Tests: `tests/test_email_tool.py`, `tests/test_email_settings.py`.
 - Docs: `docs/tools.md`, `docs/configuration.md`, `docs/security.md`.
 
+### Chat auto-scrolling ✅
+- `web/src/useStickToBottom.ts` pins the thread to new output only while the reader is within 48px of the bottom. It reads the position synchronously on scroll (and on upward wheel/touch gestures) so a streamed delta cannot snap the view back after the user scrolls up, and a `ResizeObserver` follows late-loading images, maths, and viewport/composer resizes.
+- `ChatView.tsx` wraps the thread in `.chat-area` and renders a floating **Jump to latest** pill whenever the view is detached; the button uses a short smooth scroll, while streaming follow is instant. Switching chats always opens at the newest message, and sending always reveals the new turn.
+- `styles.css`: removed `scroll-behavior: smooth` from `.chat-scroll` (the source of the tug-of-war), added `overscroll-behavior: contain`, and replaced the sticky arrow with an absolutely positioned, animated pill.
+
+### Clipboard upload filename collisions ✅
+- `tools/files.py` gained `unique_filename()` (with a random-suffix fallback); `routes/files.py` uses it for temp uploads.
+- `routes/chats.py:_prepare_attachments` now makes the name unique against the destination chat directory, records the final name through the new `Database.attach_upload()`, deduplicates attachment IDs, and skips missing temp files instead of attaching a broken URL.
+- This fixes a later `image.png` upload silently overwriting an earlier screenshot with the same name when it was moved from `tempuploads` into the chat.
+- Tests: `tests/test_upload_attachments.py`.
+
 ## Process / licensing
 
 ### License updated to Apache 2.0 ✅

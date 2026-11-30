@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse
 
 from ..config import CONFIG
 from ..db import Database
-from ..tools.files import TEXT_SUFFIXES, _resolve, safe_filename
+from ..tools.files import TEXT_SUFFIXES, _resolve, safe_filename, unique_filename
 
 router = APIRouter(prefix="/api/files", tags=["files"])
 upload_router = APIRouter(prefix="/api", tags=["uploads"])
@@ -50,18 +50,6 @@ def _chat_dir(chat_id: str, kind: str) -> Path:
 async def _require_chat(request: Request, chat_id: str) -> None:
     if await db_of(request).get_chat(chat_id) is None:
         raise HTTPException(404, "Chat not found")
-
-
-def _unique_name(directory: Path, name: str) -> str:
-    candidate = name
-    stem, suffix = Path(name).stem, Path(name).suffix
-    counter = 2
-    while (directory / candidate).exists():
-        candidate = f"{stem}-{counter}{suffix}"
-        counter += 1
-        if counter > 500:
-            raise HTTPException(409, "Too many files with that name.")
-    return candidate
 
 
 def _extract_text(name: str, mime: str, raw: bytes) -> str:
@@ -157,7 +145,7 @@ async def upload(
 
     name = safe_filename(file.filename or "upload")
     mime = _mime_for(name, file.content_type)
-    name = _unique_name(directory, name)
+    name = unique_filename(directory, name)
     destination = directory / name
     destination.write_bytes(raw)
     text = _extract_text(name, mime, raw)

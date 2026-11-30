@@ -1239,6 +1239,7 @@ export default function App() {
         {hasMessages ? (
           <>
             <ChatView
+              chatId={activeChat?.id ?? null}
               messages={messages}
               streaming={streaming}
               onRegenerate={regenerate}

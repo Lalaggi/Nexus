@@ -26,6 +26,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ### Fixed
 - Sidebar collapse on desktop snapped the main content instead of animating.
 - Tasks/files panel disappeared instantly when closed instead of sliding out.
+- Chat auto-scrolling no longer fights manual scrolling: the thread follows new output only while you are at (or near) the bottom, and a floating "Jump to latest" pill appears when you scroll up. Late-loading images and layout changes keep the view pinned when you are reading the newest message.
+- Attachments with colliding filenames (clipboard screenshots are all `image.png`) are now given a unique name when moved into a chat, so a later upload can no longer overwrite an earlier image.
 
 ### Removed
 - Hardcoded curated model registry in `providers.py`.

@@ -19,9 +19,6 @@ import asyncio
 import json
 import logging
 import shutil
-from typing import Any
-
-logger = logging.getLogger(__name__)
 from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Request
@@ -30,8 +27,11 @@ from pydantic import BaseModel, Field
 
 from ..agent import RUNS, run_turn, start_run
 from ..config import CONFIG
-from ..db import Database, now
+from ..db import Database
 from ..providers import DEFAULT_MODEL, ProviderError, resolve_provider
+from ..tools.files import unique_filename
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api", tags=["chats"])
 
@@ -234,38 +234,42 @@ async def _prepare_attachments(
     db: Database, ids: list[str], chat_id: str | None = None
 ) -> list[dict]:
     attachments = []
+    seen: set[str] = set()
     for upload_id in ids[:10]:
+        if upload_id in seen:
+            continue
+        seen.add(upload_id)
         upload = await db.get_upload(upload_id)
         if upload is None:
             continue
+        filename = upload["filename"]
         upload_chat_id = upload.get("chat_id")
 
         # If the upload has no chat_id yet, it lives in the temp directory.
         # Move it to this chat's per-chat uploads dir and update the record.
+        # Names are made unique against the destination: clipboard images all
+        # arrive as "image.png", and moving with the raw name would overwrite
+        # an earlier attachment in the same chat.
         if upload_chat_id is None and chat_id is not None:
-            src = CONFIG.tempuploads_dir / upload["filename"]
+            src = CONFIG.tempuploads_dir / filename
+            if not src.is_file():
+                logger.warning("Temp upload is missing for %s (%s)", upload_id, filename)
+                continue
             dst_dir = CONFIG.chat_uploads_dir(chat_id)
             dst_dir.mkdir(parents=True, exist_ok=True)
-            dst = dst_dir / upload["filename"]
-            if src.is_file():
-                src.replace(dst)
-            await db.conn.execute(
-                "UPDATE uploads SET chat_id = ? WHERE id = ?",
-                (chat_id, upload_id),
-            )
-            await db.conn.commit()
+            filename = unique_filename(dst_dir, filename)
+            src.replace(dst_dir / filename)
+            await db.attach_upload(upload_id, chat_id, filename)
             upload_chat_id = chat_id
 
         if upload_chat_id:
-            url = (
-                f"/api/files/chats/{quote(str(upload_chat_id))}/uploads/{quote(upload['filename'])}"
-            )
+            url = f"/api/files/chats/{quote(str(upload_chat_id))}/uploads/{quote(filename)}"
         else:
-            url = f"/api/files/uploads/{quote(upload['filename'])}"
+            url = f"/api/files/uploads/{quote(filename)}"
         attachments.append(
             {
                 "id": upload["id"],
-                "name": upload["filename"],
+                "name": filename,
                 "mime": upload["mime"],
                 "size": upload["size"],
                 "url": url,

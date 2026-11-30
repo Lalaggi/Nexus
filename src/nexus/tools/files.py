@@ -68,6 +68,26 @@ def safe_filename(name: str, fallback: str = "file") -> str:
     return name[:180]
 
 
+def unique_filename(directory: Path, name: str) -> str:
+    """Return a filename that does not collide with an existing file.
+
+    Adds ``-2``, ``-3``, … before the suffix, then falls back to a random
+    suffix for pathological directories. Callers must make the check and the
+    write in the same synchronous block so another request cannot claim the
+    same name in between.
+    """
+    candidate = name
+    stem, suffix = Path(name).stem, Path(name).suffix
+    counter = 2
+    while (directory / candidate).exists():
+        candidate = f"{stem}-{counter}{suffix}"
+        counter += 1
+        if counter > 500:
+            candidate = f"{stem}-{os.urandom(4).hex()}{suffix}"
+            break
+    return candidate
+
+
 def _sandbox_roots(chat_id: str | None) -> list[tuple[Path, str]]:
     roots: list[tuple[Path, str]] = []
     if chat_id:

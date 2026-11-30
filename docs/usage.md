@@ -68,6 +68,12 @@ Use the link returned by `write_file`. Never claim a file exists unless you actu
 
 Replies are rendered as GitHub-flavoured Markdown with syntax-highlighted code blocks, tables, and LaTeX maths. Maths uses KaTeX and accepts `$…$` for inline and `$$…$$` for display equations; the `\(…\)` and `\[…\]` delimiter styles that many models emit are normalised automatically. Fenced code blocks and inline code are never rewritten, so shell snippets containing `\(` or `\[` stay intact. Dollar amounts written as prose (for example `$5 and $10`) are detected and left as text rather than being parsed as an equation. Long display equations scroll horizontally instead of overflowing the message column.
 
+## Attachments and scrolling
+
+Paste, drop, or attach up to ten files per message. Clipboard images are uploaded as soon as they are pasted, and each upload gets a unique name inside the chat, so pasting several screenshots that all share a generic clipboard filename never replaces an earlier attachment.
+
+The chat follows streaming output only while you are at the bottom. If you scroll up to read, auto-scroll pauses and a **Jump to latest** button appears above the composer; click it (or scroll back down) to resume following. Sending a message always scrolls to the new turn.
+
 ## Message versions (editing & regeneration)
 
 Every edit or regenerate appends a new version to a message instead of overwriting it. The user can switch between versions with the version switcher on each message. Switching versions re-renders the message without contacting the model; the active version is what's sent as context in later turns.

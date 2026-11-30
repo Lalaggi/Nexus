@@ -1101,11 +1101,19 @@ a {
 }
 
 /* ------------------------------------------------------------------ chat */
+.chat-area {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 .chat-scroll {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  scroll-behavior: smooth;
+  overscroll-behavior: contain;
 }
 
 .chat-thread {
@@ -2574,24 +2582,40 @@ a {
 }
 
 .scroll-down {
-  position: sticky;
-  bottom: 12px;
+  position: absolute;
   left: 50%;
+  bottom: 14px;
   transform: translateX(-50%);
-  width: 36px;
   height: 36px;
-  display: grid;
-  place-items: center;
+  padding: 0 14px 0 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   border: 1px solid var(--outline-variant);
-  border-radius: 50%;
+  border-radius: var(--shape-full);
   background: var(--surface-container-high);
   color: var(--on-surface);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
   box-shadow: 0 8px 22px rgba(0, 0, 0, 0.4);
   z-index: 5;
+  animation: scroll-down-in var(--dur-short) var(--ease-emphasized);
 }
 
 .scroll-down:hover {
   background: var(--surface-container-highest);
+}
+
+@keyframes scroll-down-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 8px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
 }
 
 /* --------------------------------------------------------------- sheets */
