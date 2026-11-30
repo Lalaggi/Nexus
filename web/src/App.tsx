@@ -958,16 +958,23 @@ export default function App() {
         `/api/messages/${messageId}/versions/${versionId}/activate`,
         { method: 'POST' }
       );
+      // Only swap in the message whose version changed. Keeping every other
+      // message reference identical prevents the whole thread from re-rendering
+      // (and flickering) right after the version-slide animation plays.
+      const updated = (data.messages ?? []).find((m) => m.id === messageId);
+      if (!updated) return;
       setMessages((previous) => {
-        const byId = new Map(previous.map((m) => [m.id, m]));
-        for (const message of data.messages ?? []) {
-          byId.set(message.id, {
-            ...message,
-            versions: message.versions ?? [],
-            active_version_id: message.active_version_id ?? undefined,
-          });
-        }
-        return Array.from(byId.values()).sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+        const current = previous.find((m) => m.id === messageId);
+        if (current && current.active_version_id === updated.active_version_id) return previous;
+        return previous.map((m) =>
+          m.id === messageId
+            ? {
+                ...updated,
+                versions: updated.versions ?? current?.versions ?? [],
+                active_version_id: updated.active_version_id ?? undefined,
+              }
+            : m
+        );
       });
       console.log('[version] switched', { messageId, versionId });
     } catch (error) {

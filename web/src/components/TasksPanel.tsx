@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -86,6 +86,11 @@ export default function TasksPanel({
   // of unmounting the instant `open` flips to false.
   const [rendered, setRendered] = useState(open);
   const [closing, setClosing] = useState(false);
+  // Sliding indicator for the segmented tabs.
+  const segmentedRef = useRef<HTMLDivElement>(null);
+  const [indicatorStyle, setIndicatorStyle] = useState<{ transform: string; width: string }>({ transform: 'translateX(0)', width: '0' });
+  const fileKindRef = useRef<HTMLDivElement>(null);
+  const [fileKindIndicatorStyle, setFileKindIndicatorStyle] = useState<{ transform: string; width: string }>({ transform: 'translateX(0)', width: '0' });
 
   useEffect(() => {
     if (open) {
@@ -101,6 +106,36 @@ export default function TasksPanel({
     }, 340);
     return () => window.clearTimeout(timer);
   }, [open, rendered]);
+
+  // Measure the active tab button so the indicator slides to it precisely.
+  useEffect(() => {
+    const container = segmentedRef.current;
+    if (!container) return;
+    const buttons = container.querySelectorAll('button');
+    const activeIndex = tab === 'tasks' ? 0 : 1;
+    const activeBtn = buttons[activeIndex];
+    if (activeBtn) {
+      setIndicatorStyle({
+        transform: `translateX(${activeBtn.offsetLeft}px)`,
+        width: `${activeBtn.offsetWidth}px`,
+      });
+    }
+  }, [tab]);
+
+  // Measure the active file-kind tab so its indicator slides precisely.
+  useEffect(() => {
+    const container = fileKindRef.current;
+    if (!container) return;
+    const buttons = container.querySelectorAll('button');
+    const activeIndex = fileKind === 'outputs' ? 0 : 1;
+    const activeBtn = buttons[activeIndex];
+    if (activeBtn) {
+      setFileKindIndicatorStyle({
+        transform: `translateX(${activeBtn.offsetLeft}px)`,
+        width: `${activeBtn.offsetWidth}px`,
+      });
+    }
+  }, [fileKind]);
 
   if (!rendered) return null;
 
@@ -121,7 +156,8 @@ export default function TasksPanel({
           </button>
         </header>
 
-        <div className="segmented">
+        <div className="segmented" ref={segmentedRef}>
+          <span className="segmented-indicator" style={indicatorStyle} />
           <button
             type="button"
             className={tab === 'tasks' ? 'is-active' : ''}
@@ -202,7 +238,8 @@ export default function TasksPanel({
         ) : (
           <div className="sheet-body segmented-panel">
             <div className="files-bar">
-              <div className="segmented small">
+              <div className="segmented small" ref={fileKindRef}>
+                <span className="segmented-indicator" style={fileKindIndicatorStyle} />
                 <button
                   type="button"
                   className={fileKind === 'outputs' ? 'is-active' : ''}

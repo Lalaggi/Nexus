@@ -136,7 +136,9 @@ Stop silently truncating long answers when a provider hits its output cap; make 
 - Switching chats cross-fades: `.chat-thread` gets `fadeUp` on remount (keyed by `chatId`).
 - Toasts (`App.tsx`) fade/scale out on dismiss instead of unmounting instantly; stays mounted during exit via `rendered`/`closing` state.
 - Version switcher dropdown (`VersionSwitcher.tsx`) fades out on close instead of unmounting instantly; stays mounted during exit via `rendered`/`closing` state.
-- Segmented tabs (TasksPanel Tasks/Files, settings Outputs/Uploads): content panels cross-fade (`panelFade`), tab buttons scale on press and active tab scales up.
+- Segmented tabs (TasksPanel Tasks/Files, Outputs/Uploads): a sliding active-indicator pill (`segmented-indicator`) moves precisely between tabs via ref-measured `translateX`, content panels cross-fade (`panelFade`), tab buttons no longer scale on press (removed the shake).
+- Version switcher flicker fix: `handleActivateVersion` in `App.tsx` now only swaps the single message whose version changed (keeping other message references stable) and skips the update entirely if `active_version_id` is unchanged — so the slide animation isn't fought by a full-thread re-render.
+- Button shake fix: `.icon-btn` transform transition changed from spring to `ease-emphasized`, active press scale reduced from 0.92 to 0.96 (also `.message-actions button`), so refresh/attach/settings buttons press cleanly without oscillating.
 - Settings category buttons (`settings-cat`): scale on hover/press, active category scales up, all transitions use CSS duration/easing tokens.
 - Chat timeline version switching: sideways page-flip slide (`timelineSlideNext`/`timelineSlidePrev`) driven by `data-flip` on `.chat-thread`, direction tracked via `versionFlip` state in `ChatView.tsx`.
 - Model enable/disable slider (`catalog-toggle`): uses CSS duration/easing tokens instead of hardcoded 0.2s, thumb scales on state change.

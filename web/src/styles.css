@@ -287,7 +287,7 @@ a {
   transition:
     background var(--dur-short) var(--ease-emphasized),
     color var(--dur-short) var(--ease-emphasized),
-    transform var(--dur-short) var(--ease-spring);
+    transform var(--dur-short) var(--ease-emphasized);
   flex: none;
   text-decoration: none;
 }
@@ -298,7 +298,7 @@ a {
 }
 
 .icon-btn:active {
-  transform: scale(0.92);
+  transform: scale(0.96);
 }
 
 .icon-btn.is-active {
@@ -2390,7 +2390,7 @@ a {
 }
 
 .message-actions button:active {
-  transform: scale(0.92);
+  transform: scale(0.96);
 }
 
 /* Brief flash when the copy button reports success. */
@@ -2734,6 +2734,20 @@ a {
   background: var(--surface-container);
   border: 1px solid var(--outline-variant);
   flex: none;
+  position: relative;
+  overflow: hidden;
+}
+
+.segmented-indicator {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 3px;
+  z-index: 0;
+  border-radius: var(--shape-full);
+  background: var(--primary-container);
+  transition: transform var(--dur-short) var(--ease-emphasized-decel), width var(--dur-short) var(--ease-emphasized-decel);
+  pointer-events: none;
 }
 
 .segmented button {
@@ -2749,10 +2763,10 @@ a {
   align-items: center;
   justify-content: center;
   gap: 6px;
+  position: relative;
+  z-index: 1;
   transition:
-    background var(--dur-short) var(--ease-emphasized),
-    color var(--dur-short) var(--ease-emphasized),
-    transform var(--dur-short) var(--ease-spring);
+    color var(--dur-short) var(--ease-emphasized);
 }
 
 .segmented button:hover {
@@ -2760,13 +2774,12 @@ a {
 }
 
 .segmented button:active {
-  transform: scale(0.95);
+  transform: none;
 }
 
 .segmented button.is-active {
-  background: var(--primary-container);
+  background: transparent;
   color: var(--on-primary-container);
-  transform: scale(1.02);
 }
 
 /* Cross-fade for segmented content panels (tasks/files, settings categories). */
