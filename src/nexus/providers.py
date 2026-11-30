@@ -1,11 +1,27 @@
-"""Curated model registry and OpenAI-compatible streaming client."""
+"""Provider registry, API-key accounts, and OpenAI-compatible streaming client.
+
+The design mirrors OpenCode's provider layer in two important ways:
+
+* a provider is a small declarative definition (endpoint, auth, model listing,
+  request shape), not a pile of ``if provider == ...`` checks scattered across
+  routes; and
+* credentials are separate, named *accounts*. A provider can have several
+  independent keys (for example a confidential OpenRouter workspace with ZDR
+  enforced and a second account for models that cannot run with ZDR). Each
+  catalog model is bound to one account so routing never silently crosses a
+  privacy boundary.
+
+The older single-key model is still understood: a stored ``nim_api_key`` or
+``openrouter_api_key`` is exposed as a synthetic account when no account rows
+exist. The database migration normally turns those keys into real accounts.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import inspect
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Awaitable, Callable
 
 import httpx
@@ -31,13 +47,108 @@ class ProviderError(RuntimeError):
 
     ``code`` is one of ``quota``, ``auth``, ``rate_limit``, ``server``,
     ``request``, ``network`` (or empty when unknown). ``provider`` is the
-    provider id that failed, so the UI can offer switching to another one.
+    provider id that failed and ``account`` the account label, so the UI can
+    tell the user exactly which key needs attention.
     """
 
-    def __init__(self, message: str, *, code: str = "", provider: str = ""):
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "",
+        provider: str = "",
+        account: str = "",
+    ):
         super().__init__(message)
         self.code = code
         self.provider = provider
+        self.account = account
+
+
+@dataclass(frozen=True)
+class ProviderDefinition:
+    """Everything the app needs to know about one provider family."""
+
+    id: str
+    label: str
+    short_label: str
+    default_base_url: str
+    docs: str
+    env_names: tuple[str, ...]
+    legacy_setting: str
+    # OpenRouter exposes /models/user, which lists only the models the current
+    # key can use. Per-account sync uses it so a model available on one key and
+    # not another lands in the catalog bound to the right account.
+    user_models: bool = False
+
+    def base_url(self, override: str = "") -> str:
+        configured = (override or "").strip().rstrip("/")
+        return configured or self.default_base_url
+
+
+PROVIDERS: dict[str, ProviderDefinition] = {
+    "nim": ProviderDefinition(
+        id="nim",
+        label="NVIDIA NIM",
+        short_label="NVIDIA",
+        default_base_url="https://integrate.api.nvidia.com/v1",
+        docs="https://build.nvidia.com/",
+        env_names=("NVIDIA_API_KEY", "NIM_API_KEY"),
+        legacy_setting="nim_api_key",
+    ),
+    "openrouter": ProviderDefinition(
+        id="openrouter",
+        label="OpenRouter",
+        short_label="OpenRouter",
+        default_base_url="https://openrouter.ai/api/v1",
+        docs="https://openrouter.ai/models",
+        env_names=("OPENROUTER_API_KEY",),
+        legacy_setting="openrouter_api_key",
+        user_models=True,
+    ),
+}
+
+PROVIDER_IDS: tuple[str, ...] = tuple(PROVIDERS)
+
+
+def provider_definition(provider: str) -> ProviderDefinition | None:
+    return PROVIDERS.get((provider or "").strip().lower())
+
+
+def provider_ids() -> tuple[str, ...]:
+    return PROVIDER_IDS
+
+
+@dataclass(frozen=True)
+class ProviderAccount:
+    """One named API key / connection for a provider."""
+
+    id: str
+    provider: str
+    label: str
+    key: str
+    base_url: str = ""
+    options: dict[str, Any] = field(default_factory=dict)
+    is_default: bool = False
+    enabled: bool = True
+    source: str = "stored"  # "stored" or "legacy"
+
+    @property
+    def zdr(self) -> bool | None:
+        value = self.options.get("zdr")
+        return value if isinstance(value, bool) else None
+
+    @property
+    def headers(self) -> dict[str, str]:
+        raw = self.options.get("headers")
+        if not isinstance(raw, dict):
+            return {}
+        return {str(key): str(value) for key, value in raw.items() if value is not None}
+
+    @property
+    def body(self) -> dict[str, Any]:
+        raw = self.options.get("body")
+        return dict(raw) if isinstance(raw, dict) else {}
 
 
 @dataclass(frozen=True)
@@ -48,17 +159,34 @@ class ProviderSpec:
     model_id: str
     key_name: str
     docs: str
+    routing: dict[str, Any] | None = None
+    account_id: str = ""
+    account_label: str = ""
+    headers: dict[str, str] = field(default_factory=dict)
+    body: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def describe(self) -> str:
+        if self.account_label and self.account_label != self.label:
+            return f"{self.label} ({self.account_label})"
+        return self.label
 
 
 @dataclass(frozen=True)
 class ResolvedModel:
-    """A model fully resolved to a provider, model id, and API key."""
+    """A model fully resolved to a provider, model id, account, and API key."""
 
     name: str  # display name
     model_id: str  # actual model id sent to the API
     provider: ProviderSpec
     key: str
     supports_vision: bool = True
+    supports_tools: bool = True
+    supports_reasoning: bool = False
+    account_id: str = ""
+    account_label: str = ""
+    context_length: int = 0
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 # Fallback model id used when a chat has no explicit model selection. The
@@ -67,81 +195,421 @@ class ResolvedModel:
 DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 
 
+def _legacy_key(provider: str) -> str:
+    if provider == "nim":
+        return (CONFIG.nim_key or "").strip()
+    return (CONFIG.openrouter_key or "").strip()
+
+
+def _legacy_base_url(provider: str) -> str:
+    if provider == "nim":
+        return (CONFIG.nim_base_url or "").strip().rstrip("/")
+    return (CONFIG.openrouter_base_url or "").strip().rstrip("/")
+
+
+def _account_from_row(row: dict) -> ProviderAccount:
+    return ProviderAccount(
+        id=str(row["id"]),
+        provider=str(row["provider"]),
+        label=str(row.get("label") or row["provider"]),
+        key=str(row.get("api_key") or ""),
+        base_url=str(row.get("base_url") or ""),
+        options=dict(row.get("options") or {}),
+        is_default=bool(row.get("is_default")),
+        enabled=bool(row.get("enabled", True)),
+        source="stored",
+    )
+
+
+def _legacy_account(provider: str, key: str) -> ProviderAccount:
+    definition = PROVIDERS[provider]
+    return ProviderAccount(
+        id=f"legacy:{provider}",
+        provider=provider,
+        label=f"{definition.short_label} key",
+        key=key.strip(),
+        base_url=_legacy_base_url(provider),
+        is_default=True,
+        enabled=True,
+        source="legacy",
+    )
+
+
+async def _legacy_key_from_db(db: Database, provider: str) -> str:
+    definition = PROVIDERS[provider]
+    stored = (await db.get_setting(definition.legacy_setting, "") or "").strip()
+    return stored or _legacy_key(provider)
+
+
+async def list_accounts(
+    db: Database,
+    provider: str | None = None,
+    *,
+    include_disabled: bool = True,
+) -> list[ProviderAccount]:
+    """Return stored accounts, plus a synthetic legacy key when none exist."""
+
+    providers = [provider] if provider else list(PROVIDER_IDS)
+    accounts: list[ProviderAccount] = []
+    for pid in providers:
+        if pid not in PROVIDERS:
+            continue
+        rows = await db.list_provider_accounts(pid)
+        accounts.extend(_account_from_row(row) for row in rows)
+        if not rows:
+            key = await _legacy_key_from_db(db, pid)
+            if key:
+                accounts.append(_legacy_account(pid, key))
+    if not include_disabled:
+        accounts = [account for account in accounts if account.enabled]
+    return accounts
+
+
+async def get_account(db: Database, account_id: str) -> ProviderAccount | None:
+    if not account_id:
+        return None
+    row = await db.get_provider_account(account_id)
+    if row:
+        return _account_from_row(row)
+    for provider in PROVIDER_IDS:
+        if account_id == f"legacy:{provider}":
+            key = await _legacy_key_from_db(db, provider)
+            if key:
+                return _legacy_account(provider, key)
+    return None
+
+
+async def default_account(db: Database, provider: str) -> ProviderAccount | None:
+    accounts = await list_accounts(db, provider)
+    enabled = [account for account in accounts if account.enabled]
+    if not enabled:
+        return None
+    return next((account for account in enabled if account.is_default), enabled[0])
+
+
 async def api_keys(db: Database) -> dict[str, str]:
-    stored = await db.all_settings()
-    return {
-        "nim": (stored.get("nim_api_key") or CONFIG.nim_key).strip(),
-        "openrouter": (stored.get("openrouter_api_key") or CONFIG.openrouter_key).strip(),
-    }
+    """Return the default key for each provider (compatibility helper)."""
+    result: dict[str, str] = {}
+    accounts = await list_accounts(db)
+    for provider in PROVIDER_IDS:
+        account = next(
+            (a for a in accounts if a.provider == provider and a.is_default),
+            next((a for a in accounts if a.provider == provider), None),
+        )
+        result[provider] = account.key if account else ""
+    return result
 
 
 async def preferred_provider(db: Database) -> str:
     value = (await db.get_setting("provider", CONFIG.provider)).strip().lower()
-    return value if value in {"auto", "nim", "openrouter"} else "auto"
+    return value if value in {"auto", *PROVIDER_IDS} else "auto"
 
 
-_PROVIDER_DEFAULTS = {
-    "nim": {
-        "label": "NVIDIA NIM",
-        "default_base_url": "https://integrate.api.nvidia.com/v1",
-        "docs": "https://build.nvidia.com/",
-    },
-    "openrouter": {
-        "label": "OpenRouter",
-        "default_base_url": "https://openrouter.ai/api/v1",
-        "docs": "https://openrouter.ai/models",
-    },
-}
+def split_provider_list(value: str) -> list[str]:
+    """Parse a comma-separated list of provider slugs, dropping blanks/dupes."""
+    seen: set[str] = set()
+    result: list[str] = []
+    for token in value.split(","):
+        slug = token.strip().lower()
+        if slug and slug not in seen:
+            seen.add(slug)
+            result.append(slug)
+    return result
+
+
+def _merge_routing_options(routing: dict[str, Any], options: dict[str, Any]) -> dict[str, Any]:
+    """Overlay account-specific OpenRouter routing onto the global defaults."""
+    merged = dict(routing)
+    # A full `provider` object in the account options is applied first; the
+    # named toggles below then win, because they are what the UI exposes.
+    extra = options.get("provider")
+    if isinstance(extra, dict):
+        merged.update(extra)
+    if options.get("zdr") is True:
+        merged["zdr"] = True
+    data_collection = options.get("data_collection")
+    if data_collection in {"allow", "deny"}:
+        merged["data_collection"] = data_collection
+    for key in ("sort", "quantizations", "require_parameters", "max_price"):
+        value = options.get(key)
+        if value is not None:
+            merged[key] = value
+    return merged
+
+
+async def openrouter_routing(
+    db: Database, account: ProviderAccount | None = None
+) -> dict[str, Any]:
+    """Build OpenRouter's ``provider`` request object from stored settings.
+
+    ``only`` and ``ignore`` are mutually exclusive upstream. When both are
+    present the allowlist wins so the user always gets an explicit selection.
+    ``allow_fallbacks`` is only sent when disabled; OpenRouter defaults to true.
+    Account-level options (notably ``zdr``) are merged on top.
+    """
+    order = split_provider_list(await db.get_setting("openrouter_provider_order", ""))
+    only = split_provider_list(await db.get_setting("openrouter_provider_only", ""))
+    ignore = split_provider_list(await db.get_setting("openrouter_provider_ignore", ""))
+    allow_fallbacks = (
+        await db.get_setting("openrouter_allow_fallbacks", "true")
+    ).strip().lower() not in {"false", "0", "no", "off"}
+
+    routing: dict[str, Any] = {}
+    if order:
+        routing["order"] = order
+    if only:
+        routing["only"] = only
+    elif ignore:
+        routing["ignore"] = ignore
+    if not allow_fallbacks:
+        routing["allow_fallbacks"] = False
+    if account is not None:
+        routing = _merge_routing_options(routing, account.options)
+    return routing
+
+
+def _provider_default_model(
+    provider: str,
+    catalog: list[dict],
+    default_entry: dict | None,
+) -> str | None:
+    """Return the best model id to use for ``provider`` from the catalog.
+
+    Prefers the global default when it belongs to this provider, then an
+    enabled model, and only then a disabled one (so a provider with nothing
+    enabled still gets a stable answer instead of an empty model id).
+    """
+    if default_entry and default_entry["provider"] == provider and default_entry["enabled"]:
+        return str(default_entry["model_id"])
+    owned = [row for row in catalog if row["provider"] == provider and row["enabled"]]
+    if not owned:
+        owned = [row for row in catalog if row["provider"] == provider]
+    owned.sort(key=lambda row: (not row["is_default"], str(row["name"]).lower()))
+    return str(owned[0]["model_id"]) if owned else None
+
+
+async def resolve_selection(
+    db: Database,
+    provider: str | None,
+    model_id: str | None,
+    *,
+    prefer_model: bool = False,
+) -> tuple[str, str]:
+    """Resolve a provider and model id into a *consistent* pair.
+
+    Providers use different model ids for the same model (NIM uses
+    ``nvidia/nemotron-3.5-super-vl-120b-a12b`` while OpenRouter uses
+    ``nvidia/nemotron-3.5-super-vl:free``). Sending an id to a provider that
+    does not serve it fails upstream with HTTP 400, so the two hints are always
+    reconciled here:
+
+    * an unknown provider (or ``auto``) is inferred from the model's catalog
+      entry;
+    * a model that belongs to a different provider is replaced with the
+      requested provider's default model rather than sent upstream (unless
+      ``prefer_model`` is set, i.e. the model was explicitly requested without
+      a provider);
+    * with no usable hint, the catalog default pair is used.
+    """
+    provider_hint = (provider or "").strip().lower()
+    if provider_hint not in PROVIDERS:
+        provider_hint = ""
+    model_hint = (model_id or "").strip()
+
+    catalog = await db.list_model_catalog()
+    default_entry = next(
+        (row for row in catalog if row["is_default"] and row["enabled"]),
+        None,
+    )
+
+    if model_hint:
+        # A model id without a provider prefix is a legacy curated shorthand.
+        # Keep the old behaviour: map it to this provider's default when the
+        # catalog knows one, otherwise pass it through unchanged.
+        if "/" not in model_hint:
+            if provider_hint:
+                fallback = _provider_default_model(provider_hint, catalog, default_entry)
+                return provider_hint, fallback or model_hint
+            if default_entry:
+                return str(default_entry["provider"]), str(default_entry["model_id"])
+            return "nim", model_hint
+
+        owners = {str(row["provider"]) for row in catalog if row["model_id"] == model_hint}
+        if provider_hint:
+            if not owners or provider_hint in owners:
+                return provider_hint, model_hint
+            if prefer_model:
+                return sorted(owners)[0], model_hint
+            fallback = _provider_default_model(provider_hint, catalog, default_entry)
+            if fallback:
+                return provider_hint, fallback
+            # This provider has no catalog models at all: follow the model.
+            return sorted(owners)[0], model_hint
+        if len(owners) == 1:
+            return owners.pop(), model_hint
+        if default_entry and default_entry["model_id"] == model_hint:
+            return str(default_entry["provider"]), model_hint
+        if owners:
+            return sorted(owners)[0], model_hint
+        if default_entry:
+            return str(default_entry["provider"]), str(default_entry["model_id"])
+        return "nim", DEFAULT_MODEL
+
+    if provider_hint:
+        fallback = _provider_default_model(provider_hint, catalog, default_entry)
+        if fallback:
+            return provider_hint, fallback
+        label = PROVIDERS[provider_hint].label
+        raise ProviderError(
+            f"No models are available for {label}. Add or enable one in Settings → Models."
+        )
+    if default_entry:
+        return str(default_entry["provider"]), str(default_entry["model_id"])
+    return "nim", DEFAULT_MODEL
+
+
+def _catalog_metadata(entry: dict | None) -> dict[str, Any]:
+    if not entry:
+        return {}
+    raw = entry.get("metadata_json") or "{}"
+    try:
+        value = json.loads(raw)
+    except (TypeError, json.JSONDecodeError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _capabilities(entry: dict | None) -> tuple[bool, bool, bool]:
+    metadata = _catalog_metadata(entry)
+    architecture = metadata.get("architecture")
+    inputs: list[str] = []
+    if isinstance(architecture, dict):
+        raw_inputs = architecture.get("input_modalities") or architecture.get("modality")
+        if isinstance(raw_inputs, list):
+            inputs = [str(item) for item in raw_inputs]
+        elif isinstance(raw_inputs, str):
+            inputs = [raw_inputs]
+    supported = metadata.get("supported_parameters")
+    parameters = {str(item) for item in supported} if isinstance(supported, list) else set()
+
+    vision = "image" in inputs if inputs else True
+    tools = (
+        True
+        if not parameters
+        else bool(parameters & {"tools", "tool_choice", "function_calling", "parallel_tool_calls"})
+    )
+    reasoning = bool(
+        parameters & {"reasoning", "reasoning_effort", "include_reasoning", "reasoning_content"}
+    )
+    return vision, tools, reasoning
+
+
+async def _account_for_model(
+    db: Database,
+    provider: str,
+    model_id: str,
+    account_id: str | None = None,
+) -> ProviderAccount:
+    accounts = await list_accounts(db, provider)
+    if not accounts:
+        label = PROVIDERS[provider].label
+        raise ProviderError(f"No API key configured for {label}. Add one in Settings → Provider.")
+
+    if account_id:
+        match = next((account for account in accounts if account.id == account_id), None)
+        if match is None:
+            raise ProviderError(
+                "The account selected for this model no longer exists. "
+                "Bind the model to another account in Settings → Models."
+            )
+        if not match.enabled:
+            raise ProviderError(
+                f"The account '{match.label}' is disabled. Enable it in Settings → Provider."
+            )
+        return match
+
+    entry = await db.get_model_catalog_entry_by_model(provider, model_id)
+    bound_id = str((entry or {}).get("account_id") or "")
+    if bound_id:
+        match = next((account for account in accounts if account.id == bound_id), None)
+        if match is None:
+            raise ProviderError(
+                f"{model_id} is bound to an account that no longer exists. "
+                "Bind it to another account in Settings → Models."
+            )
+        if not match.enabled:
+            raise ProviderError(
+                f"{model_id} is bound to the disabled account '{match.label}'. "
+                "Enable that account or bind the model elsewhere."
+            )
+        return match
+
+    enabled = [account for account in accounts if account.enabled]
+    if not enabled:
+        label = PROVIDERS[provider].label
+        raise ProviderError(
+            f"All {label} accounts are disabled. Enable one in Settings → Provider."
+        )
+    return next((account for account in enabled if account.is_default), enabled[0])
 
 
 async def resolve_provider(
     db: Database,
     provider: str,
     model_id: str,
+    *,
+    account_id: str | None = None,
 ) -> ResolvedModel:
-    """Resolve a provider + model ID to a concrete ProviderSpec and API key.
+    """Resolve a provider + model ID to a concrete connection and API key.
 
-    The model is expected to come from the enabled model catalog, so ``provider``
-    is explicit ("nim" or "openrouter") and ``model_id`` is the actual ID sent
-    to the provider API (e.g. ``nvidia/nemotron-3.5-super-vl-120b-a12b``).
+    The pair is normalised with :func:`resolve_selection` first so a stale or
+    mismatched selection can never send a model id to the wrong provider. The
+    model's catalog entry may bind it to a specific account; otherwise the
+    provider's default account is used.
     """
-    provider = (provider or "").strip().lower()
-    if provider not in _PROVIDER_DEFAULTS:
-        raise ProviderError(f"Unknown provider: {provider or '<none>'}")
-
-    # Back-compat: if a stored model id is a curated shorthand (no provider
-    # prefix, e.g. "nemotron-3.5-super-vl"), resolve it to the default enabled
-    # catalog model for this provider so older chats keep working.
-    if "/" not in model_id:
-        catalog_model = await db.get_enabled_model_id_for_provider(provider)
-        if catalog_model:
-            model_id = catalog_model
-
-    keys = await api_keys(db)
-    key = keys.get(provider, "").strip()
+    requested = (provider or "").strip().lower()
+    if requested and requested not in PROVIDERS and requested != "auto":
+        raise ProviderError(f"Unknown provider: {requested or '<none>'}")
+    provider, model_id = await resolve_selection(db, requested, model_id)
+    definition = PROVIDERS[provider]
+    account = await _account_for_model(db, provider, model_id, account_id)
+    key = (account.key or "").strip()
     if not key:
         raise ProviderError(
-            f"No API key configured for {provider}. Add one in Settings → Provider."
+            f"The account '{account.label}' has no API key. Add one in Settings → Provider."
         )
 
-    meta = _PROVIDER_DEFAULTS[provider]
-    override = (CONFIG.nim_base_url if provider == "nim" else CONFIG.openrouter_base_url).strip()
-    base_url = override.rstrip("/") if override else meta["default_base_url"]
+    base_url = definition.base_url(account.base_url or _legacy_base_url(provider))
+    routing = await openrouter_routing(db, account) if provider == "openrouter" else None
+    entry = await db.get_model_catalog_entry_by_model(provider, model_id)
+    vision, tools, reasoning = _capabilities(entry)
+    metadata = _catalog_metadata(entry)
 
     spec = ProviderSpec(
         id=provider,
-        label=meta["label"],
+        label=definition.label,
         base_url=base_url,
         model_id=model_id,
         key_name=f"{provider}_api_key",
-        docs=meta["docs"],
+        docs=definition.docs,
+        routing=routing,
+        account_id=account.id,
+        account_label=account.label,
+        headers=account.headers,
+        body=account.body,
     )
     return ResolvedModel(
-        name=model_id,
+        name=str((entry or {}).get("name") or model_id),
         model_id=model_id,
         provider=spec,
         key=key,
-        supports_vision=True,
+        supports_vision=vision,
+        supports_tools=tools,
+        supports_reasoning=reasoning,
+        account_id=account.id,
+        account_label=account.label,
+        context_length=int((entry or {}).get("context_length") or 0),
+        metadata=metadata,
     )
 
 
@@ -155,6 +623,12 @@ def _headers(provider: ProviderSpec, key: str) -> dict[str, str]:
     if provider.id == "openrouter":
         headers["HTTP-Referer"] = "http://localhost:8848"
         headers["X-Title"] = "Nexus"
+    # Account headers can add attribution or proxy headers, but never replace
+    # the bearer credential chosen above.
+    for name, value in provider.headers.items():
+        if name.lower() == "authorization":
+            continue
+        headers[name] = value
     return headers
 
 
@@ -213,6 +687,14 @@ class StreamClient:
             return True
         return False
 
+    def _provider_error(self, message: str, *, status: int, body: str = "") -> ProviderError:
+        return ProviderError(
+            message,
+            code=error_code(status, body),
+            provider=self.provider.id,
+            account=self.provider.account_label,
+        )
+
     async def stream(
         self,
         messages: list[dict],
@@ -226,7 +708,7 @@ class StreamClient:
         on_retry: RetryCallback | None = None,
         max_attempts: int | None = None,
     ) -> AsyncIterator[dict]:
-        payload: dict[str, Any] = {
+        core: dict[str, Any] = {
             "model": model_id or self.provider.model_id,
             "messages": messages,
             "stream": True,
@@ -234,8 +716,18 @@ class StreamClient:
             "max_tokens": max_tokens or CONFIG.max_tokens,
         }
         if tools:
-            payload["tools"] = tools
-            payload["tool_choice"] = tool_choice or "auto"
+            core["tools"] = tools
+            core["tool_choice"] = tool_choice or "auto"
+        payload: dict[str, Any] = {}
+        # Account body options (for example OpenRouter plugins or a server-side
+        # fallback model list) are applied first and may never replace the
+        # conversation or the request mode.
+        for name, value in self.provider.body.items():
+            if name not in core:
+                payload[name] = value
+        payload.update(core)
+        if self.provider.id == "openrouter" and self.provider.routing:
+            payload["provider"] = self.provider.routing
 
         timeout = httpx.Timeout(connect=20.0, read=CONFIG.request_timeout, write=60.0, pool=20.0)
         attempts = max(1, max_attempts if max_attempts is not None else self.policy.max_attempts)
@@ -243,6 +735,7 @@ class StreamClient:
         timeouts = 0
         yielded = False
         last_error: Exception | None = None
+        label = self.provider.describe
 
         for attempt in range(1, attempts + 1):
             if cancel is not None and cancel.is_set():
@@ -260,10 +753,7 @@ class StreamClient:
                         if response.status_code >= 400:
                             body = (await response.aread()).decode("utf-8", "replace")
                             detail = _error_detail(body)
-                            message = (
-                                f"{self.provider.label} returned HTTP "
-                                f"{response.status_code}: {detail}"
-                            )
+                            message = f"{label} returned HTTP {response.status_code}: {detail}"
                             if (
                                 not yielded
                                 and attempt < attempts
@@ -276,10 +766,8 @@ class StreamClient:
                                     self.policy.retry_after_ms(response.headers),
                                 )
                                 raise _RetryRequest(message, delay)
-                            raise ProviderError(
-                                message,
-                                code=error_code(response.status_code, body),
-                                provider=self.provider.id,
+                            raise self._provider_error(
+                                message, status=response.status_code, body=body
                             )
 
                         retry_message: str | None = None
@@ -302,7 +790,7 @@ class StreamClient:
                             stream_error = _stream_error(chunk)
                             if stream_error is not None:
                                 status, detail = stream_error
-                                message = f"{self.provider.label} stream error: {detail}"
+                                message = f"{label} stream error: {detail}"
                                 if (
                                     not yielded
                                     and attempt < attempts
@@ -314,11 +802,7 @@ class StreamClient:
                                         self.policy.retry_after_ms(response.headers),
                                     )
                                     break
-                                raise ProviderError(
-                                    message,
-                                    code=error_code(status, detail),
-                                    provider=self.provider.id,
-                                )
+                                raise self._provider_error(message, status=status, body=detail)
                             yielded = True
                             yield chunk
 
@@ -342,17 +826,23 @@ class StreamClient:
                 raise
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last_error = exc
-                message = f"Could not reach {self.provider.label}: {exc}. Check your network."
+                message = f"Could not reach {label}: {exc}. Check your network."
                 if yielded:
                     raise ProviderError(
-                        f"{self.provider.label} stream was interrupted after partial output: {exc}",
+                        f"{label} stream was interrupted after partial output: {exc}",
                         code="network",
                         provider=self.provider.id,
+                        account=self.provider.account_label,
                     ) from exc
                 if isinstance(exc, httpx.TimeoutException):
                     timeouts += 1
                 if attempt >= attempts or timeouts >= timeout_attempts:
-                    raise ProviderError(message, code="network", provider=self.provider.id) from exc
+                    raise ProviderError(
+                        message,
+                        code="network",
+                        provider=self.provider.id,
+                        account=self.provider.account_label,
+                    ) from exc
                 delay = self.policy.delay(attempt - 1)
                 await self._notify_retry(
                     on_retry,
@@ -366,9 +856,10 @@ class StreamClient:
                 continue
 
         raise ProviderError(
-            f"{self.provider.label} request failed: {last_error}",
+            f"{label} request failed: {last_error}",
             code="network",
             provider=self.provider.id,
+            account=self.provider.account_label,
         )
 
 

@@ -47,7 +47,13 @@ Tool output in a turn is capped at `ASSISTANT_MAX_TOOL_OUTPUT_CHARS` (default 80
 
 ## Secrets
 
-API keys live in `.env`, the environment, or the encrypted settings table. The setup script chmods `.env` and `data/` to owner-only.
+API keys live in `.env`, the environment, or the encrypted `provider_accounts` table. Named
+accounts are encrypted at rest alongside their provider options. The setup script chmods `.env`
+and `data/` to owner-only.
+
+A model bound to a ZDR account stays on that key. If the key is disabled or deleted, the model
+fails with a clear error instead of falling back to another account, so a confidential request
+cannot quietly move to a non-ZDR key.
 
 ## Boundaries
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import json
 import re
 import time
 from collections import defaultdict, deque
@@ -15,7 +16,18 @@ from pydantic import BaseModel, Field
 from ..config import CONFIG
 from ..db import Database
 from ..integrations.zurchin import ZurchinClient, ZurchinError
-from ..providers import api_keys, preferred_provider, resolve_provider
+from ..providers import (
+    PROVIDERS,
+    ProviderAccount,
+    _account_from_row,
+    default_account,
+    get_account,
+    list_accounts,
+    openrouter_routing,
+    preferred_provider,
+    provider_ids,
+    resolve_provider,
+)
 from ..tools.sandbox import sandbox_status
 
 router = APIRouter(prefix="/api", tags=["settings"])
@@ -38,6 +50,12 @@ class SettingsBody(BaseModel):
     gitlab_pat: str | None = None
     custom_instructions: str | None = None
     custom_model_id: str | None = None
+    # OpenRouter provider routing. Comma-separated provider slugs; empty clears.
+    # ``only`` and ``ignore`` are mutually exclusive.
+    openrouter_provider_order: str | None = None
+    openrouter_provider_only: str | None = None
+    openrouter_provider_ignore: str | None = None
+    openrouter_allow_fallbacks: bool | None = None
     clear_nim: bool = False
     clear_openrouter: bool = False
     clear_github: bool = False
@@ -52,6 +70,29 @@ class SettingsBody(BaseModel):
 
 class TestBody(BaseModel):
     provider: str | None = None
+    account_id: str | None = None
+
+
+class ProviderAccountCreate(BaseModel):
+    label: str | None = None
+    api_key: str
+    base_url: str | None = None
+    zdr: bool | None = None
+    is_default: bool | None = None
+    enabled: bool = True
+
+
+class ProviderAccountPatch(BaseModel):
+    label: str | None = None
+    api_key: str | None = None
+    base_url: str | None = None
+    zdr: bool | None = None
+    is_default: bool | None = None
+    enabled: bool | None = None
+
+
+class CatalogAccountBody(BaseModel):
+    account_id: str
 
 
 class CustomModelBody(BaseModel):
@@ -71,6 +112,7 @@ class CatalogAddBody(BaseModel):
     provider: str
     model_id: str
     name: str | None = None
+    account_id: str | None = None
 
 
 class LoginBody(BaseModel):
@@ -83,7 +125,81 @@ def _hint(key: str) -> str:
     return "…" + key[-4:] if len(key) > 8 else "saved"
 
 
-_SYNC_PROVIDER_LABELS = {"nim": "NVIDIA NIM", "openrouter": "OpenRouter"}
+def _account_public(account: ProviderAccount, model_count: int = 0) -> dict:
+    return {
+        "id": account.id,
+        "provider": account.provider,
+        "label": account.label,
+        "set": bool(account.key),
+        "key_hint": _hint(account.key),
+        "base_url": account.base_url,
+        "zdr": account.zdr,
+        "enabled": account.enabled,
+        "is_default": account.is_default,
+        "source": account.source,
+        "model_count": model_count,
+    }
+
+
+def _validated_base_url(value: str | None) -> str:
+    if value is None:
+        return ""
+    clean = value.strip().rstrip("/")
+    if not clean:
+        return ""
+    if not (clean.startswith("http://") or clean.startswith("https://")):
+        raise HTTPException(400, "Base URL must start with http:// or https://")
+    return clean
+
+
+async def _apply_legacy_key(db: Database, provider: str, key: str) -> None:
+    """Keep the old settings API working by writing through to an account."""
+    accounts = await db.list_provider_accounts(provider)
+    if accounts:
+        target = next((row for row in accounts if row["is_default"]), accounts[0])
+        await db.update_provider_account(target["id"], api_key=key)
+    else:
+        await db.create_provider_account(
+            provider,
+            f"{PROVIDERS[provider].short_label} key",
+            key,
+            is_default=True,
+        )
+    await db.delete_setting(PROVIDERS[provider].legacy_setting)
+
+
+async def _auto_account_label(db: Database, provider: str) -> str:
+    accounts = await db.list_provider_accounts(provider)
+    used = {str(row["label"]) for row in accounts}
+    base = PROVIDERS[provider].short_label
+    if base not in used:
+        return base
+    index = 2
+    while f"{base} {index}" in used:
+        index += 1
+    return f"{base} {index}"
+
+
+_OPENROUTER_PROVIDER_SLUG = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+
+
+def _normalize_provider_slugs(value: str) -> str:
+    """Validate and normalise a comma-separated OpenRouter provider list."""
+    slugs: list[str] = []
+    seen: set[str] = set()
+    for token in value.split(","):
+        slug = token.strip().lower()
+        if not slug:
+            continue
+        if not _OPENROUTER_PROVIDER_SLUG.fullmatch(slug):
+            raise HTTPException(400, f"Invalid OpenRouter provider slug: {token.strip()}")
+        if slug not in seen:
+            seen.add(slug)
+            slugs.append(slug)
+    return ", ".join(slugs)
+
+
+_SYNC_PROVIDER_LABELS = {provider: PROVIDERS[provider].label for provider in provider_ids()}
 
 # Common acronyms in NIM model ids that should stay uppercase in the display name.
 _MODEL_NAME_ACRONYMS = {
@@ -106,9 +222,10 @@ _MODEL_NAME_ACRONYMS = {
 
 
 def _provider_base_url(provider: str) -> str:
+    definition = PROVIDERS[provider]
     if provider == "nim":
-        return (CONFIG.nim_base_url.strip() or "https://integrate.api.nvidia.com/v1").rstrip("/")
-    return (CONFIG.openrouter_base_url.strip() or "https://openrouter.ai/api/v1").rstrip("/")
+        return definition.base_url(CONFIG.nim_base_url)
+    return definition.base_url(CONFIG.openrouter_base_url)
 
 
 def _pretty_model_name(model_id: str) -> str:
@@ -153,7 +270,6 @@ def _login_blocked(ip: str) -> bool:
 
 async def _snapshot(request: Request) -> dict:
     db = db_of(request)
-    keys = await api_keys(db)
     github_pat = await db.get_setting("github_pat", "")
     gitlab_pat = await db.get_setting("gitlab_pat", "")
     provider = await preferred_provider(db)
@@ -162,58 +278,82 @@ async def _snapshot(request: Request) -> dict:
     custom_instructions = await db.get_setting("custom_instructions", "")
     custom_model_id = await db.get_setting("custom_model_id", "")
     custom_models = await db.list_custom_models()
-    _provider_docs = {
-        "nim": "https://build.nvidia.com/",
-        "openrouter": "https://openrouter.ai/models",
-    }
-    _provider_labels = {
-        "nim": "NVIDIA",
-        "openrouter": "OpenRouter",
-    }
+    routing = await openrouter_routing(db)
+    catalog = await db.list_model_catalog()
+    default_entry = await db.get_default_model_catalog_entry()
+
+    model_counts: dict[str, int] = defaultdict(int)
+    for row in catalog:
+        if row.get("account_id"):
+            model_counts[str(row["account_id"])] += 1
+    account_by_id = {str(row["id"]): row for row in await db.list_provider_accounts()}
+
     providers = []
-    for pid in ("nim", "openrouter"):
+    accounts_public: list[dict] = []
+    provider_defaults: dict[str, ProviderAccount | None] = {}
+    for pid in provider_ids():
+        definition = PROVIDERS[pid]
+        accounts = await list_accounts(db, pid)
+        public = [_account_public(account, model_counts.get(account.id, 0)) for account in accounts]
+        accounts_public.extend(public)
+        enabled = [account for account in accounts if account.enabled and account.key]
+        default = next(
+            (account for account in enabled if account.is_default), enabled[0] if enabled else None
+        )
+        provider_defaults[pid] = default
         providers.append(
             {
                 "id": pid,
-                "label": _provider_labels[pid],
-                "available": bool(keys.get(pid)),
-                "key_hint": _hint(keys.get(pid, "")),
-                "docs": _provider_docs[pid],
+                "label": definition.label,
+                "short_label": definition.short_label,
+                "available": bool(enabled),
+                "key_hint": _hint(default.key) if default else "",
+                "docs": definition.docs,
+                "accounts": public,
             }
         )
-    catalog = await db.list_model_catalog()
-    default_entry = await db.get_default_model_catalog_entry()
+
+    def model_public(row: dict) -> dict:
+        account = account_by_id.get(str(row.get("account_id") or ""))
+        return {
+            "id": row["id"],
+            "provider": row["provider"],
+            "model_id": row["model_id"],
+            "name": row["name"],
+            "enabled": bool(row["enabled"]),
+            "is_default": bool(row["is_default"]),
+            "source": row["source"],
+            "account_id": row.get("account_id") or "",
+            "account_label": (account or {}).get("label", ""),
+            "account_missing": bool(row.get("account_id")) and account is None,
+            "context_length": int(row.get("context_length") or 0),
+        }
+
+    def default_key_public(provider_id: str) -> dict:
+        account = provider_defaults.get(provider_id)
+        return {
+            "set": bool(account and account.key),
+            "hint": _hint(account.key) if account else "",
+        }
+
     return {
         "provider": provider,
         "providers": providers,
-        "models": [
-            {
-                "id": row["id"],
-                "provider": row["provider"],
-                "model_id": row["model_id"],
-                "name": row["name"],
-                "enabled": bool(row["enabled"]),
-                "is_default": bool(row["is_default"]),
-                "source": row["source"],
-            }
-            for row in catalog
-        ],
+        "provider_accounts": accounts_public,
+        "models": [model_public(row) for row in catalog],
         "default_model": (
             {
                 "id": default_entry["id"],
                 "provider": default_entry["provider"],
                 "model_id": default_entry["model_id"],
                 "name": default_entry["name"],
+                "account_id": default_entry.get("account_id") or "",
             }
             if default_entry
             else None
         ),
-        "keys": {
-            "nim": {"set": bool(keys.get("nim")), "hint": _hint(keys.get("nim", ""))},
-            "openrouter": {
-                "set": bool(keys.get("openrouter")),
-                "hint": _hint(keys.get("openrouter", "")),
-            },
+        "keys": {provider_id: default_key_public(provider_id) for provider_id in provider_ids()}
+        | {
             "github": {"set": bool(github_pat), "hint": _hint(github_pat)},
             "gitlab": {"set": bool(gitlab_pat), "hint": _hint(gitlab_pat)},
         },
@@ -235,6 +375,12 @@ async def _snapshot(request: Request) -> dict:
         "custom_instructions": custom_instructions,
         "custom_model_id": custom_model_id,
         "custom_models": custom_models,
+        "openrouter_routing": {
+            "order": routing.get("order", []),
+            "only": routing.get("only", []),
+            "ignore": routing.get("ignore", []),
+            "allow_fallbacks": routing.get("allow_fallbacks", True),
+        },
         "max_tool_steps": CONFIG.max_tool_steps,
         "sandbox": await sandbox_status(),
         "paths": {
@@ -256,8 +402,9 @@ async def get_settings(request: Request) -> dict:
 async def put_settings(request: Request, body: SettingsBody) -> dict:
     db = db_of(request)
     if body.provider is not None:
-        if body.provider not in {"auto", "nim", "openrouter"}:
-            raise HTTPException(400, "provider must be auto, nim, or openrouter")
+        if body.provider not in {"auto", *provider_ids()}:
+            allowed = ", ".join(("auto", *provider_ids()))
+            raise HTTPException(400, f"provider must be {allowed}")
         await db.set_setting("provider", body.provider)
     if body.user_name is not None:
         name = body.user_name.strip()[:60] or CONFIG.user_name
@@ -268,14 +415,57 @@ async def put_settings(request: Request, body: SettingsBody) -> dict:
         await db.set_setting("custom_instructions", body.custom_instructions.strip())
     if body.custom_model_id is not None:
         await db.set_setting("custom_model_id", body.custom_model_id.strip())
+    if (
+        body.openrouter_provider_order is not None
+        or body.openrouter_provider_only is not None
+        or body.openrouter_provider_ignore is not None
+    ):
+        only = (
+            _normalize_provider_slugs(body.openrouter_provider_only)
+            if body.openrouter_provider_only is not None
+            else await db.get_setting("openrouter_provider_only", "")
+        )
+        ignore = (
+            _normalize_provider_slugs(body.openrouter_provider_ignore)
+            if body.openrouter_provider_ignore is not None
+            else await db.get_setting("openrouter_provider_ignore", "")
+        )
+        if only and ignore:
+            raise HTTPException(
+                400, "OpenRouter provider allowlist and blocklist cannot both be set."
+            )
+        if body.openrouter_provider_order is not None:
+            order = _normalize_provider_slugs(body.openrouter_provider_order)
+            if order:
+                await db.set_setting("openrouter_provider_order", order)
+            else:
+                await db.delete_setting("openrouter_provider_order")
+        if body.openrouter_provider_only is not None:
+            if only:
+                await db.set_setting("openrouter_provider_only", only)
+            else:
+                await db.delete_setting("openrouter_provider_only")
+        if body.openrouter_provider_ignore is not None:
+            if ignore:
+                await db.set_setting("openrouter_provider_ignore", ignore)
+            else:
+                await db.delete_setting("openrouter_provider_ignore")
+    if body.openrouter_allow_fallbacks is not None:
+        await db.set_setting(
+            "openrouter_allow_fallbacks", "true" if body.openrouter_allow_fallbacks else "false"
+        )
     if body.clear_nim:
+        for account in await db.list_provider_accounts("nim"):
+            await db.delete_provider_account(account["id"])
         await db.delete_setting("nim_api_key")
     if body.clear_openrouter:
+        for account in await db.list_provider_accounts("openrouter"):
+            await db.delete_provider_account(account["id"])
         await db.delete_setting("openrouter_api_key")
     if body.nim_api_key and body.nim_api_key.strip():
-        await db.set_setting("nim_api_key", body.nim_api_key.strip())
+        await _apply_legacy_key(db, "nim", body.nim_api_key.strip())
     if body.openrouter_api_key and body.openrouter_api_key.strip():
-        await db.set_setting("openrouter_api_key", body.openrouter_api_key.strip())
+        await _apply_legacy_key(db, "openrouter", body.openrouter_api_key.strip())
     if body.clear_github:
         await db.delete_setting("github_pat")
     if body.clear_gitlab:
@@ -305,11 +495,120 @@ async def put_settings(request: Request, body: SettingsBody) -> dict:
     return await _snapshot(request)
 
 
+@router.get("/providers/accounts")
+async def list_provider_accounts_endpoint(request: Request, provider: str | None = None) -> dict:
+    db = db_of(request)
+    requested = (provider or "").strip().lower()
+    if requested and requested not in PROVIDERS:
+        raise HTTPException(400, "Unknown provider.")
+    accounts = await list_accounts(db, requested or None)
+    model_counts: dict[str, int] = defaultdict(int)
+    for row in await db.list_model_catalog():
+        if row.get("account_id"):
+            model_counts[str(row["account_id"])] += 1
+    return {
+        "accounts": [
+            _account_public(account, model_counts.get(account.id, 0)) for account in accounts
+        ]
+    }
+
+
+@router.post("/providers/{provider}/accounts")
+async def create_provider_account_endpoint(
+    request: Request, provider: str, body: ProviderAccountCreate
+) -> dict:
+    db = db_of(request)
+    pid = provider.strip().lower()
+    if pid not in PROVIDERS:
+        raise HTTPException(400, "Unknown provider.")
+    key = body.api_key.strip()
+    if not key:
+        raise HTTPException(400, "An API key is required.")
+    label = (body.label or "").strip()[:60] or await _auto_account_label(db, pid)
+    options: dict = {}
+    if body.zdr is not None:
+        options["zdr"] = bool(body.zdr)
+    try:
+        account = await db.create_provider_account(
+            pid,
+            label,
+            key,
+            base_url=_validated_base_url(body.base_url),
+            options=options,
+            is_default=body.is_default,
+            enabled=body.enabled,
+        )
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"account": _account_public(_account_from_row(account))}
+
+
+@router.patch("/providers/accounts/{account_id}")
+async def update_provider_account_endpoint(
+    request: Request, account_id: str, body: ProviderAccountPatch
+) -> dict:
+    db = db_of(request)
+    existing = await db.get_provider_account(account_id)
+    if existing is None:
+        raise HTTPException(404, "Provider account not found.")
+    options = dict(existing.get("options") or {})
+    if body.zdr is not None:
+        if body.zdr:
+            options["zdr"] = True
+        else:
+            options.pop("zdr", None)
+    try:
+        account = await db.update_provider_account(
+            account_id,
+            label=(body.label.strip()[:60] if body.label is not None else None),
+            api_key=body.api_key,
+            base_url=(_validated_base_url(body.base_url) if body.base_url is not None else None),
+            options=options if body.zdr is not None else None,
+            enabled=body.enabled,
+            is_default=body.is_default,
+        )
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if account is None:
+        raise HTTPException(404, "Provider account not found.")
+    return {"account": _account_public(_account_from_row(account))}
+
+
+@router.delete("/providers/accounts/{account_id}")
+async def delete_provider_account_endpoint(request: Request, account_id: str) -> dict:
+    db = db_of(request)
+    if not await db.delete_provider_account(account_id):
+        raise HTTPException(404, "Provider account not found.")
+    return {"ok": True}
+
+
+@router.post("/providers/accounts/{account_id}/default")
+async def set_provider_account_default_endpoint(request: Request, account_id: str) -> dict:
+    db = db_of(request)
+    existing = await db.get_provider_account(account_id)
+    if existing is None:
+        raise HTTPException(404, "Provider account not found.")
+    if not existing.get("enabled"):
+        raise HTTPException(400, "Enable this account before making it the default.")
+    if not await db.set_default_provider_account(account_id):
+        raise HTTPException(404, "Provider account not found.")
+    account = await db.get_provider_account(account_id)
+    return {"account": _account_public(_account_from_row(account))}
+
+
 @router.post("/settings/test")
 async def test_provider(request: Request, body: TestBody) -> dict:
     db = db_of(request)
-    requested = (body.provider or await preferred_provider(db)).strip().lower()
-    if requested not in {"nim", "openrouter", "auto"}:
+    account_id = (body.account_id or "").strip()
+    account = await get_account(db, account_id) if account_id else None
+    if account_id and account is None:
+        return JSONResponse({"ok": False, "error": "Provider account not found."}, status_code=404)
+    requested = (
+        (body.provider or (account.provider if account else None) or await preferred_provider(db))
+        .strip()
+        .lower()
+    )
+    if requested not in {"auto", *provider_ids()}:
         requested = "auto"
     if requested == "auto":
         default_entry = await db.get_default_model_catalog_entry()
@@ -321,12 +620,21 @@ async def test_provider(request: Request, body: TestBody) -> dict:
             model_id = row["model_id"]
             break
     if not model_id:
+        # Even with no enabled catalog model, a key-level connection test is
+        # still useful: fall back to any catalog model for this provider.
+        for row in await db.list_model_catalog():
+            if row["provider"] == requested:
+                model_id = row["model_id"]
+                break
+    if not model_id:
         return JSONResponse(
-            {"ok": False, "error": f"No enabled models for {requested}."},
+            {"ok": False, "error": f"No models are known for {requested}. Sync or add one first."},
             status_code=400,
         )
     try:
-        resolved = await resolve_provider(db, requested, model_id)
+        resolved = await resolve_provider(
+            db, requested, model_id, account_id=account.id if account else None
+        )
     except Exception as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
     try:
@@ -342,6 +650,8 @@ async def test_provider(request: Request, body: TestBody) -> dict:
         return {
             "ok": True,
             "provider": resolved.provider.id,
+            "account": resolved.account_label,
+            "account_id": resolved.account_id,
             "label": resolved.provider.label,
             "model": resolved.name,
             "model_visible": found,
@@ -353,9 +663,63 @@ async def test_provider(request: Request, body: TestBody) -> dict:
         }
     except Exception as exc:
         return JSONResponse(
-            {"ok": False, "error": f"Connection failed: {exc}", "provider": provider.id},
+            {"ok": False, "error": f"Connection failed: {exc}", "provider": resolved.provider.id},
             status_code=400,
         )
+
+
+@router.get("/settings/openrouter/providers")
+async def list_openrouter_providers(request: Request, account_id: str | None = None) -> dict:
+    """List the upstream providers OpenRouter can route to.
+
+    Used to populate the allow/block/order pickers in Settings. The endpoint is
+    public, but we send the configured key when present so it works through any
+    OpenRouter-compatible proxy. ``account_id`` lets a non-default key use its
+    own connection.
+    """
+    db = db_of(request)
+    account = (
+        await get_account(db, account_id) if account_id else await default_account(db, "openrouter")
+    )
+    key = account.key.strip() if account else ""
+    base_url = (
+        PROVIDERS["openrouter"].base_url(account.base_url)
+        if account
+        else _provider_base_url("openrouter")
+    )
+    headers = {"Accept": "application/json"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            response = await client.get(
+                f"{base_url}/providers",
+                headers=headers,
+            )
+            response.raise_for_status()
+            payload = response.json()
+    except Exception as exc:
+        return JSONResponse(
+            {"ok": False, "error": f"Could not load OpenRouter providers: {exc}"},
+            status_code=400,
+        )
+    items = payload.get("data", []) if isinstance(payload, dict) else payload
+    providers = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        slug = item.get("slug") or item.get("id")
+        if not slug:
+            continue
+        providers.append(
+            {
+                "slug": slug,
+                "name": item.get("name") or slug,
+                "headquarters": item.get("headquarters"),
+            }
+        )
+    providers.sort(key=lambda p: str(p["name"]).lower())
+    return {"ok": True, "providers": providers}
 
 
 @router.get("/settings/email/inboxes")
@@ -467,42 +831,68 @@ async def list_model_catalog_endpoint(request: Request) -> list[dict]:
 
 class SyncBody(BaseModel):
     provider: str | None = None
+    account_id: str | None = None
 
 
 @router.post("/models/catalog/sync")
 async def sync_model_catalog_endpoint(request: Request, body: SyncBody | None = None) -> dict:
-    """Fetch each provider's model list and upsert it into the catalog.
+    """Fetch each provider account's model list and upsert it into the catalog.
 
-    Both NVIDIA NIM and OpenRouter expose an OpenAI-compatible ``/models``
-    endpoint, so the same sync covers both. When ``provider`` is omitted, every
-    provider with a configured API key is synced. Discovered models are added
-    disabled; existing entries keep their enabled/default state.
+    NVIDIA NIM exposes the public ``/models`` list. OpenRouter additionally
+    exposes ``/models/user``, which lists only models the *current key* can use;
+    that is what makes per-account discovery work (a model available only on a
+    non-ZDR key is bound to that key automatically). Discovered models are added
+    disabled; existing entries keep their enabled/default/account state.
     """
     db = db_of(request)
-    keys = await api_keys(db)
     requested = (body.provider or "").strip().lower() if body else ""
+    requested_account = (body.account_id or "").strip() if body else ""
     if requested and requested not in _SYNC_PROVIDER_LABELS:
         raise HTTPException(400, "Provider must be nim or openrouter.")
-    providers = [requested] if requested else ["nim", "openrouter"]
+    providers = [requested] if requested else list(provider_ids())
 
     results: dict[str, dict] = {}
     total = 0
+    total_removed = 0
     for provider in providers:
-        key = keys.get(provider, "").strip()
-        if not key:
+        accounts = await list_accounts(db, provider)
+        if requested_account:
+            accounts = [account for account in accounts if account.id == requested_account]
+            if not accounts:
+                results[provider] = {
+                    "ok": False,
+                    "synced": 0,
+                    "removed": 0,
+                    "error": "That provider account was not found.",
+                }
+                continue
+        if not accounts:
             results[provider] = {
                 "ok": False,
                 "synced": 0,
+                "removed": 0,
                 "error": f"No {_SYNC_PROVIDER_LABELS[provider]} API key configured.",
             }
             continue
         try:
-            result = await _sync_provider_models(db, provider, key)
+            result = await _sync_provider_models(
+                db,
+                provider,
+                accounts,
+                remove_stale=not requested_account,
+            )
         except Exception as exc:
-            results[provider] = {"ok": False, "synced": 0, "removed": 0, "error": str(exc)}
+            results[provider] = {
+                "ok": False,
+                "synced": 0,
+                "removed": 0,
+                "error": str(exc),
+                "accounts": {},
+            }
             continue
-        results[provider] = {"ok": True, "synced": result["synced"], "removed": result["removed"]}
+        results[provider] = result
         total += result["synced"]
+        total_removed += result["removed"]
 
     if total == 0 and all(not result["ok"] for result in results.values()):
         errors = "; ".join(
@@ -512,7 +902,6 @@ async def sync_model_catalog_endpoint(request: Request, body: SyncBody | None = 
         )
         raise HTTPException(400, f"Model sync failed. {errors}")
 
-    total_removed = sum(result.get("removed", 0) for result in results.values() if result["ok"])
     return {
         "ok": True,
         "synced": total,
@@ -521,59 +910,133 @@ async def sync_model_catalog_endpoint(request: Request, body: SyncBody | None = 
     }
 
 
-async def _sync_provider_models(db: Database, provider: str, key: str) -> int:
-    base_url = _provider_base_url(provider)
+async def _fetch_account_models(provider: str, account: ProviderAccount) -> list[dict]:
+    definition = PROVIDERS[provider]
+    base_url = definition.base_url(account.base_url or _provider_base_url(provider))
+    paths = ["/models"]
+    if definition.user_models:
+        # Prefer the key-scoped list; fall back only when the endpoint is not
+        # available (older proxies), never on auth/quota errors.
+        paths = ["/models/user?output_modalities=all", "/models"]
+    headers = {
+        "Authorization": f"Bearer {account.key.strip()}",
+        "Accept": "application/json",
+    }
+    headers.update(account.headers)
     async with httpx.AsyncClient(timeout=30.0) as client:
-        response = await client.get(
-            f"{base_url}/models",
-            headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
-        )
-        response.raise_for_status()
-        payload = response.json()
-
-    items = payload.get("data", []) if isinstance(payload, dict) else payload
-    synced = 0
-    current_model_ids: set[str] = set()
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        model_id = item.get("id")
-        if not model_id:
-            continue
-        current_model_ids.add(model_id)
-        existing = await db.get_model_catalog_entry_by_model(provider, model_id)
-        if provider == "openrouter":
-            # OpenRouter publishes a proper display name; prefer it.
-            name = item.get("name") or _pretty_model_name(model_id)
-        else:
-            # NIM only returns ids. Keep curated names (e.g. the seeded
-            # Nemotron entry) and derive a readable name for new models.
-            name = (existing or {}).get("name") or _pretty_model_name(model_id)
-        await db.upsert_model_catalog_entry(provider, model_id, name, source="discovered")
-        synced += 1
-
-    # Remove discovered models that are no longer reported by the provider API
-    # (e.g. a free model that OpenRouter has retired). Seeded defaults and
-    # manually added custom models are never removed by sync.
-    removed = 0
-    stale = await db.get_stale_discovered_catalog_entries(provider, current_model_ids)
-    for entry in stale:
-        if entry.get("is_default"):
-            # Pick a new default from remaining enabled models for this provider,
-            # or clear the default entirely if none remain.
-            remaining = await db.list_model_catalog(enabled_only=True)
-            remaining = [r for r in remaining if r["provider"] == provider]
-            if remaining:
-                await db.set_model_catalog_default(remaining[0]["id"])
-            else:
-                await db.conn.execute(
-                    "UPDATE model_catalog SET is_default = 0 WHERE id = ?",
-                    (entry["id"],),
+        last_error: Exception | None = None
+        for index, path in enumerate(paths):
+            try:
+                response = await client.get(f"{base_url}{path}", headers=headers)
+            except httpx.HTTPError as exc:
+                last_error = exc
+                continue
+            if response.status_code == 404 and index + 1 < len(paths):
+                last_error = httpx.HTTPStatusError(
+                    "not found", request=response.request, response=response
                 )
-        await db.delete_model_catalog_entry(entry["id"])
-        removed += 1
+                continue
+            response.raise_for_status()
+            payload = response.json()
+            items = payload.get("data", []) if isinstance(payload, dict) else payload
+            return [item for item in items if isinstance(item, dict)]
+    if last_error is not None:
+        raise last_error
+    return []
 
-    return {"synced": synced, "removed": removed}
+
+async def _sync_provider_models(
+    db: Database,
+    provider: str,
+    accounts: list[ProviderAccount],
+    *,
+    remove_stale: bool,
+) -> dict:
+    current_model_ids: set[str] = set()
+    account_results: dict[str, dict] = {}
+    synced = 0
+    all_ok = True
+
+    for account in accounts:
+        try:
+            items = await _fetch_account_models(provider, account)
+        except Exception as exc:
+            all_ok = False
+            account_results[account.id] = {
+                "label": account.label,
+                "ok": False,
+                "synced": 0,
+                "error": str(exc),
+            }
+            continue
+        count = 0
+        for item in items:
+            model_id = item.get("id")
+            if not model_id:
+                continue
+            model_id = str(model_id)
+            current_model_ids.add(model_id)
+            existing = await db.get_model_catalog_entry_by_model(provider, model_id)
+            if provider == "openrouter":
+                # OpenRouter publishes a proper display name; prefer it.
+                name = (
+                    item.get("name") or (existing or {}).get("name") or _pretty_model_name(model_id)
+                )
+            else:
+                # NIM only returns ids. Keep curated names (e.g. the seeded
+                # Nemotron entry) and derive a readable name for new models.
+                name = (existing or {}).get("name") or _pretty_model_name(model_id)
+            context_length = item.get("context_length")
+            if not isinstance(context_length, int):
+                top = item.get("top_provider")
+                context_length = top.get("context_length") if isinstance(top, dict) else 0
+            await db.upsert_model_catalog_entry(
+                provider,
+                model_id,
+                str(name),
+                source="discovered",
+                account_id=account.id,
+                metadata_json=json.dumps(item, ensure_ascii=False),
+                context_length=context_length if isinstance(context_length, int) else 0,
+                set_account_if_empty=True,
+                metadata_if_empty=True,
+            )
+            count += 1
+        synced += count
+        account_results[account.id] = {
+            "label": account.label,
+            "ok": True,
+            "synced": count,
+            "error": "",
+        }
+
+    # Remove discovered models that are no longer reported by *any* account.
+    # Seeded defaults and manually added custom models are never removed by
+    # sync, and a partial/failed account sync never causes removals.
+    removed = 0
+    if remove_stale and all_ok:
+        stale = await db.get_stale_discovered_catalog_entries(provider, current_model_ids)
+        for entry in stale:
+            if entry.get("is_default"):
+                remaining = await db.list_model_catalog(enabled_only=True)
+                remaining = [row for row in remaining if row["provider"] == provider]
+                if remaining:
+                    await db.set_model_catalog_default(remaining[0]["id"])
+                else:
+                    await db.conn.execute(
+                        "UPDATE model_catalog SET is_default = 0 WHERE id = ?",
+                        (entry["id"],),
+                    )
+            await db.delete_model_catalog_entry(entry["id"])
+            removed += 1
+
+    return {
+        "ok": any(row["ok"] for row in account_results.values()),
+        "synced": synced,
+        "removed": removed,
+        "accounts": account_results,
+        "error": "" if all_ok else "One or more provider accounts failed to sync.",
+    }
 
 
 @router.post("/models/catalog")
@@ -586,13 +1049,39 @@ async def add_model_catalog_endpoint(request: Request, body: CatalogAddBody) -> 
     """
     db = db_of(request)
     provider = body.provider.strip().lower()
-    if provider not in {"nim", "openrouter"}:
-        raise HTTPException(400, "Provider must be nim or openrouter.")
+    if provider not in PROVIDERS:
+        raise HTTPException(400, "Unknown provider.")
+    account_id = (body.account_id or "").strip()
+    if account_id:
+        account = await db.get_provider_account(account_id)
+        if account is None or account["provider"] != provider:
+            raise HTTPException(400, "Account does not belong to that provider.")
     name = body.name.strip() if body.name else body.model_id.split("/")[-1]
     entry = await db.upsert_model_catalog_entry(
-        provider, body.model_id.strip(), name, source="custom"
+        provider,
+        body.model_id.strip(),
+        name,
+        source="custom",
+        account_id=account_id or None,
     )
     return entry
+
+
+@router.patch("/models/catalog/{catalog_id}/account")
+async def set_model_catalog_account_endpoint(
+    request: Request, catalog_id: str, body: CatalogAccountBody
+) -> dict:
+    db = db_of(request)
+    entry = await db.get_model_catalog_entry(catalog_id)
+    if entry is None:
+        raise HTTPException(404, "Catalog entry not found.")
+    account_id = (body.account_id or "").strip()
+    if account_id:
+        account = await db.get_provider_account(account_id)
+        if account is None or account["provider"] != entry["provider"]:
+            raise HTTPException(400, "Account does not belong to the model's provider.")
+    await db.set_model_catalog_account(catalog_id, account_id)
+    return await db.get_model_catalog_entry(catalog_id)  # type: ignore[return-value]
 
 
 @router.patch("/models/catalog/{catalog_id}/toggle")

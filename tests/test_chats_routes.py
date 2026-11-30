@@ -32,6 +32,39 @@ async def _make_chat(ctx, title="T"):
     return response.json()
 
 
+async def test_create_chat_uses_catalog_default_pair(ctx):
+    # Make an OpenRouter model the default, like a user who switched away from
+    # the seeded NIM Nemotron default.
+    entry = await ctx.db.upsert_model_catalog_entry(
+        "openrouter", "deepseek/deepseek-chat", "DeepSeek Chat", enabled=1
+    )
+    await ctx.db.set_model_catalog_default(entry["id"])
+
+    created = await _make_chat(ctx, "Default pair")
+    assert created["provider"] == "openrouter"
+    assert created["model"] == "deepseek/deepseek-chat"
+
+
+async def test_create_chat_repairs_mismatched_pair(ctx):
+    entry = await ctx.db.upsert_model_catalog_entry(
+        "openrouter", "deepseek/deepseek-chat", "DeepSeek Chat", enabled=1
+    )
+    await ctx.db.set_model_catalog_default(entry["id"])
+
+    response = await ctx.http.post(
+        "/api/chats",
+        json={
+            "title": "Mismatch",
+            "provider": "openrouter",
+            "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        },
+    )
+    assert response.status_code == 200
+    created = response.json()
+    assert created["provider"] == "openrouter"
+    assert created["model"] == "deepseek/deepseek-chat"
+
+
 async def test_list_chats_empty(ctx):
     response = await ctx.http.get("/api/chats")
     assert response.status_code == 200

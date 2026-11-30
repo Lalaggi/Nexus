@@ -64,7 +64,7 @@ React UI (web/src)  <== HTTP/SSE /api ==>  FastAPI backend (src/nexus)
 | `db.py` | SQLite persistence (aiosqlite), schema, migrations, encryption |
 | `crypto.py` | Fernet at-rest encryption for sensitive DB fields |
 | `agent.py` | Streaming tool-use loop: context building, tool calling, SSE emission, title generation |
-| `providers.py` | Model catalog routing + provider resolution, OpenAI-compatible streaming client, retry |
+| `providers.py` | Provider registry, named API-key accounts, model/account resolution, streaming client |
 | `retry.py` | `RetryPolicy`, `parse_retry_after_ms`, `is_retryable`, `next_delay` |
 | `prompt.py` | System prompt |
 | `media.py` | Render images/PDF pages as native visual content |
@@ -108,7 +108,9 @@ React + TypeScript + Vite, packaged with Capacitor for Android
 
 - SQLite with WAL journal, foreign keys, `secure_delete`. Tables: `chats`,
   `messages`, `message_versions`, `tasks`, `uploads`, `settings`, `user_notes`,
-  `custom_models`, `model_catalog`. Sensitive columns are encrypted at rest with Fernet.
+  `custom_models`, `model_catalog`, `provider_accounts`, `integration_events`.
+  Sensitive columns are encrypted at rest with Fernet. `model_catalog.account_id`
+  pins a model to a named provider key; empty uses the provider default.
 - Messages are versioned (`messages.active_version_id` → `message_versions`).
   Edits/regenerates append versions; `reply_to_version_id` links an assistant
   reply to the user version it answered, so switching either side of an edited

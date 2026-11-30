@@ -9,7 +9,8 @@ A self-hosted, single-user ChatGPT replacement built around **NVIDIA Nemotron 3.
 ## What it does
 
 - Streaming chat with collapsible reasoning and a grouped activity timeline.
-- Curated model: `Nemotron 3.5 VL Super`, automatically preferring NIM over OpenRouter.
+- Model catalog for any NVIDIA NIM or OpenRouter model, with per-model enable/default flags and a searchable picker. Nemotron 3.5 VL Super is the seeded default.
+- Multiple named API keys per provider, with optional per-key ZDR and per-model key binding — keep confidential traffic on a ZDR workspace key while another model uses a separate non-ZDR key.
 - Tools: `web_search` (SearXNG), `web_fetch`, `write_file`, `read_file`, `list_files`, `sandbox` (shell commands in a Linux container), plus a visible goal/task list and durable user notes.
 - Native visual reading: `read_file` renders images and PDF pages from uploads, outputs, or the workspace and sends them to the vision model as image parts. PDFs also return their text layer, so one call gives both the full text and visual layout. Text-only models fall back to extracted text.
 - Uploads in `useruploads/`, generated files in `outputs/`, and chat links like `[report.md](file:///mnt/outputs/report.md)` that open in the app.

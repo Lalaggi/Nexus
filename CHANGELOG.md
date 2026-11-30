@@ -7,6 +7,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ## [Unreleased]
 
 ### Added
+- **Provider accounts (multiple API keys):** each provider can now hold several named keys, each with its own label, base URL, enabled/default state, and optional OpenRouter **Require ZDR** flag. Catalog models can be bound to a specific account (empty = provider default), so a confidential ZDR workspace key and a separate non-ZDR key for models like Muse Spark 1.3 Contributor never get mixed. Models bound to a disabled or deleted account fail with a clear error instead of silently falling back to another key. Existing single-key settings migrate into a default account automatically, and environment keys still work as read-only fallback accounts.
+- Per-account model sync: OpenRouter's key-scoped `/models/user` list is preferred, discovered models are bound to the key that reported them, and sync never removes models while an account sync failed. Provider metadata (context length, modalities, supported parameters) is stored with each catalog entry.
+- API: `GET/POST/PATCH/DELETE /api/providers/...` account endpoints, `PATCH /api/models/catalog/{id}/account`, and per-account options on model sync and connection tests.
+- OpenRouter provider routing: prefer, allowlist, or block upstream providers (and control fallbacks) per request from **Settings → Provider**. The UI can load OpenRouter's current provider list; choices are stored in the encrypted settings table and sent as OpenRouter's `provider` request object.
 - LaTeX maths rendering in chat and file previews via KaTeX (`remark-math` + `rehype-katex`): `$…$` inline, `$$…$$` display, plus automatic normalisation of the `\(…\)` / `\[…\]` delimiters many models emit. Code fences and inline code are left untouched, and prose dollar amounts such as `$5 and $10` stay text. Display equations scroll horizontally on narrow screens.
 - Model catalog (`model_catalog` table) so any model on NVIDIA NIM or OpenRouter can be used; Nemotron 3.5 Super VL seeded as enabled + default on NIM and enabled on OpenRouter.
 - `GET /api/models/catalog`, `POST /api/models/catalog/sync` (NVIDIA NIM and OpenRouter `/models`), `PATCH /api/models/catalog/{id}/toggle`, `PATCH /api/models/catalog/{id}/default`, `DELETE /api/models/catalog/{id}`.
@@ -19,6 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - System prompt now guides the model to use KaTeX (`$…$` for inline maths, `$$…$$` for display), never wrap maths in backtick code blocks, and write literal pricing as `\$` outside math spans so dollars render as plain `$` instead of being swallowed into equations.
 
 ### Changed
+- `providers.py` is now a declarative provider registry with named accounts instead of two global key settings. Provider/model resolution can never pair a model with the wrong provider or silently swap API keys; requests use the model's bound account or the provider default.
 - `resolve_provider` now takes an explicit provider + API model id; the hardcoded Nemotron registry (`CuratedModel`/`MODELS`) is removed.
 - Chats persist both `model` and `provider`; composer dropdown shows only enabled models.
 - Settings panel now manages the model catalog (search, enable, default star) instead of a single curated model.
@@ -27,6 +32,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - Sidebar collapse now animates its layout width alongside the slide, using a fixed-width inner panel so its contents are not squeezed. The tasks/files sheet gets a matching closing animation.
 
 ### Fixed
+- Existing databases now upgrade in place instead of failing at startup with `sqlite3.OperationalError: no such column: account_id`. The new `_migrate_schema` step adds `model_catalog.account_id`, `metadata_json`, and `context_length` first, then creates the account index. Column-dependent indexes no longer live in the initial `SCHEMA` script, which runs before migrations on old databases.
+- Chat replies no longer send a model id to the wrong provider (e.g. the seeded NIM Nemotron slug to OpenRouter, which failed with `HTTP 400: … is not a valid model ID`). Provider and model are now resolved as one consistent pair: a mismatched model is replaced with the selected provider's default, and new chats store the catalog default pair instead of a hardcoded NIM fallback.
 - Sidebar collapse on desktop snapped the main content instead of animating.
 - Tasks/files panel disappeared instantly when closed instead of sliding out.
 - Chat auto-scrolling no longer fights manual scrolling: the thread follows new output only while you are at (or near) the bottom, and a floating "Jump to latest" pill appears when you scroll up. Late-loading images and layout changes keep the view pinned when you are reading the newest message.

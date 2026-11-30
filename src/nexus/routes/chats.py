@@ -28,7 +28,7 @@ from pydantic import BaseModel, Field
 from ..agent import RUNS, run_turn, start_run
 from ..config import CONFIG
 from ..db import Database
-from ..providers import DEFAULT_MODEL, ProviderError, resolve_provider
+from ..providers import ProviderError, resolve_provider, resolve_selection
 from ..tools.files import unique_filename
 
 logger = logging.getLogger(__name__)
@@ -88,8 +88,14 @@ async def list_chats(request: Request) -> list[dict]:
 async def create_chat(request: Request, body: ChatCreate | None = None) -> dict:
     db = db_of(request)
     title = ((body.title if body else None) or "New chat").strip()[:120]
-    model = (body.model if body else None) or DEFAULT_MODEL
-    provider = (body.provider if body else None) or "auto"
+    # Store a consistent pair from the start. A hardcoded fallback model here
+    # used to be paired with whatever provider resolved later, so a new chat
+    # could hold a NIM model id while being routed to OpenRouter.
+    provider, model = await resolve_selection(
+        db,
+        body.provider if body else None,
+        body.model if body else None,
+    )
     return await db.create_chat(title, model=model, provider=provider)
 
 
@@ -290,12 +296,17 @@ async def send_message(request: Request, chat_id: str, body: SendMessage):
     if not body.content.strip() and not attachments:
         raise HTTPException(400, "Message is empty.")
 
-    # Remember the model choice on the chat so it persists across turns.
-    selected_model = body.model or chat.get("model") or DEFAULT_MODEL
-    selected_provider = (body.provider or chat.get("provider") or "").strip().lower()
-    if selected_provider not in {"nim", "openrouter"}:
-        default_entry = await db.get_default_model_catalog_entry()
-        selected_provider = (default_entry or {}).get("provider") or "nim"
+    # Remember the model choice on the chat so it persists across turns. The
+    # provider and model are resolved together so a stale or partial selection
+    # can't pair a model with a provider that doesn't serve it.
+    model_hint = (body.model or "").strip() or chat.get("model")
+    provider_hint = body.provider or chat.get("provider")
+    selected_provider, selected_model = await resolve_selection(
+        db,
+        provider_hint,
+        model_hint,
+        prefer_model=bool((body.model or "").strip()) and not body.provider,
+    )
     if selected_model != chat.get("model") or selected_provider != chat.get("provider"):
         await db.update_chat(chat_id, model=selected_model, provider=selected_provider)
 
@@ -329,6 +340,8 @@ async def send_message(request: Request, chat_id: str, body: SendMessage):
             "chat": chat,
             "provider": resolved.provider.id,
             "provider_label": resolved.provider.label,
+            "account": resolved.account_label,
+            "account_id": resolved.account_id,
             "model": resolved.name,
             "model_id": resolved.model_id,
         },
@@ -363,11 +376,14 @@ async def regenerate(request: Request, chat_id: str, body: RegenerateBody | None
     override_model = (body.model if body else None) or None
     override_provider = (body.provider if body else None) or None
 
-    selected_model = override_model or chat.get("model") or DEFAULT_MODEL
-    selected_provider = (override_provider or chat.get("provider") or "").strip().lower()
-    if selected_provider not in {"nim", "openrouter"}:
-        default_entry = await db.get_default_model_catalog_entry()
-        selected_provider = (default_entry or {}).get("provider") or "nim"
+    selected_model_hint = override_model or chat.get("model")
+    selected_provider_hint = override_provider or chat.get("provider")
+    selected_provider, selected_model = await resolve_selection(
+        db,
+        selected_provider_hint,
+        selected_model_hint,
+        prefer_model=bool(override_model) and not override_provider,
+    )
     try:
         resolved = await resolve_provider(db, selected_provider, selected_model)
     except ProviderError as exc:

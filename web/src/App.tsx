@@ -1133,10 +1133,16 @@ export default function App() {
     }
   };
 
-  const testConnection = async (provider: string): Promise<TestResult> => {
+  const refreshSettings = async () => {
+    const snapshot = await api<SettingsSnapshot>('/api/settings');
+    setSettings(snapshot);
+    return snapshot;
+  };
+
+  const testConnection = async (provider: string, account_id?: string): Promise<TestResult> => {
     return api<TestResult>('/api/settings/test', {
       method: 'POST',
-      body: JSON.stringify({ provider }),
+      body: JSON.stringify(account_id ? { provider, account_id } : { provider }),
     });
   };
 
@@ -1424,6 +1430,7 @@ export default function App() {
         onSave={saveSettings}
         onTest={testConnection}
         onTestEmail={testEmail}
+        onRefreshSettings={refreshSettings}
         onNotify={notify}
         onSignOut={handleSignOut}
       />

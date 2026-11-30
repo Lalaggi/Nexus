@@ -4,6 +4,16 @@ Canonical record of features and polish items that have been implemented and shi
 
 ## Core features
 
+### Multiple provider accounts and per-model key binding ✅
+- New `provider_accounts` table stores any number of named API keys per provider, with the key and account options encrypted at rest.
+- Accounts have a label, optional base URL, enabled/default state, and OpenRouter `zdr` / `data_collection` / routing options. The **Require ZDR** flag adds `provider.zdr: true` to requests made with that key.
+- `model_catalog.account_id` binds a model to a specific account. Empty uses the provider default; a missing or disabled bound account is a hard error, never a silent fallback to another key.
+- Existing `nim_api_key` / `openrouter_api_key` settings migrate into the provider's first default account on startup. Environment keys remain available as read-only fallback accounts.
+- `Database._migrate_schema` upgrades older databases in place: it adds missing columns first, then creates indexes that depend on them. This fixes the startup failure where `idx_model_catalog_account` was created before `model_catalog.account_id` existed.
+- Model sync runs per account and prefers OpenRouter's key-scoped `/models/user` endpoint, so models available only on a non-ZDR key are discovered and bound to it automatically. Provider metadata (context length, modalities, supported parameters) is stored as JSON.
+- Frontend Provider settings now manage account lists (add, edit/replace key, test, enable/disable, make default, remove) and each model row has an account selector.
+- Tests: `tests/test_provider_accounts.py`.
+
 ### LaTeX math rendering ✅
 Assistant replies and Markdown file previews render LaTeX with KaTeX instead of showing raw `$…$` source.
 - `web/src/components/Markdown.tsx` adds `remark-math` + `rehype-katex` to the ReactMarkdown pipeline; KaTeX errors render inline in `--error` rather than throwing mid-stream.
@@ -95,6 +105,19 @@ Stop silently truncating long answers when a provider hits its output cap; make 
 - Removed unused `providerName` prop from Composer.
 - Settings layout locks height with `align-items: stretch` so switching categories no longer jumps the dialog; settings sidebar gap increased to 10px between category buttons; sidebar-top icons use consistent 44px height with `space-between` justification; sidebar-footer padding balanced (16px top/bottom) with 8px margin-top.
 - Catalog cards use 20px border-radius (matching settings-section), not fully round (shape-full). Input boxes, dropdowns, buttons, and toggles stay round.
+
+### Provider/model consistency ✅
++- Provider and model are now resolved together (`resolve_selection` in `src/nexus/providers.py`), so a model id can never be sent to a provider that does not serve it (e.g. the seeded `nvidia/nemotron-3.5-super-vl-120b-a12b` id to OpenRouter, which returned `HTTP 400: … is not a valid model ID`).
++- An `auto`/missing provider is inferred from the model's catalog entry; a model owned by another provider is replaced with the requested provider's catalog default; with no hints, the catalog default pair is used.
++- `POST /api/chats` stores the catalog default pair instead of a hardcoded NIM fallback + `auto`; `POST /messages`, `/regenerate`, and `/continue` normalise the pair before resolving credentials.
++- Tests: `tests/test_providers.py` (`resolve_selection`, mismatched pair) and `tests/test_chats_routes.py` (chat creation stores/repairs a consistent pair).
+
+### OpenRouter provider routing ✅
+- OpenRouter requests can carry a `provider` object that controls which upstream providers serve the model. Settings now expose an allowlist (`only`), blocklist (`ignore`), preferred order (`order`), and an `allow_fallbacks` switch.
+- Stored in the encrypted `settings` table as `openrouter_provider_order`, `openrouter_provider_only`, `openrouter_provider_ignore`, and `openrouter_allow_fallbacks`; the allowlist and blocklist are mutually exclusive.
+- `openrouter_routing(db)` in `src/nexus/providers.py` builds the request object; `resolve_provider` attaches it to `ProviderSpec.routing`; `StreamClient.stream` adds it to the payload for OpenRouter only.
+- `GET /api/settings/openrouter/providers` proxies OpenRouter's `/providers` endpoint so the settings UI can load provider names/slugs and offer per-provider Allow/Block/Default controls.
+- Tests: `tests/test_providers.py` covers routing assembly and request payload; `tests/test_openrouter_settings.py` covers API round-trip, validation, and mutual exclusion.
 
 ### Settings redesign ✅
 - Collapsible category cards (Provider, Personalisation, Stats) instead of swapping whole panels.

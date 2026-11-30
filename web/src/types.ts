@@ -148,12 +148,41 @@ export interface FileItem {
 
 export type ProviderId = 'nim' | 'openrouter';
 
+export interface ProviderAccount {
+  id: string;
+  provider: ProviderId;
+  label: string;
+  set: boolean;
+  key_hint: string;
+  base_url: string;
+  zdr: boolean | null;
+  enabled: boolean;
+  is_default: boolean;
+  source: 'stored' | 'legacy';
+  model_count: number;
+}
+
 export interface ProviderInfo {
   id: ProviderId;
   label: string;
+  short_label: string;
   available: boolean;
   key_hint: string;
   docs: string;
+  accounts: ProviderAccount[];
+}
+
+export interface OpenRouterRouting {
+  order: string[];
+  only: string[];
+  ignore: string[];
+  allow_fallbacks: boolean;
+}
+
+export interface OpenRouterProvider {
+  slug: string;
+  name: string;
+  headquarters?: string | null;
 }
 
 export interface CatalogModel {
@@ -164,6 +193,10 @@ export interface CatalogModel {
   enabled: boolean;
   is_default: boolean;
   source: 'default' | 'discovered' | 'custom';
+  account_id: string;
+  account_label?: string;
+  account_missing?: boolean;
+  context_length?: number;
 }
 
 export interface SandboxStatus {
@@ -179,6 +212,7 @@ export interface SandboxStatus {
 export interface SettingsSnapshot {
   provider: 'auto' | 'nim' | 'openrouter';
   providers: ProviderInfo[];
+  provider_accounts: ProviderAccount[];
   models: CatalogModel[];
   default_model: CatalogModel | null;
   custom_models: Array<{ id: string; name: string; model_id: string }>;
@@ -193,6 +227,7 @@ export interface SettingsSnapshot {
   temperature: number;
   custom_instructions: string;
   custom_model_id: string;
+  openrouter_routing: OpenRouterRouting;
   max_tool_steps: number;
   sandbox: SandboxStatus;
   paths: { uploads: string; outputs: string; data: string };

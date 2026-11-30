@@ -9,10 +9,34 @@ Settings are loaded by [`src/nexus/config.py`](../src/nexus/config.py) using pyd
 | Variable | Default | Notes |
 |----------|---------|-------|
 | `ASSISTANT_PROVIDER` | `auto` | `auto` (prefer NIM, then OpenRouter), `nim`, or `openrouter` |
-| `ASSISTANT_NVIDIA_API_KEY` | empty | NIM API key. Also honored via `NVIDIA_API_KEY` / `NIM_API_KEY` env vars |
-| `ASSISTANT_OPENROUTER_API_KEY` | empty | OpenRouter API key. Also honored via `OPENROUTER_API_KEY` env var |
+| `ASSISTANT_NVIDIA_API_KEY` | empty | Fallback NIM API key. Also honored via `NVIDIA_API_KEY` / `NIM_API_KEY` env vars |
+| `ASSISTANT_OPENROUTER_API_KEY` | empty | Fallback OpenRouter API key. Also honored via `OPENROUTER_API_KEY` env var |
 | `ASSISTANT_NIM_BASE_URL` | empty | Endpoint override (proxies, self-hosted NIM, local test servers) |
 | `ASSISTANT_OPENROUTER_BASE_URL` | empty | Endpoint override |
+
+### Provider accounts (multiple API keys)
+
+Each provider can have any number of named **accounts** (API keys/connections), managed in
+**Settings → Provider**. Accounts are stored in the `provider_accounts` table with the key
+encrypted at rest. Each account can have its own label, base URL, enabled state, default flag, and
+(for OpenRouter) a **Require ZDR** flag that adds `provider.zdr: true` to requests made with that
+key.
+
+This is the recommended way to separate confidential and non-confidential traffic. For example:
+
+- a confidential OpenRouter workspace key with ZDR enforced, set as the provider default; and
+- a second, non-ZDR OpenRouter key used only for models that reject ZDR (such as a Muse Spark
+  contributor model).
+
+Models are bound to an account in the catalog. An empty binding means “use the provider's
+default account”; a non-empty binding pins that model to that exact key. A model bound to a
+disabled or deleted account fails with a clear error instead of silently falling back to another
+key, so deleting a ZDR account cannot move confidential traffic to a non-ZDR account.
+
+Environment keys remain supported as a fallback. If a provider has no stored accounts, the
+`ASSISTANT_*_API_KEY`/`NVIDIA_API_KEY`/`OPENROUTER_API_KEY` value appears as a read-only
+“from environment” account. On first start, an old `nim_api_key`/`openrouter_api_key` database
+setting is migrated into a real default account automatically.
 
 ## Server
 
@@ -66,6 +90,41 @@ Sensitive chat content, notes, tasks, upload metadata, and stored API keys are e
 | `ASSISTANT_OUTPUT_LIMIT_CONTINUATIONS` | `2` | How many times to continue after a provider stops at its output cap (`finish_reason: "length"`); set to `0` to disable continuation |
 | `ASSISTANT_MAX_TOOL_OUTPUT_CHARS` | `80000` | Tool output kept in the live prompt per turn; older results collapse to stubs |
 | `ASSISTANT_TOOL_RESULT_KEEP_RECENT` | `3` | Newest tool results kept whole; older ones elided |
+
+## OpenRouter provider routing
+
+OpenRouter routes each request to one of several upstream providers. These settings let you prefer
+or block specific providers. They are stored in the encrypted `settings` table and managed in
+**Settings → Provider → OpenRouter provider routing**. Account-level options (notably **Require
+ZDR**) are merged on top of these defaults for requests made with that account.
+
+| Setting | Notes |
+|---------|-------|
+| Allow only these providers | Comma-separated provider slugs (e.g. `anthropic, openai`). Sent as OpenRouter's `provider.only`. |
+| Block these providers | Comma-separated provider slugs. Sent as `provider.ignore`. Mutually exclusive with the allowlist. |
+| Preferred order | Optional ordered list. Sent as `provider.order`; OpenRouter tries these providers first. |
+| Allow fallbacks | When off, sends `provider.allow_fallbacks: false` so OpenRouter will not fall back to another provider. |
+
+Use **Load provider list** in the UI to fetch the current provider slugs from OpenRouter's
+`/providers` endpoint. Leave both lists empty to let OpenRouter choose automatically.
+
+## Provider and model selection
+
+The model catalog pairs every model with the provider that serves it and, optionally, the account
+that should serve it. NIM and OpenRouter use different ids for the same model, so Nexus always
+resolves the provider and model together:
+
+- The **default model** in Settings → Models supplies both the provider and the model id.
+- A model's **account binding** selects its API key. Empty means the provider's default account.
+  This is what keeps a confidential model on a ZDR key while another model uses a non-ZDR key.
+- If a request names a model that belongs to a different provider (for example a chat saved before
+  the default changed), Nexus uses the requested provider's default model instead of sending the
+  foreign id, which providers reject with `HTTP 400`.
+- A missing or `auto` provider is inferred from the selected model's catalog entry.
+- Model sync runs once per account. OpenRouter's `/models/user` endpoint reports only the models
+  that key can use, so newly discovered models are bound to the account that reported them.
+
+Existing conversations are repaired on their next turn, so no manual cleanup is needed.
 
 ## Provider retry policy
 

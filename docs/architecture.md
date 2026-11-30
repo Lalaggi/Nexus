@@ -36,7 +36,7 @@ Nexus is a single FastAPI process serving a React UI. This document describes th
 | `db.py` | SQLite persistence (aiosqlite), schema, migrations, encryption |
 | `crypto.py` | Fernet at-rest encryption for sensitive DB fields |
 | `agent.py` | Streaming tool-use loop: context building, tool calling, SSE emission, title generation |
-| `providers.py` | Model catalog routing + provider resolution, OpenAI-compatible streaming client, retry policy |
+| `providers.py` | Provider registry, named API-key accounts, model/account resolution, OpenAI-compatible streaming client |
 | `retry.py` | Retry/rate-limit handling: `RetryPolicy`, `parse_retry_after_ms`, `is_retryable`, `next_delay` |
 | `prompt.py` | System prompt |
 | `media.py` | Render images/PDF pages as native visual content |
@@ -77,11 +77,26 @@ React + TypeScript + Vite, packaged with Capacitor for Android.
 
 ## Database
 
-SQLite with WAL journal, foreign keys, and secure_delete. Tables: `chats`, `messages`, `message_versions`, `tasks`, `uploads`, `settings`, `user_notes`, `custom_models`, `model_catalog`. Sensitive columns are encrypted at rest. Migrations run on startup (duration_ms column, message_versions table, plaintext encryption, model_catalog table).
+SQLite with WAL journal, foreign keys, and secure_delete. Tables: `chats`, `messages`, `message_versions`, `tasks`, `uploads`, `settings`, `user_notes`, `custom_models`, `model_catalog`, `provider_accounts`, `integration_events`. Sensitive columns are encrypted at rest. Migrations run on startup (duration_ms column, message_versions table, plaintext encryption, model_catalog table, provider_accounts migration).
+
+### Providers and accounts
+
+`providers.py` owns a small declarative provider registry (`PROVIDERS`) instead of scattered
+`if provider == ...` checks. A provider has one or more **accounts**: named API keys with their
+own base URL, enabled/default state, and provider options. OpenRouter accounts can require ZDR,
+which is merged into that request's `provider` object. The model catalog stores an optional
+`account_id` per model; an empty binding uses the provider default, while a binding pins the model
+to that key. A missing or disabled bound account is a hard error rather than a silent fallback, so
+confidential traffic cannot drift to a non-ZDR key.
+
+Model sync runs once per account. For OpenRouter it prefers `/models/user` (the key-scoped list)
+and falls back to `/models` only when that endpoint is unavailable; discovered models are bound to
+the account that reported them. Provider-supplied metadata (context length, modalities, supported
+parameters) is stored as JSON and used for capability checks.
 
 ### Model catalog
 
-Nexus is model-agnostic. Instead of a hardcoded registry, available models live in the `model_catalog` table (`provider`, `model_id`, `name`, `enabled`, `is_default`, `source`). Nemotron 3.5 Super VL is seeded as **enabled + default** on NIM and **enabled** on OpenRouter so a fresh instance works out of the box. Users search the catalog, enable models they want, and pick one as default; only enabled models appear in the message composer dropdown. The catalog can be synced from both providers' OpenAI-compatible `/models` endpoints via `POST /api/models/catalog/sync`, or entries can be added manually.
+Nexus is model-agnostic. Available models live in the `model_catalog` table (`provider`, `model_id`, `name`, `enabled`, `is_default`, `source`, `account_id`, `metadata_json`, `context_length`). Nemotron 3.5 Super VL is seeded as **enabled + default** on NIM and **enabled** on OpenRouter so a fresh instance works out of the box. Users search the catalog, enable models they want, bind a model to an account when it should not use the provider default, and pick one as default; only enabled models appear in the message composer dropdown. The catalog can be synced from each account's OpenAI-compatible model list via `POST /api/models/catalog/sync`, or entries can be added manually.
 
 ## Versioning
 

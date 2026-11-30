@@ -23,20 +23,33 @@ import {
   User,
   X,
 } from 'lucide-react';
-import type { CatalogModel, CustomModel, ProviderInfo, SettingsSnapshot } from '../types';
+import type {
+  CatalogModel,
+  CustomModel,
+  OpenRouterProvider,
+  ProviderAccount,
+  ProviderInfo,
+  SettingsSnapshot,
+} from '../types';
 import {
   addCatalogModel,
   addCustomModel,
   createNote,
+  createProviderAccount,
   deleteCatalogModel,
   deleteCustomModel,
   deleteNote,
+  deleteProviderAccount,
   listCatalogModels,
   listCustomModels,
   listNotes,
+  listOpenRouterProviders,
+  setCatalogModelAccount,
   setCatalogModelDefault,
+  setProviderAccountDefault,
   syncCatalogModels,
   toggleCatalogModel,
+  updateProviderAccount,
   type Note,
 } from '../api';
 
@@ -44,8 +57,6 @@ export interface SettingsPatch {
   provider: 'auto' | 'nim' | 'openrouter';
   user_name: string;
   temperature: number;
-  nim_api_key?: string;
-  openrouter_api_key?: string;
   // Fine-grained PATs for public OpenSource repositories. Stored encrypted in
   // the settings table and injected into the sandbox as GITHUB_TOKEN /
   // GITLAB_TOKEN.
@@ -53,8 +64,11 @@ export interface SettingsPatch {
   gitlab_pat?: string;
   custom_instructions?: string;
   custom_model_id?: string;
-  clear_nim?: boolean;
-  clear_openrouter?: boolean;
+  // OpenRouter provider routing. Empty strings clear the corresponding list.
+  openrouter_provider_order?: string;
+  openrouter_provider_only?: string;
+  openrouter_provider_ignore?: string;
+  openrouter_allow_fallbacks?: boolean;
   clear_github?: boolean;
   clear_gitlab?: boolean;
   // Email (Zurchin).
@@ -90,6 +104,7 @@ export default function SettingsDialog({
   onSave,
   onTest,
   onTestEmail,
+  onRefreshSettings,
   onNotify,
   onSignOut,
 }: {
@@ -98,21 +113,24 @@ export default function SettingsDialog({
   searxngOk: boolean | null;
   onClose: () => void;
   onSave: (patch: SettingsPatch) => Promise<void>;
-  onTest: (provider: string) => Promise<TestResult>;
+  onTest: (provider: string, accountId?: string) => Promise<TestResult>;
   onTestEmail: () => Promise<TestResult>;
+  onRefreshSettings: () => Promise<SettingsSnapshot>;
   onNotify: (message: string) => void;
   onSignOut?: () => void;
 }) {
   const [provider, setProvider] = useState<'auto' | 'nim' | 'openrouter'>('auto');
   const [userName, setUserName] = useState('');
   const [temperature, setTemperature] = useState(0.6);
-  const [nimKey, setNimKey] = useState('');
-  const [openrouterKey, setOpenrouterKey] = useState('');
   const [customInstructions, setCustomInstructions] = useState('');
+  const [openrouterOrder, setOpenrouterOrder] = useState('');
+  const [openrouterOnly, setOpenrouterOnly] = useState('');
+  const [openrouterIgnore, setOpenrouterIgnore] = useState('');
+  const [openrouterAllowFallbacks, setOpenrouterAllowFallbacks] = useState(true);
+  const [openrouterProviders, setOpenrouterProviders] = useState<OpenRouterProvider[]>([]);
+  const [loadingOpenRouterProviders, setLoadingOpenRouterProviders] = useState(false);
   const [githubPat, setGithubPat] = useState('');
   const [gitlabPat, setGitlabPat] = useState('');
-  const [clearNim, setClearNim] = useState(false);
-  const [clearOpenrouter, setClearOpenrouter] = useState(false);
   const [clearGitHub, setClearGitHub] = useState(false);
   const [clearGitLab, setClearGitLab] = useState(false);
   const [emailKey, setEmailKey] = useState('');
@@ -227,12 +245,13 @@ export default function SettingsDialog({
     setTemperature(settings.temperature);
     setCustomInstructions(settings.custom_instructions);
     setCustomModelId(settings.custom_model_id);
-    setNimKey('');
-    setOpenrouterKey('');
+    setOpenrouterOrder(settings.openrouter_routing.order.join(', '));
+    setOpenrouterOnly(settings.openrouter_routing.only.join(', '));
+    setOpenrouterIgnore(settings.openrouter_routing.ignore.join(', '));
+    setOpenrouterAllowFallbacks(settings.openrouter_routing.allow_fallbacks);
+    setOpenrouterProviders([]);
     setGithubPat('');
     setGitlabPat('');
-    setClearNim(false);
-    setClearOpenrouter(false);
     setClearGitHub(false);
     setClearGitLab(false);
     setEmailKey('');
@@ -278,10 +297,16 @@ export default function SettingsDialog({
       const skipped = Object.entries(result.providers ?? {})
         .filter(([, value]) => !value.ok)
         .map(([id]) => (id === 'nim' ? 'NVIDIA NIM' : id === 'openrouter' ? 'OpenRouter' : id));
-      if (skipped.length) {
+      const failedAccounts = Object.entries(result.providers ?? {}).flatMap(([, value]) =>
+        Object.values(value.accounts ?? {})
+          .filter((account) => !account.ok)
+          .map((account) => `${account.label}: ${account.error}`)
+      );
+      if (skipped.length || failedAccounts.length) {
         onNotify(
           `Synced ${result.synced} models${result.removed ? `, removed ${result.removed}` : ''}. ` +
-            `Skipped ${skipped.join(' and ')}.`
+            (skipped.length ? `Skipped ${skipped.join(' and ')}. ` : '') +
+            (failedAccounts.length ? `Some keys failed: ${failedAccounts.join('; ')}` : '')
         );
       } else if (result.removed > 0) {
         onNotify(
@@ -315,6 +340,22 @@ export default function SettingsDialog({
     }
   };
 
+  const handleSetCatalogAccount = async (catalog_id: string, account_id: string) => {
+    const account = settings?.provider_accounts.find((item) => item.id === account_id);
+    setCatalogModels((prev) =>
+      prev.map((model) =>
+        model.id === catalog_id
+          ? { ...model, account_id, account_label: account?.label ?? '' }
+          : model
+      )
+    );
+    try {
+      await setCatalogModelAccount(catalog_id, account_id);
+    } catch (error) {
+      onNotify(error instanceof Error ? error.message : 'Could not bind model to account.');
+    }
+  };
+
   const handleAddCatalogModel = async () => {
     const provider = addModelProvider;
     const modelId = addModelId.trim();
@@ -332,6 +373,38 @@ export default function SettingsDialog({
     } finally {
       setAddingCatalogModel(false);
     }
+  };
+
+  const loadOpenRouterProviders = async () => {
+    setLoadingOpenRouterProviders(true);
+    try {
+      const result = await listOpenRouterProviders();
+      if (!result.ok) {
+        onNotify(result.error || 'Could not load OpenRouter providers.');
+        return;
+      }
+      setOpenrouterProviders(result.providers);
+      onNotify(`Loaded ${result.providers.length} OpenRouter providers.`);
+    } catch (error) {
+      onNotify(error instanceof Error ? error.message : 'Could not load OpenRouter providers.');
+    } finally {
+      setLoadingOpenRouterProviders(false);
+    }
+  };
+
+  const setProviderMode = (slug: string, mode: 'default' | 'allow' | 'block') => {
+    const allow = new Set(
+      openrouterOnly.split(',').map((item) => item.trim()).filter(Boolean)
+    );
+    const block = new Set(
+      openrouterIgnore.split(',').map((item) => item.trim()).filter(Boolean)
+    );
+    allow.delete(slug);
+    block.delete(slug);
+    if (mode === 'allow') allow.add(slug);
+    if (mode === 'block') block.add(slug);
+    setOpenrouterOnly([...allow].join(', '));
+    setOpenrouterIgnore([...block].join(', '));
   };
 
   useEffect(() => {
@@ -354,14 +427,14 @@ export default function SettingsDialog({
         provider,
         user_name: userName.trim() || settings.user_name,
         temperature,
-        nim_api_key: nimKey.trim() || undefined,
-        openrouter_api_key: openrouterKey.trim() || undefined,
         github_pat: githubPat.trim() || undefined,
         gitlab_pat: gitlabPat.trim() || undefined,
         custom_instructions: customInstructions.trim() || undefined,
         custom_model_id: customModelId.trim() || undefined,
-        clear_nim: clearNim,
-        clear_openrouter: clearOpenrouter,
+        openrouter_provider_order: openrouterOrder.trim(),
+        openrouter_provider_only: openrouterOnly.trim(),
+        openrouter_provider_ignore: openrouterIgnore.trim(),
+        openrouter_allow_fallbacks: openrouterAllowFallbacks,
         clear_github: clearGitHub,
         clear_gitlab: clearGitLab,
         email_api_key: emailKey.trim() || undefined,
@@ -370,12 +443,8 @@ export default function SettingsDialog({
         email_signature: emailSignature.trim() || undefined,
         clear_email: clearEmail,
       });
-      setNimKey('');
-      setOpenrouterKey('');
       setGithubPat('');
       setGitlabPat('');
-      setClearNim(false);
-      setClearOpenrouter(false);
       setClearGitHub(false);
       setClearGitLab(false);
       setEmailKey('');
@@ -511,19 +580,24 @@ export default function SettingsDialog({
                 <div className="settings-card-body">
                   <ProviderPanel
                     settings={settings}
-                    provider={provider}
-                    setProvider={setProvider}
-                    nimKey={nimKey}
-                    setNimKey={setNimKey}
-                    openrouterKey={openrouterKey}
-                    setOpenrouterKey={setOpenrouterKey}
-                    clearNim={clearNim}
-                    setClearNim={setClearNim}
-                    clearOpenrouter={clearOpenrouter}
-                    setClearOpenrouter={setClearOpenrouter}
+                    onRefreshSettings={onRefreshSettings}
+                    onNotify={onNotify}
+                    onTest={onTest}
                     runTest={runTest}
                     testing={testing}
                     test={test}
+                    openrouterOrder={openrouterOrder}
+                    setOpenrouterOrder={setOpenrouterOrder}
+                    openrouterOnly={openrouterOnly}
+                    setOpenrouterOnly={setOpenrouterOnly}
+                    openrouterIgnore={openrouterIgnore}
+                    setOpenrouterIgnore={setOpenrouterIgnore}
+                    openrouterAllowFallbacks={openrouterAllowFallbacks}
+                    setOpenrouterAllowFallbacks={setOpenrouterAllowFallbacks}
+                    openrouterProviders={openrouterProviders}
+                    loadingOpenRouterProviders={loadingOpenRouterProviders}
+                    loadOpenRouterProviders={loadOpenRouterProviders}
+                    setProviderMode={setProviderMode}
                   />
                   <ModelCatalogPanel
                     settings={settings}
@@ -535,6 +609,7 @@ export default function SettingsDialog({
                     handleSyncCatalog={handleSyncCatalog}
                     handleToggleCatalog={handleToggleCatalog}
                     handleSetDefaultCatalog={handleSetDefaultCatalog}
+                    handleSetCatalogAccount={handleSetCatalogAccount}
                     handleAddCatalogModel={handleAddCatalogModel}
                     addModelProvider={addModelProvider}
                     setAddModelProvider={setAddModelProvider}
@@ -725,19 +800,24 @@ export default function SettingsDialog({
                     <>
                       <ProviderPanel
                       settings={settings}
-                      provider={provider}
-                      setProvider={setProvider}
-                      nimKey={nimKey}
-                      setNimKey={setNimKey}
-                      openrouterKey={openrouterKey}
-                      setOpenrouterKey={setOpenrouterKey}
-                      clearNim={clearNim}
-                      setClearNim={setClearNim}
-                      clearOpenrouter={clearOpenrouter}
-                      setClearOpenrouter={setClearOpenrouter}
+                      onRefreshSettings={onRefreshSettings}
+                      onNotify={onNotify}
+                      onTest={onTest}
                       runTest={runTest}
                       testing={testing}
                       test={test}
+                      openrouterOrder={openrouterOrder}
+                      setOpenrouterOrder={setOpenrouterOrder}
+                      openrouterOnly={openrouterOnly}
+                      setOpenrouterOnly={setOpenrouterOnly}
+                      openrouterIgnore={openrouterIgnore}
+                      setOpenrouterIgnore={setOpenrouterIgnore}
+                      openrouterAllowFallbacks={openrouterAllowFallbacks}
+                      setOpenrouterAllowFallbacks={setOpenrouterAllowFallbacks}
+                      openrouterProviders={openrouterProviders}
+                      loadingOpenRouterProviders={loadingOpenRouterProviders}
+                      loadOpenRouterProviders={loadOpenRouterProviders}
+                      setProviderMode={setProviderMode}
                     />
                     <ModelCatalogPanel
                       settings={settings}
@@ -749,6 +829,7 @@ export default function SettingsDialog({
                       handleSyncCatalog={handleSyncCatalog}
                       handleToggleCatalog={handleToggleCatalog}
                       handleSetDefaultCatalog={handleSetDefaultCatalog}
+                      handleSetCatalogAccount={handleSetCatalogAccount}
                       handleAddCatalogModel={handleAddCatalogModel}
                       addModelProvider={addModelProvider}
                       setAddModelProvider={setAddModelProvider}
@@ -1068,129 +1149,626 @@ function IntegrationsPanel({
   );
 }
 
+function ProviderAccounts({
+  provider,
+  accounts,
+  settings,
+  onRefreshSettings,
+  onNotify,
+  onTest,
+}: {
+  provider: ProviderInfo;
+  accounts: ProviderAccount[];
+  settings: SettingsSnapshot;
+  onRefreshSettings: () => Promise<SettingsSnapshot>;
+  onNotify: (message: string) => void;
+  onTest: (provider: string, accountId?: string) => Promise<TestResult>;
+}) {
+  const [adding, setAdding] = useState(false);
+  const [label, setLabel] = useState('');
+  const [apiKey, setApiKey] = useState('');
+  const [baseUrl, setBaseUrl] = useState('');
+  const [zdr, setZdr] = useState(false);
+  const [makeDefault, setMakeDefault] = useState(accounts.length === 0);
+  const [busy, setBusy] = useState('');
+  const [testingId, setTestingId] = useState('');
+  const [results, setResults] = useState<Record<string, TestResult>>({});
+  const [editingId, setEditingId] = useState('');
+  const [editLabel, setEditLabel] = useState('');
+  const [editKey, setEditKey] = useState('');
+  const [editBase, setEditBase] = useState('');
+  const [editZdr, setEditZdr] = useState(false);
+  const [deletingId, setDeletingId] = useState('');
+
+  const refresh = async (message: string) => {
+    await onRefreshSettings();
+    onNotify(message);
+  };
+
+  const addAccount = async () => {
+    if (!apiKey.trim()) return;
+    setBusy('add');
+    try {
+      await createProviderAccount(provider.id, {
+        label: label.trim() || undefined,
+        api_key: apiKey.trim(),
+        base_url: baseUrl.trim() || undefined,
+        zdr: provider.id === 'openrouter' ? zdr : undefined,
+        is_default: makeDefault,
+      });
+      setLabel('');
+      setApiKey('');
+      setBaseUrl('');
+      setZdr(false);
+      setMakeDefault(false);
+      setAdding(false);
+      await refresh(`Added ${provider.label} key.`);
+    } catch (error) {
+      onNotify(error instanceof Error ? error.message : 'Could not add provider key.');
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const patchAccount = async (
+    id: string,
+    body: Parameters<typeof updateProviderAccount>[1],
+    message: string
+  ) => {
+    setBusy(id);
+    try {
+      await updateProviderAccount(id, body);
+      await refresh(message);
+    } catch (error) {
+      onNotify(error instanceof Error ? error.message : 'Could not update provider key.');
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const removeAccount = async (id: string) => {
+    setBusy(id);
+    try {
+      await deleteProviderAccount(id);
+      setDeletingId('');
+      await refresh(`Removed ${provider.label} key.`);
+    } catch (error) {
+      onNotify(error instanceof Error ? error.message : 'Could not remove provider key.');
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const makeAccountDefault = async (id: string) => {
+    setBusy(id);
+    try {
+      await setProviderAccountDefault(id);
+      await refresh(`Default ${provider.label} key updated.`);
+    } catch (error) {
+      onNotify(error instanceof Error ? error.message : 'Could not set default key.');
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const testAccount = async (id: string) => {
+    setTestingId(id);
+    try {
+      const result = await onTest(provider.id, id);
+      setResults((prev) => ({ ...prev, [id]: result }));
+    } catch (error) {
+      setResults((prev) => ({ ...prev, [id]: { ok: false, error: String(error) } }));
+    } finally {
+      setTestingId('');
+    }
+  };
+
+  const beginEdit = (account: ProviderAccount) => {
+    setEditingId(account.id);
+    setEditLabel(account.label);
+    setEditKey('');
+    setEditBase(account.base_url);
+    setEditZdr(account.zdr === true);
+    setDeletingId('');
+  };
+
+  const saveEdit = async (account: ProviderAccount) => {
+    const body: Parameters<typeof updateProviderAccount>[1] = {
+      label: editLabel.trim() || account.label,
+      base_url: editBase.trim(),
+      zdr: provider.id === 'openrouter' ? editZdr : undefined,
+    };
+    if (editKey.trim()) body.api_key = editKey.trim();
+    await patchAccount(account.id, body, `Updated ${account.label}.`);
+    setEditingId('');
+    setEditKey('');
+  };
+
+  const docs = settings.providers.find((item) => item.id === provider.id)?.docs;
+  const isOpenRouter = provider.id === 'openrouter';
+
+  return (
+    <div className="provider-account-group">
+      <div className="provider-account-head">
+        <strong>{provider.label}</strong>
+        <span className="field-foot">
+          {accounts.length} {accounts.length === 1 ? 'key' : 'keys'}
+        </span>
+        {docs && (
+          <a href={docs} target="_blank" rel="noreferrer">
+            Get a key <ExternalLink size={11} />
+          </a>
+        )}
+      </div>
+
+      {accounts.length === 0 && (
+        <p className="section-note">No API key yet. Add one to use this provider.</p>
+      )}
+
+      <div className="custom-model-list">
+        {accounts.map((account) => {
+          const result = results[account.id];
+          const editing = editingId === account.id;
+          return (
+            <div className="provider-account" key={account.id}>
+              <div className="provider-account-row">
+                <div className="provider-account-main">
+                  <span className="provider-account-label">
+                    {account.label}
+                    {account.source === 'legacy' && <em> · from environment</em>}
+                  </span>
+                  <span className="provider-account-hint">{account.key_hint || 'saved'}</span>
+                  <div className="provider-account-badges">
+                    {account.is_default && <span className="account-badge default">Default</span>}
+                    {account.zdr && <span className="account-badge zdr">ZDR required</span>}
+                    {!account.enabled && <span className="account-badge off">Disabled</span>}
+                    {account.model_count > 0 && (
+                      <span className="account-badge">
+                        {account.model_count} {account.model_count === 1 ? 'model' : 'models'}
+                      </span>
+                    )}
+                    {account.base_url && (
+                      <span className="account-badge" title={account.base_url}>
+                        custom URL
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div className="provider-account-actions">
+                  <button
+                    type="button"
+                    className="btn-tonal small"
+                    onClick={() => void testAccount(account.id)}
+                    disabled={testingId === account.id}
+                  >
+                    {testingId === account.id ? (
+                      <Loader2 size={13} className="spin" />
+                    ) : (
+                      <Check size={13} />
+                    )}
+                    Test
+                  </button>
+                  {!account.is_default && account.enabled && (
+                    <button
+                      type="button"
+                      className="btn-tonal small"
+                      onClick={() => void makeAccountDefault(account.id)}
+                      disabled={busy === account.id}
+                    >
+                      <Star size={13} />
+                      Make default
+                    </button>
+                  )}
+                  {account.source === 'stored' && (
+                    <>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        title={account.enabled ? 'Disable' : 'Enable'}
+                        aria-label={account.enabled ? 'Disable key' : 'Enable key'}
+                        onClick={() =>
+                          void patchAccount(
+                            account.id,
+                            { enabled: !account.enabled },
+                            `${account.label} ${account.enabled ? 'disabled' : 'enabled'}.`
+                          )
+                        }
+                        disabled={busy === account.id}
+                      >
+                        {account.enabled ? <ShieldAlert size={14} /> : <ShieldCheck size={14} />}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-tonal small"
+                        onClick={() => (editing ? setEditingId('') : beginEdit(account))}
+                      >
+                        {editing ? 'Cancel' : 'Edit'}
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn danger"
+                        title="Remove key"
+                        aria-label={`Remove ${account.label}`}
+                        onClick={() => setDeletingId(deletingId === account.id ? '' : account.id)}
+                        disabled={busy === account.id}
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {result && (
+                <span className={`test-result ${result.ok ? 'ok' : 'bad'}`}>
+                  {result.ok ? <Check size={13} /> : <ShieldAlert size={13} />}
+                  {result.ok ? result.detail : result.error}
+                </span>
+              )}
+
+              {deletingId === account.id && (
+                <div className="provider-account-confirm">
+                  <span>Remove this key? Models bound to it stop working until you bind them elsewhere.</span>
+                  <button
+                    type="button"
+                    className="btn-tonal danger"
+                    onClick={() => void removeAccount(account.id)}
+                    disabled={busy === account.id}
+                  >
+                    {busy === account.id ? <Loader2 size={13} className="spin" /> : <Trash2 size={13} />}
+                    Remove
+                  </button>
+                  <button type="button" className="btn-tonal" onClick={() => setDeletingId('')}>
+                    Cancel
+                  </button>
+                </div>
+              )}
+
+              {editing && (
+                <div className="provider-account-edit">
+                  <label className="field">
+                    <span className="field-label">Label</span>
+                    <input value={editLabel} onChange={(event) => setEditLabel(event.target.value)} />
+                  </label>
+                  <label className="field">
+                    <span className="field-label">Replace API key</span>
+                    <input
+                      type="password"
+                      value={editKey}
+                      onChange={(event) => setEditKey(event.target.value)}
+                      placeholder="Leave blank to keep the current key"
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+                  </label>
+                  <label className="field">
+                    <span className="field-label">Base URL (optional)</span>
+                    <input
+                      value={editBase}
+                      onChange={(event) => setEditBase(event.target.value)}
+                      placeholder="Provider default"
+                      spellCheck={false}
+                    />
+                  </label>
+                  {isOpenRouter && (
+                    <label className="routing-toggle">
+                      <span className="catalog-toggle">
+                        <input
+                          type="checkbox"
+                          checked={editZdr}
+                          onChange={(event) => setEditZdr(event.target.checked)}
+                        />
+                        <span className="catalog-toggle-thumb" />
+                      </span>
+                      <span>Require zero data retention for requests on this key</span>
+                    </label>
+                  )}
+                  <div className="test-row">
+                    <button
+                      type="button"
+                      className="btn-tonal"
+                      onClick={() => void saveEdit(account)}
+                      disabled={busy === account.id}
+                    >
+                      {busy === account.id ? <Loader2 size={13} className="spin" /> : <Check size={13} />}
+                      Save
+                    </button>
+                    <button type="button" className="btn-tonal" onClick={() => setEditingId('')}>
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {!adding ? (
+        <button type="button" className="btn-tonal" onClick={() => setAdding(true)}>
+          <Plus size={15} />
+          Add {provider.label} key
+        </button>
+      ) : (
+        <div className="provider-account-add">
+          <div className="two-col">
+            <label className="field">
+              <span className="field-label">Label</span>
+              <input
+                value={label}
+                onChange={(event) => setLabel(event.target.value)}
+                placeholder={provider.short_label}
+                maxLength={60}
+              />
+            </label>
+            <label className="field">
+              <span className="field-label">API key</span>
+              <input
+                type="password"
+                value={apiKey}
+                onChange={(event) => setApiKey(event.target.value)}
+                placeholder={provider.id === 'openrouter' ? 'sk-or-…' : 'nvapi-…'}
+                autoComplete="off"
+                spellCheck={false}
+              />
+            </label>
+          </div>
+          <label className="field">
+            <span className="field-label">Base URL (optional)</span>
+            <input
+              value={baseUrl}
+              onChange={(event) => setBaseUrl(event.target.value)}
+              placeholder="Provider default"
+              spellCheck={false}
+            />
+          </label>
+          <div className="provider-account-flags">
+            {isOpenRouter && (
+              <label className="routing-toggle">
+                <span className="catalog-toggle">
+                  <input
+                    type="checkbox"
+                    checked={zdr}
+                    onChange={(event) => setZdr(event.target.checked)}
+                  />
+                  <span className="catalog-toggle-thumb" />
+                </span>
+                <span>Require ZDR for requests on this key</span>
+              </label>
+            )}
+            <label className="routing-toggle">
+              <span className="catalog-toggle">
+                <input
+                  type="checkbox"
+                  checked={makeDefault}
+                  onChange={(event) => setMakeDefault(event.target.checked)}
+                />
+                <span className="catalog-toggle-thumb" />
+              </span>
+              <span>Make this the provider default</span>
+            </label>
+          </div>
+          <div className="test-row">
+            <button
+              type="button"
+              className="btn-tonal"
+              onClick={() => void addAccount()}
+              disabled={busy === 'add' || !apiKey.trim()}
+            >
+              {busy === 'add' ? <Loader2 size={15} className="spin" /> : <Plus size={15} />}
+              Add key
+            </button>
+            <button type="button" className="btn-tonal" onClick={() => setAdding(false)}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ProviderPanel({
   settings,
-  provider,
-  setProvider,
-  nimKey,
-  setNimKey,
-  openrouterKey,
-  setOpenrouterKey,
-  clearNim,
-  setClearNim,
-  clearOpenrouter,
-  setClearOpenrouter,
+  onRefreshSettings,
+  onNotify,
+  onTest,
   runTest,
   testing,
   test,
+  openrouterOrder,
+  setOpenrouterOrder,
+  openrouterOnly,
+  setOpenrouterOnly,
+  openrouterIgnore,
+  setOpenrouterIgnore,
+  openrouterAllowFallbacks,
+  setOpenrouterAllowFallbacks,
+  openrouterProviders,
+  loadingOpenRouterProviders,
+  loadOpenRouterProviders,
+  setProviderMode,
 }: {
   settings: SettingsSnapshot;
-  provider: 'auto' | 'nim' | 'openrouter';
-  setProvider: (value: 'auto' | 'nim' | 'openrouter') => void;
-  nimKey: string;
-  setNimKey: (value: string) => void;
-  openrouterKey: string;
-  setOpenrouterKey: (value: string) => void;
-  clearNim: boolean;
-  setClearNim: (value: boolean) => void;
-  clearOpenrouter: boolean;
-  setClearOpenrouter: (value: boolean) => void;
+  onRefreshSettings: () => Promise<SettingsSnapshot>;
+  onNotify: (message: string) => void;
+  onTest: (provider: string, accountId?: string) => Promise<TestResult>;
   runTest: () => void;
   testing: boolean;
   test: TestResult | null;
+  openrouterOrder: string;
+  setOpenrouterOrder: (value: string) => void;
+  openrouterOnly: string;
+  setOpenrouterOnly: (value: string) => void;
+  openrouterIgnore: string;
+  setOpenrouterIgnore: (value: string) => void;
+  openrouterAllowFallbacks: boolean;
+  setOpenrouterAllowFallbacks: (value: boolean) => void;
+  openrouterProviders: OpenRouterProvider[];
+  loadingOpenRouterProviders: boolean;
+  loadOpenRouterProviders: () => void;
+  setProviderMode: (slug: string, mode: 'default' | 'allow' | 'block') => void;
 }) {
+  const allowSet = new Set(
+    openrouterOnly.split(',').map((item) => item.trim()).filter(Boolean)
+  );
+  const blockSet = new Set(
+    openrouterIgnore.split(',').map((item) => item.trim()).filter(Boolean)
+  );
+  const providerMode = (slug: string): 'default' | 'allow' | 'block' => {
+    if (allowSet.has(slug)) return 'allow';
+    if (blockSet.has(slug)) return 'block';
+    return 'default';
+  };
   return (
     <section className="settings-section provider-section">
       <div className="section-title">
         <KeyRound size={17} />
         <h3>Model provider</h3>
       </div>
-      <div className="key-grid">
-        <label className="field">
-          <span className="field-label">
-            NVIDIA NIM API key
-            {settings.keys.nim.set && !clearNim && <em>saved {settings.keys.nim.hint}</em>}
-          </span>
-          <input
-            type="password"
-            value={nimKey}
-            onChange={(event) => {
-              setNimKey(event.target.value);
-              if (event.target.value) setClearNim(false);
-            }}
-            placeholder={settings.keys.nim.set ? 'Paste a new key to replace' : 'nvapi-…'}
-            autoComplete="off"
-            spellCheck={false}
+      <p className="section-note">
+        Each provider can hold several named API keys. Models are bound to a specific key in the
+        catalog below, so a confidential ZDR key and a separate non-ZDR key never get mixed up.
+      </p>
+      <div className="account-providers">
+        {settings.providers.map((item) => (
+          <ProviderAccounts
+            key={item.id}
+            provider={item}
+            accounts={item.accounts}
+            settings={settings}
+            onRefreshSettings={onRefreshSettings}
+            onNotify={onNotify}
+            onTest={onTest}
           />
-          <span className="field-foot">
-            <a
-              href={settings.providers.find((p) => p.id === 'nim')?.docs}
-              target="_blank"
-              rel="noreferrer"
-            >
-              Get a free NIM key <ExternalLink size={11} />
-            </a>
-            {settings.keys.nim.set && (
-              <button
-                type="button"
-                className={clearNim ? 'danger' : ''}
-                onClick={() => setClearNim(!clearNim)}
-              >
-                {clearNim ? 'Will be removed' : 'Remove'}
-              </button>
-            )}
-          </span>
-        </label>
-
-        <label className="field">
-          <span className="field-label">
-            OpenRouter API key
-            {settings.keys.openrouter.set && !clearOpenrouter && (
-              <em>saved {settings.keys.openrouter.hint}</em>
-            )}
-          </span>
-          <input
-            type="password"
-            value={openrouterKey}
-            onChange={(event) => {
-              setOpenrouterKey(event.target.value);
-              if (event.target.value) setClearOpenrouter(false);
-            }}
-            placeholder={settings.keys.openrouter.set ? 'Paste a new key to replace' : 'sk-or-…'}
-            autoComplete="off"
-            spellCheck={false}
-          />
-          <span className="field-foot">
-            <a
-              href={settings.providers.find((p) => p.id === 'openrouter')?.docs}
-              target="_blank"
-              rel="noreferrer"
-            >
-              Get an OpenRouter key <ExternalLink size={11} />
-            </a>
-            {settings.keys.openrouter.set && (
-              <button
-                type="button"
-                className={clearOpenrouter ? 'danger' : ''}
-                onClick={() => setClearOpenrouter(!clearOpenrouter)}
-              >
-                {clearOpenrouter ? 'Will be removed' : 'Remove'}
-              </button>
-            )}
-          </span>
-        </label>
+        ))}
       </div>
 
       <div className="test-row">
         <button type="button" className="btn-tonal" onClick={runTest} disabled={testing}>
           {testing ? <Loader2 size={15} className="spin" /> : <KeyRound size={15} />}
-          Test connection
+          Test preferred provider
         </button>
         {test && (
           <span className={`test-result ${test.ok ? 'ok' : 'bad'}`}>
             {test.ok ? <Check size={14} /> : <ShieldAlert size={14} />}
             {test.ok ? test.detail : test.error}
           </span>
+        )}
+      </div>
+
+      <div className="provider-routing">
+        <div className="section-title">
+          <ShieldCheck size={16} />
+          <h3>OpenRouter provider routing</h3>
+        </div>
+        <p className="section-note">
+          OpenRouter routes each request to an upstream provider. Prefer or block providers here.
+          Leave both lists empty to let OpenRouter choose automatically. The allowlist and
+          blocklist are mutually exclusive.
+        </p>
+        <div className="routing-fields">
+          <label className="field">
+            <span className="field-label">Allow only these providers</span>
+            <input
+              type="text"
+              value={openrouterOnly}
+              onChange={(event) => {
+                const value = event.target.value;
+                setOpenrouterOnly(value);
+                if (value.trim()) setOpenrouterIgnore('');
+              }}
+              placeholder="anthropic, openai, google-ai-studio"
+              spellCheck={false}
+            />
+            <span className="field-foot">
+              Comma-separated provider slugs. Setting this clears the blocklist.
+            </span>
+          </label>
+          <label className="field">
+            <span className="field-label">Block these providers</span>
+            <input
+              type="text"
+              value={openrouterIgnore}
+              onChange={(event) => {
+                const value = event.target.value;
+                setOpenrouterIgnore(value);
+                if (value.trim()) setOpenrouterOnly('');
+              }}
+              placeholder="deepinfra, together"
+              spellCheck={false}
+            />
+            <span className="field-foot">
+              Comma-separated provider slugs. Setting this clears the allowlist.
+            </span>
+          </label>
+          <label className="field">
+            <span className="field-label">Preferred order</span>
+            <input
+              type="text"
+              value={openrouterOrder}
+              onChange={(event) => setOpenrouterOrder(event.target.value)}
+              placeholder="anthropic, openai"
+              spellCheck={false}
+            />
+            <span className="field-foot">
+              Optional. OpenRouter tries these providers first, in order.
+            </span>
+          </label>
+        </div>
+        <label className="routing-toggle">
+          <span className="catalog-toggle">
+            <input
+              type="checkbox"
+              checked={openrouterAllowFallbacks}
+              onChange={(event) => setOpenrouterAllowFallbacks(event.target.checked)}
+            />
+            <span className="catalog-toggle-thumb" />
+          </span>
+          <span>Allow fallbacks to other providers when preferred ones are unavailable</span>
+        </label>
+        <div className="routing-actions">
+          <button
+            type="button"
+            className="btn-tonal"
+            onClick={loadOpenRouterProviders}
+            disabled={loadingOpenRouterProviders}
+          >
+            {loadingOpenRouterProviders ? (
+              <Loader2 size={15} className="spin" />
+            ) : (
+              <RefreshCw size={15} />
+            )}
+            Load provider list
+          </button>
+          {openrouterProviders.length > 0 && (
+            <span className="field-foot">{openrouterProviders.length} providers loaded</span>
+          )}
+        </div>
+        {openrouterProviders.length > 0 && (
+          <div className="routing-provider-list">
+            {openrouterProviders.map((item) => (
+              <div className="routing-provider-row" key={item.slug}>
+                <div>
+                  <strong>{item.name}</strong>
+                  <code>{item.slug}</code>
+                </div>
+                <select
+                  value={providerMode(item.slug)}
+                  onChange={(event) =>
+                    setProviderMode(
+                      item.slug,
+                      event.target.value as 'default' | 'allow' | 'block'
+                    )
+                  }
+                >
+                  <option value="default">Default</option>
+                  <option value="allow">Allow</option>
+                  <option value="block">Block</option>
+                </select>
+              </div>
+            ))}
+          </div>
         )}
       </div>
     </section>
@@ -1207,6 +1785,7 @@ function ModelCatalogPanel({
   handleSyncCatalog,
   handleToggleCatalog,
   handleSetDefaultCatalog,
+  handleSetCatalogAccount,
   handleAddCatalogModel,
   addModelProvider,
   setAddModelProvider,
@@ -1225,6 +1804,7 @@ function ModelCatalogPanel({
   handleSyncCatalog: () => void;
   handleToggleCatalog: (catalog_id: string, enabled: boolean) => void;
   handleSetDefaultCatalog: (catalog_id: string) => void;
+  handleSetCatalogAccount: (catalog_id: string, account_id: string) => void;
   handleAddCatalogModel: () => void;
   addModelProvider: 'nim' | 'openrouter';
   setAddModelProvider: React.Dispatch<React.SetStateAction<'nim' | 'openrouter'>>;
@@ -1243,6 +1823,13 @@ function ModelCatalogPanel({
   const q = catalogSearch.trim().toLowerCase();
 
   const providerName = (id: string) => providerById.get(id)?.label ?? id;
+  const accountsByProvider = new Map<string, ProviderAccount[]>();
+  for (const account of settings?.provider_accounts ?? []) {
+    accountsByProvider.set(account.provider, [
+      ...(accountsByProvider.get(account.provider) ?? []),
+      account,
+    ]);
+  }
 
   const defaultModel = catalogModels.find((m) => m.is_default);
   const enabledModels = catalogModels.filter((m) => m.enabled && !m.is_default);
@@ -1349,6 +1936,29 @@ function ModelCatalogPanel({
                     <span className="catalog-toggle-thumb" />
                   </label>
                   <span className="catalog-card-provider">{provider}</span>
+                  {model.account_missing && (
+                    <span className="account-badge off">Missing key</span>
+                  )}
+                  {accountsByProvider.get(model.provider)?.length ? (
+                    <select
+                      className="catalog-account-select"
+                      value={model.account_id}
+                      onChange={(event) =>
+                        handleSetCatalogAccount(model.id, event.target.value)
+                      }
+                      title="API key used for this model"
+                    >
+                      <option value="">Default key</option>
+                      {model.account_missing && (
+                        <option value={model.account_id}>Missing key — rebind</option>
+                      )}
+                      {(accountsByProvider.get(model.provider) ?? []).map((account) => (
+                        <option key={account.id} value={account.id}>
+                          {account.label}
+                        </option>
+                      ))}
+                    </select>
+                  ) : null}
                 </div>
               </div>
             );

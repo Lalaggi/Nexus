@@ -399,7 +399,7 @@ async def run_turn(
             # synthetic prompt asks the model to pick up from there without a
             # visible user bubble in the transcript.
             messages.append({"role": "user", "content": CONTINUE_MANUALLY})
-        tools = schemas()
+        tools = schemas() if resolved.supports_tools else []
         client = StreamClient(resolved.provider, resolved.key)
         ctx = ToolContext(
             chat_id=chat_id,
@@ -424,6 +424,8 @@ async def run_turn(
                 "message_id": assistant_message_id,
                 "provider": resolved.provider.id,
                 "provider_label": resolved.provider.label,
+                "account": resolved.account_label,
+                "account_id": resolved.account_id,
                 "model": resolved.name,
                 "model_id": resolved.model_id,
                 "version_id": active_version_id,
@@ -690,6 +692,7 @@ async def run_turn(
                 "message": error_message,
                 "code": exc.code,
                 "provider": exc.provider or (resolved.provider.id if resolved else ""),
+                "account": exc.account,
             }
         )
     except asyncio.CancelledError:

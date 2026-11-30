@@ -138,12 +138,43 @@ CREATE TABLE IF NOT EXISTS model_catalog (
     enabled INTEGER NOT NULL DEFAULT 0,
     is_default INTEGER NOT NULL DEFAULT 0,
     source TEXT NOT NULL DEFAULT 'discovered',
+    -- Which provider account (API key/connection) this model is bound to.
+    -- Empty means "use the provider's default account".
+    account_id TEXT NOT NULL DEFAULT '',
+    -- Provider-reported metadata (context length, modalities, supported
+    -- parameters, pricing, ...). Kept as JSON so provider additions do not
+    -- require a schema change.
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    context_length INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE(provider, model_id)
 );
 CREATE INDEX IF NOT EXISTS idx_model_catalog_provider ON model_catalog(provider);
 CREATE INDEX IF NOT EXISTS idx_model_catalog_enabled ON model_catalog(enabled);
+-- idx_model_catalog_account is created by _migrate_schema after the account_id
+-- column is added to older databases.
+
+-- A provider can have several independent API keys ("accounts"): for example
+-- one confidential OpenRouter workspace with ZDR enforced and another, non-ZDR
+-- account used only for models that reject ZDR. Each model may be bound to a
+-- specific account so narration never silently crosses a privacy boundary.
+CREATE TABLE IF NOT EXISTS provider_accounts (
+    id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    label TEXT NOT NULL,
+    api_key TEXT NOT NULL DEFAULT '',
+    base_url TEXT NOT NULL DEFAULT '',
+    -- Provider-specific options (OpenRouter routing, ZDR, headers, ...).
+    options_json TEXT NOT NULL DEFAULT '{}',
+    is_default INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(provider, label)
+);
+-- idx_provider_accounts indexes are created by _migrate_schema after columns
+-- are present on older databases.
 
 CREATE TABLE IF NOT EXISTS integration_events (
     id TEXT PRIMARY KEY,
@@ -203,7 +234,26 @@ class Database:
         conn = await aiosqlite.connect(self.path)
         conn.row_factory = aiosqlite.Row
         await conn.executescript(SCHEMA)
-        # Small forward-only migrations for databases created by older versions.
+        # Forward-only migrations for databases created by older versions.
+        # Column-dependent indexes must be created here, not in SCHEMA: the
+        # table may already exist without the new column.
+        await self._migrate_schema(conn)
+        await conn.commit()
+        self._conn = conn
+        await self._migrate_message_versions()
+        await self._migrate_message_provenance()
+        await self._encrypt_plaintext()
+        await self._migrate_provider_accounts()
+        await self._seed_model_catalog()
+
+    async def _migrate_schema(self, conn: aiosqlite.Connection) -> None:
+        """Bring an older database up to the current column layout.
+
+        ``CREATE TABLE IF NOT EXISTS`` in :data:`SCHEMA` does not add columns to
+        an existing table. Every field added after the first release is listed
+        here; indexes that reference those fields are created only after the
+        columns exist.
+        """
         await self._ensure_columns(
             conn,
             "messages",
@@ -232,12 +282,39 @@ class Database:
                 "truncated": "INTEGER NOT NULL DEFAULT 0",
             },
         )
-        await conn.commit()
-        self._conn = conn
-        await self._migrate_message_versions()
-        await self._migrate_message_provenance()
-        await self._encrypt_plaintext()
-        await self._seed_model_catalog()
+        await self._ensure_columns(
+            conn,
+            "model_catalog",
+            {
+                "account_id": "TEXT NOT NULL DEFAULT ''",
+                "metadata_json": "TEXT NOT NULL DEFAULT '{}'",
+                "context_length": "INTEGER NOT NULL DEFAULT 0",
+            },
+        )
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_model_catalog_account ON model_catalog(account_id)"
+        )
+        # provider_accounts was introduced with the multi-key feature. The
+        # table is created by SCHEMA, but a development build may predate some
+        # of its columns; add them before creating its indexes.
+        await self._ensure_columns(
+            conn,
+            "provider_accounts",
+            {
+                "base_url": "TEXT NOT NULL DEFAULT ''",
+                "options_json": "TEXT NOT NULL DEFAULT '{}'",
+                "is_default": "INTEGER NOT NULL DEFAULT 0",
+                "enabled": "INTEGER NOT NULL DEFAULT 1",
+            },
+        )
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_provider_accounts_provider "
+            "ON provider_accounts(provider)"
+        )
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_provider_accounts_default "
+            "ON provider_accounts(provider, is_default)"
+        )
 
     @staticmethod
     async def _ensure_columns(
@@ -333,6 +410,63 @@ class Database:
         )
         await self.conn.commit()
 
+    async def _migrate_provider_accounts(self) -> None:
+        """Move the old single-key settings into the account table.
+
+        Older installs stored one ``nim_api_key``/``openrouter_api_key`` setting
+        per provider. The account table is now the source of truth, so each
+        provider's existing key becomes its first, default account. The legacy
+        setting is removed after copying so deleting all accounts cannot
+        silently resurrect an old key. Environment keys are left as a fallback
+        and are not copied, so they stay visible as read-only accounts until a
+        stored account exists.
+        """
+        from .config import CONFIG
+
+        legacy = (
+            ("nim", "nim_api_key", "NVIDIA NIM", CONFIG.nim_base_url),
+            (
+                "openrouter",
+                "openrouter_api_key",
+                "OpenRouter",
+                CONFIG.openrouter_base_url,
+            ),
+        )
+        for provider, setting_key, label, base_url in legacy:
+            count = await self._fetchone(
+                "SELECT COUNT(*) AS n FROM provider_accounts WHERE provider = ?",
+                (provider,),
+            )
+            if count and count["n"] > 0:
+                continue
+            stored = await self.get_setting(setting_key, "")
+            key = (stored or "").strip()
+            if not key:
+                continue
+            stamp = now()
+            await self.conn.execute(
+                """INSERT INTO provider_accounts
+                   (id, provider, label, api_key, base_url, options_json,
+                    is_default, enabled, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    new_id("pa"),
+                    provider,
+                    label,
+                    self._encrypt(key),
+                    (base_url or "").strip().rstrip("/"),
+                    self._encrypt("{}"),
+                    1,
+                    1,
+                    stamp,
+                    stamp,
+                ),
+            )
+            # The account is now authoritative; keep the old setting from
+            # reappearing as a synthetic account after a user deletes it.
+            await self.conn.execute("DELETE FROM settings WHERE key = ?", (setting_key,))
+        await self.conn.commit()
+
     async def _migrate_message_versions(self) -> None:
         """Give every pre-versioning message a first version and reply links.
 
@@ -408,6 +542,7 @@ class Database:
             "uploads": ("filename", "text_excerpt"),
             "settings": ("value",),
             "user_notes": ("value",),
+            "provider_accounts": ("api_key", "options_json"),
         }
         marker = f"{PREFIX}%"
         changed = 0
@@ -1101,6 +1236,208 @@ class Database:
         rows = await self._fetchall("SELECT key, value FROM settings")
         return {row["key"]: self._decrypt(row["value"]) for row in rows}
 
+    # ------------------------------------------------------ provider accounts
+    def _account_row(self, row: dict | None) -> dict | None:
+        if row is None:
+            return None
+        row["api_key"] = self._decrypt(row.get("api_key"))
+        try:
+            row["options"] = json.loads(self._decrypt(row.get("options_json")) or "{}")
+        except (TypeError, json.JSONDecodeError):
+            row["options"] = {}
+        row.pop("options_json", None)
+        row["is_default"] = bool(row["is_default"])
+        row["enabled"] = bool(row["enabled"])
+        return row
+
+    async def list_provider_accounts(self, provider: str | None = None) -> list[dict]:
+        if provider:
+            rows = await self._fetchall(
+                "SELECT * FROM provider_accounts WHERE provider = ? "
+                "ORDER BY is_default DESC, created_at ASC, label ASC",
+                (provider,),
+            )
+        else:
+            rows = await self._fetchall(
+                "SELECT * FROM provider_accounts "
+                "ORDER BY provider ASC, is_default DESC, created_at ASC, label ASC"
+            )
+        return [self._account_row(row) or {} for row in rows]
+
+    async def get_provider_account(self, account_id: str) -> dict | None:
+        row = await self._fetchone("SELECT * FROM provider_accounts WHERE id = ?", (account_id,))
+        return self._account_row(row)
+
+    async def default_provider_account(self, provider: str) -> dict | None:
+        row = await self._fetchone(
+            "SELECT * FROM provider_accounts WHERE provider = ? AND enabled = 1 "
+            "ORDER BY is_default DESC, created_at ASC LIMIT 1",
+            (provider,),
+        )
+        return self._account_row(row)
+
+    async def create_provider_account(
+        self,
+        provider: str,
+        label: str,
+        api_key: str,
+        *,
+        base_url: str = "",
+        options: dict[str, Any] | None = None,
+        is_default: bool | None = None,
+        enabled: bool = True,
+    ) -> dict:
+        existing = await self._fetchone(
+            "SELECT id FROM provider_accounts WHERE provider = ? AND label = ?",
+            (provider, label),
+        )
+        if existing:
+            raise ValueError(f"A {provider} account named '{label}' already exists.")
+        count = await self._fetchone(
+            "SELECT COUNT(*) AS n FROM provider_accounts WHERE provider = ?", (provider,)
+        )
+        has_stored = bool(count and count["n"])
+        # The first stored account is always the default; later accounts honor
+        # the caller's choice.
+        make_default = bool(is_default) if has_stored else True
+        stamp = now()
+        account_id = new_id("pa")
+        if make_default:
+            await self.conn.execute(
+                "UPDATE provider_accounts SET is_default = 0 WHERE provider = ?", (provider,)
+            )
+        await self.conn.execute(
+            """INSERT INTO provider_accounts
+               (id, provider, label, api_key, base_url, options_json,
+                is_default, enabled, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            (
+                account_id,
+                provider,
+                label,
+                self._encrypt(api_key.strip()),
+                (base_url or "").strip().rstrip("/"),
+                self._encrypt(json.dumps(options or {}, ensure_ascii=False)),
+                1 if make_default else 0,
+                1 if enabled else 0,
+                stamp,
+                stamp,
+            ),
+        )
+        await self.conn.commit()
+        return await self.get_provider_account(account_id)  # type: ignore[return-value]
+
+    async def update_provider_account(
+        self,
+        account_id: str,
+        *,
+        label: str | None = None,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        options: dict[str, Any] | None = None,
+        enabled: bool | None = None,
+        is_default: bool | None = None,
+    ) -> dict | None:
+        row = await self.get_provider_account(account_id)
+        if row is None:
+            return None
+        updates: list[str] = []
+        params: list[Any] = []
+        if label is not None and label != row["label"]:
+            duplicate = await self._fetchone(
+                "SELECT id FROM provider_accounts WHERE provider = ? AND label = ? AND id != ?",
+                (row["provider"], label, account_id),
+            )
+            if duplicate:
+                raise ValueError(f"A {row['provider']} account named '{label}' already exists.")
+            updates.append("label = ?")
+            params.append(label)
+        if api_key is not None and api_key.strip():
+            updates.append("api_key = ?")
+            params.append(self._encrypt(api_key.strip()))
+        if base_url is not None:
+            updates.append("base_url = ?")
+            params.append(base_url.strip().rstrip("/"))
+        if options is not None:
+            updates.append("options_json = ?")
+            params.append(self._encrypt(json.dumps(options, ensure_ascii=False)))
+        if enabled is not None:
+            updates.append("enabled = ?")
+            params.append(1 if enabled else 0)
+        if is_default is not None:
+            if is_default:
+                await self.conn.execute(
+                    "UPDATE provider_accounts SET is_default = 0 WHERE provider = ?",
+                    (row["provider"],),
+                )
+            updates.append("is_default = ?")
+            params.append(1 if is_default else 0)
+        if not updates:
+            return row
+        updates.append("updated_at = ?")
+        params.append(now())
+        params.append(account_id)
+        await self.conn.execute(
+            f"UPDATE provider_accounts SET {', '.join(updates)} WHERE id = ?",  # noqa: S608
+            tuple(params),
+        )
+        # A provider always keeps a default when at least one account exists.
+        if enabled is False or is_default is False:
+            remaining = await self._fetchone(
+                "SELECT id FROM provider_accounts WHERE provider = ? AND enabled = 1 "
+                "AND is_default = 1 LIMIT 1",
+                (row["provider"],),
+            )
+            if remaining is None:
+                candidate = await self._fetchone(
+                    "SELECT id FROM provider_accounts WHERE provider = ? AND enabled = 1 "
+                    "ORDER BY created_at ASC LIMIT 1",
+                    (row["provider"],),
+                )
+                if candidate:
+                    await self.conn.execute(
+                        "UPDATE provider_accounts SET is_default = 1 WHERE id = ?",
+                        (candidate["id"],),
+                    )
+        await self.conn.commit()
+        return await self.get_provider_account(account_id)
+
+    async def delete_provider_account(self, account_id: str) -> bool:
+        row = await self.get_provider_account(account_id)
+        if row is None:
+            return False
+        await self.conn.execute("DELETE FROM provider_accounts WHERE id = ?", (account_id,))
+        # Deliberately do NOT unbind models here. Falling back to another key
+        # could move confidential traffic from a ZDR account to a non-ZDR one.
+        # A dangling binding produces a clear error until the user rebinds it.
+        if row.get("is_default"):
+            candidate = await self._fetchone(
+                "SELECT id FROM provider_accounts WHERE provider = ? AND enabled = 1 "
+                "ORDER BY created_at ASC LIMIT 1",
+                (row["provider"],),
+            )
+            if candidate:
+                await self.conn.execute(
+                    "UPDATE provider_accounts SET is_default = 1 WHERE id = ?",
+                    (candidate["id"],),
+                )
+        await self.conn.commit()
+        return True
+
+    async def set_default_provider_account(self, account_id: str) -> bool:
+        row = await self.get_provider_account(account_id)
+        if row is None:
+            return False
+        await self.conn.execute(
+            "UPDATE provider_accounts SET is_default = 0 WHERE provider = ?", (row["provider"],)
+        )
+        await self.conn.execute(
+            "UPDATE provider_accounts SET is_default = 1, updated_at = ? WHERE id = ?",
+            (now(), account_id),
+        )
+        await self.conn.commit()
+        return True
+
     # ---------------------------------------------------------- integration audit
     async def add_integration_event(
         self,
@@ -1282,6 +1619,11 @@ class Database:
         enabled: int | None = None,
         is_default: int | None = None,
         source: str = "discovered",
+        account_id: str | None = None,
+        metadata_json: str | None = None,
+        context_length: int | None = None,
+        set_account_if_empty: bool = False,
+        metadata_if_empty: bool = False,
     ) -> dict:
         stamp = now()
         existing = await self.get_model_catalog_entry_by_model(provider, model_id)
@@ -1297,19 +1639,35 @@ class Database:
             if is_default is not None:
                 updates.append("is_default = ?")
                 params.append(is_default)
+            if account_id is not None and (
+                not existing.get("account_id") or not set_account_if_empty
+            ):
+                updates.append("account_id = ?")
+                params.append(account_id)
+            if metadata_json is not None and (
+                not metadata_if_empty
+                or not existing.get("metadata_json")
+                or existing.get("metadata_json") == "{}"
+            ):
+                updates.append("metadata_json = ?")
+                params.append(metadata_json)
+            if context_length is not None:
+                updates.append("context_length = ?")
+                params.append(context_length)
             updates.append("updated_at = ?")
             params.append(stamp)
             params.append(existing["id"])
             await self.conn.execute(
-                f"UPDATE model_catalog SET {', '.join(updates)} WHERE id = ?",
+                f"UPDATE model_catalog SET {', '.join(updates)} WHERE id = ?",  # noqa: S608
                 tuple(params),
             )
             await self.conn.commit()
-            return await self.get_model_catalog_entry(existing["id"])
+            return await self.get_model_catalog_entry(existing["id"])  # type: ignore[return-value]
         await self.conn.execute(
             """INSERT INTO model_catalog
-               (id, provider, model_id, name, enabled, is_default, source, created_at, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?)""",
+               (id, provider, model_id, name, enabled, is_default, source,
+                account_id, metadata_json, context_length, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 new_id("mc"),
                 provider,
@@ -1318,6 +1676,9 @@ class Database:
                 0 if enabled is None else enabled,
                 0 if is_default is None else is_default,
                 source,
+                account_id or "",
+                metadata_json or "{}",
+                context_length or 0,
                 stamp,
                 stamp,
             ),
@@ -1325,6 +1686,13 @@ class Database:
         await self.conn.commit()
         entry = await self.get_model_catalog_entry_by_model(provider, model_id)
         return entry  # type: ignore[return-value]
+
+    async def set_model_catalog_account(self, catalog_id: str, account_id: str) -> None:
+        await self.conn.execute(
+            "UPDATE model_catalog SET account_id = ?, updated_at = ? WHERE id = ?",
+            (account_id, now(), catalog_id),
+        )
+        await self.conn.commit()
 
     async def set_model_catalog_enabled(self, catalog_id: str, enabled: bool) -> None:
         await self.conn.execute(

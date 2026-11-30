@@ -1,4 +1,4 @@
-import type { Attachment, CatalogModel, CustomModel, StreamEvent } from './types';
+import type { Attachment, CatalogModel, CustomModel, OpenRouterProvider, ProviderAccount, StreamEvent } from './types';
 import { apiUrl, authHeaders, fileUrl, withFileUrls } from './server';
 
 export class ApiError extends Error {
@@ -12,6 +12,7 @@ export class ApiError extends Error {
 async function readError(response: Response): Promise<string> {
   try {
     const data = await response.json();
+    if (typeof data.error === 'string') return data.error;
     return typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail ?? data);
   } catch {
     return response.statusText || `HTTP ${response.status}`;
@@ -230,7 +231,78 @@ export async function deleteCustomModel(model_id: string): Promise<void> {
   });
 }
 
+/* ------------------------------------------------------------------ provider accounts */
+
+export interface ProviderAccountCreateBody {
+  label?: string;
+  api_key: string;
+  base_url?: string;
+  zdr?: boolean;
+  is_default?: boolean;
+  enabled?: boolean;
+}
+
+export interface ProviderAccountPatchBody {
+  label?: string;
+  api_key?: string;
+  base_url?: string;
+  zdr?: boolean;
+  is_default?: boolean;
+  enabled?: boolean;
+}
+
+export async function listProviderAccounts(): Promise<ProviderAccount[]> {
+  const data = await api<{ accounts: ProviderAccount[] }>('/api/providers/accounts');
+  return data.accounts;
+}
+
+export async function createProviderAccount(
+  provider: string,
+  body: ProviderAccountCreateBody
+): Promise<ProviderAccount> {
+  const data = await api<{ account: ProviderAccount }>(
+    `/api/providers/${encodeURIComponent(provider)}/accounts`,
+    { method: 'POST', body: JSON.stringify(body) }
+  );
+  return data.account;
+}
+
+export async function updateProviderAccount(
+  account_id: string,
+  body: ProviderAccountPatchBody
+): Promise<ProviderAccount> {
+  const data = await api<{ account: ProviderAccount }>(
+    `/api/providers/accounts/${encodeURIComponent(account_id)}`,
+    { method: 'PATCH', body: JSON.stringify(body) }
+  );
+  return data.account;
+}
+
+export async function deleteProviderAccount(account_id: string): Promise<void> {
+  return api(`/api/providers/accounts/${encodeURIComponent(account_id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function setProviderAccountDefault(account_id: string): Promise<ProviderAccount> {
+  const data = await api<{ account: ProviderAccount }>(
+    `/api/providers/accounts/${encodeURIComponent(account_id)}/default`,
+    { method: 'POST' }
+  );
+  return data.account;
+}
+
 /* ------------------------------------------------------------------ model catalog */
+
+export interface OpenRouterProvidersResult {
+  ok: boolean;
+  providers: OpenRouterProvider[];
+  error?: string;
+}
+
+export async function listOpenRouterProviders(): Promise<OpenRouterProvidersResult> {
+  return api<OpenRouterProvidersResult>('/api/settings/openrouter/providers');
+}
 
 export async function listCatalogModels(): Promise<CatalogModel[]> {
   return api<CatalogModel[]>('/api/models/catalog');
@@ -256,6 +328,16 @@ export async function setCatalogModelDefault(catalog_id: string): Promise<Catalo
   });
 }
 
+export async function setCatalogModelAccount(
+  catalog_id: string,
+  account_id: string
+): Promise<CatalogModel> {
+  return api<CatalogModel>(`/api/models/catalog/${encodeURIComponent(catalog_id)}/account`, {
+    method: 'PATCH',
+    body: JSON.stringify({ account_id }),
+  });
+}
+
 export async function deleteCatalogModel(catalog_id: string): Promise<void> {
   return api(`/api/models/catalog/${encodeURIComponent(catalog_id)}`, {
     method: 'DELETE',
@@ -267,6 +349,10 @@ export interface CatalogSyncProviderResult {
   synced: number;
   removed: number;
   error?: string;
+  accounts?: Record<
+    string,
+    { label: string; ok: boolean; synced: number; error?: string }
+  >;
 }
 
 export interface CatalogSyncResult {
@@ -286,6 +372,7 @@ export interface CatalogAddBody {
   provider: string;
   model_id: string;
   name?: string;
+  account_id?: string;
 }
 
 export async function addCatalogModel(body: CatalogAddBody): Promise<CatalogModel> {
