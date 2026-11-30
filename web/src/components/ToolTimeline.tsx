@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -496,9 +496,21 @@ function WorkGroup({
 }) {
   const running = group.events.some((event) => event.status === 'running');
   const [open, setOpen] = useState(false);
+  // Whether the user has manually opened/closed this group. Once they touch it
+  // we stop auto-opening/closing, so a finished group doesn't snap shut while
+  // they're reading and a running group doesn't reopen after they collapse it.
+  const userInteractedRef = useRef(false);
+  const wasRunningRef = useRef(running);
 
   useEffect(() => {
-    if (running) setOpen(true);
+    if (running && !userInteractedRef.current) {
+      setOpen(true);
+    } else if (!running && wasRunningRef.current && !userInteractedRef.current) {
+      // Transitioned from running to done: collapse automatically unless the
+      // user opened it themselves.
+      setOpen(false);
+    }
+    wasRunningRef.current = running;
   }, [running]);
 
   const preview = groupPreview(group);
@@ -508,7 +520,10 @@ function WorkGroup({
     <details
       className={`work-group ${group.events.some((event) => event.ok === false) ? 'is-error' : ''}`}
       open={open}
-      onToggle={(event) => setOpen(event.currentTarget.open)}
+      onToggle={(event) => {
+        userInteractedRef.current = true;
+        setOpen(event.currentTarget.open);
+      }}
     >
       <summary>
         <span className="work-group-icon">{iconFor(group.kind)}</span>

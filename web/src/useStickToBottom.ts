@@ -24,7 +24,7 @@ import {
 } from 'react';
 
 /** Distance from the bottom that still counts as "reading the latest". */
-const NEAR_BOTTOM_PX = 48;
+const NEAR_BOTTOM_PX = 4;
 const SMOOTH_SCROLL_MS = 700;
 
 export function isNearBottom(node: HTMLElement, threshold = NEAR_BOTTOM_PX): boolean {
@@ -63,16 +63,16 @@ export default function useStickToBottom(deps: DependencyList, resetKey?: string
     }
   }, []);
 
-  // Follow each new token or message, but only while the user is at the
-  // bottom. Re-check the live scroll position so a user who has just started
-  // scrolling up isn't snapped back down by a delta that lands in the same
-  // frame, and so a mid smooth-scroll isn't cut short. Direct assignment is
-  // intentional: programmatic smooth scrolling on every token is what made the
-  // old implementation fight the user.
+  // Follow each new token or message while the user intends to follow
+  // (stickRef is true). Whether the user intends to follow is decided by the
+  // scroll handler (isNearBottom), not re-checked here: once new content
+  // arrives the live distance-from-bottom already reflects the fresh content,
+  // so re-checking isNearBottom here would stop following as soon as a single
+  // flush pushes the viewport more than a few pixels above the bottom.
   useLayoutEffect(() => {
     if (!stickRef.current || Date.now() < smoothUntilRef.current) return;
     const node = viewportRef.current;
-    if (node && isNearBottom(node)) node.scrollTop = node.scrollHeight;
+    if (node) node.scrollTop = node.scrollHeight;
   }, deps);
 
   // A different conversation always starts at its newest message.

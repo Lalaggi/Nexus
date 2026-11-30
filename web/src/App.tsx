@@ -134,16 +134,10 @@ export default function App() {
         model_id: m.model_id,
       });
     }
-    for (const custom of settings.custom_models) {
-      if (!ids.has(custom.model_id)) {
-        models.push({
-          id: `custom:${custom.model_id}`,
-          name: custom.name,
-          provider: 'custom',
-          model_id: custom.model_id,
-        });
-      }
-    }
+    // Custom models are intentionally not offered in the composer picker: the
+    // catalog row has no provider to route the request through, so selecting
+    // one would send an unroutable provider and fail. Revisit once custom
+    // models carry a provider.
     return models;
   }, [settings]);
 
@@ -158,6 +152,21 @@ export default function App() {
       name: m.name,
     };
   };
+
+  // True when the active chat's stored model is no longer enabled in the
+  // catalog. Re-evaluated whenever settings (and thus the catalog) change so
+  // the notice stays accurate mid-session instead of only at chat load.
+  const evaluateStaleModelNotice = useCallback(
+    (chat: Chat | null, settings: SettingsSnapshot | null): string | null => {
+      if (!chat || !chat.model || !settings) return null;
+      const enabled = settings.models.some((m) => m.enabled && m.model_id === chat.model);
+      if (!enabled) {
+        return `The stored model (${chat.model}) is no longer enabled — replies will use the default.`;
+      }
+      return null;
+    },
+    []
+  );
   // Keep the composer's model selection in sync with the enabled catalog. If
   // the currently selected model is disabled or removed while a chat is open,
   // fall back to the default so the picker never shows a blank selection and
@@ -481,11 +490,7 @@ export default function App() {
                 toSelectedModel(settings?.default_model))
             : toSelectedModel(settings?.default_model)
         );
-        setStaleModelNotice(
-          data.model_available === false
-            ? `The stored model (${data.chat.model}) is no longer enabled — replies will use the default.`
-            : null
-        );
+        setStaleModelNotice(evaluateStaleModelNotice(data.chat, settings));
         setPreview(null);
         setFiles([]);
         setEditingMessageId(null);
@@ -498,6 +503,12 @@ export default function App() {
     [notify, streaming]
   );
   loadChatRef.current = loadChat;
+
+  // Re-evaluate the stale-model notice whenever the catalog (settings) or the
+  // active chat changes, so a model disabled mid-session updates the notice.
+  useEffect(() => {
+    setStaleModelNotice(evaluateStaleModelNotice(activeChat, settings));
+  }, [activeChat, settings, evaluateStaleModelNotice]);
 
   const bootApp = useCallback(async () => {
     setBoot('loading');
@@ -977,6 +988,12 @@ export default function App() {
     messageId: string,
     versionId: string
   ) => {
+    // Abort any in-flight stream so its `done` event can't race with the
+    // version switch and write to a stale target message.
+    const id = activeIdRef.current;
+    if (id) void fetch(`/api/chats/${id}/stop`, { method: 'POST' }).catch(() => {});
+    abortRef.current?.abort();
+    abortRef.current = null;
     setStreaming(false);
     try {
       const data = await api<{ messages: Message[] }>(
