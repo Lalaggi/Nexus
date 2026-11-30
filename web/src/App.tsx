@@ -572,6 +572,23 @@ export default function App() {
         created_at: new Date().toISOString(),
       };
       setMessages((previous) => [...previous, placeholder]);
+    } else {
+      // Regenerating into an existing assistant message: clear the previous
+      // version's content, reasoning and tool events right away so the UI
+      // shows a clean slate instead of stale reasoning/search results until
+      // the new stream's meta event arrives.
+      setMessages((previous) =>
+        previous.map((message) =>
+          message.id === targetAssistantId
+            ? {
+                ...message,
+                content: '',
+                reasoning: '',
+                tool_events: [],
+              }
+            : message
+        )
+      );
     }
     setStreaming(true);
 
