@@ -90,6 +90,8 @@ Sensitive chat content, notes, tasks, upload metadata, and stored API keys are e
 | `ASSISTANT_OUTPUT_LIMIT_CONTINUATIONS` | `2` | How many times to continue after a provider stops at its output cap (`finish_reason: "length"`); set to `0` to disable continuation |
 | `ASSISTANT_MAX_TOOL_OUTPUT_CHARS` | `80000` | Tool output kept in the live prompt per turn; older results collapse to stubs |
 | `ASSISTANT_TOOL_RESULT_KEEP_RECENT` | `3` | Newest tool results kept whole; older ones elided |
+| `ASSISTANT_HISTORY_REASONING_CHARS` | `20000` | Reasoning replayed from each earlier assistant turn |
+| `ASSISTANT_HISTORY_TOOL_OUTPUT_CHARS` | `20000` | Tool output replayed from each earlier tool call |
 
 ## OpenRouter provider routing
 

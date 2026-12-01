@@ -70,8 +70,8 @@ React + TypeScript + Vite, packaged with Capacitor for Android.
 
 1. Frontend `POST /api/chats/{chat_id}/messages` with content + attachments, plus optional `model` and `provider`.
 2. Backend resolves the chat's model/provider against the model catalog (`model_catalog` table) and streams from the chosen provider.
-3. `agent.run_turn` builds context from the database (recent window, up to 350k chars, ≤70 messages, ≤6 images), adds the system prompt (with user notes and custom instructions), and streams from the provider.
-4. On tool calls, the backend executes the tool, emits `tool_call`/`tool_result` SSE events, appends tool messages to the context, and continues the loop (up to `max_tool_steps`).
+3. `agent.run_turn` builds context from the database (recent window, up to 350k chars, ≤70 messages, ≤6 images). Earlier assistant turns are replayed with their reasoning, tool calls, and tool results, and the persisted goal/task list is added to the system prompt, so a continuation does not restart from a blank slate. The system prompt also carries user notes and custom instructions.
+4. On tool calls, the backend executes the tool, emits `tool_call`/`tool_result` SSE events, appends tool messages to the context, and continues the loop (up to `max_tool_steps`). When the budget is exhausted, the final answer is a handoff that names what is done, what remains, and the next step; the tool results are persisted for the next turn.
 5. On completion, `update_message` writes the active version, a title is generated on the first turn, and a `done` event is emitted with version info.
 6. Frontend renders deltas, reasoning, tool events, and the version switcher.
 

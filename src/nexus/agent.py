@@ -44,15 +44,18 @@ Emit = Callable[[dict], Awaitable[None]]
 # answer is kept and the model is told to continue without repeating itself.
 CONTINUE_AFTER_OUTPUT_LIMIT = (
     "Your last response hit the output token limit (stop reason: length). "
-    "Do not apologize, recap, or repeat yourself. Break the remaining work "
-    "into smaller pieces."
+    "Do not apologize, recap, or repeat yourself. Continue exactly where you "
+    "stopped, using the tool calls and results already in this conversation. "
+    "Break the remaining work into smaller pieces."
 )
 
 # Used when the user presses Continue on a truncated message. Slightly softer
 # than the automatic nudge because the user explicitly asked for a resumption.
 CONTINUE_MANUALLY = (
     "Continue exactly where you stopped. Do not apologize, recap, or repeat "
-    "text you already wrote. Break the remaining work into smaller pieces."
+    "text you already wrote, and do not repeat tool calls or research whose "
+    "results are already in this conversation. Break the remaining work into "
+    "smaller pieces."
 )
 
 
@@ -149,6 +152,147 @@ def _text_of(content: Any) -> str:
     return ""
 
 
+def _strip_tool_outputs(events: list[dict] | None) -> list[dict]:
+    """Drop the context-replay output before sending events to the UI."""
+    return [
+        {key: value for key, value in event.items() if key != "output"}
+        for event in (events or [])
+        if isinstance(event, dict)
+    ]
+
+
+def _strip_version_outputs(versions: list[dict] | None) -> list[dict]:
+    return [
+        {**version, "tool_events": _strip_tool_outputs(version.get("tool_events"))}
+        for version in (versions or [])
+        if isinstance(version, dict)
+    ]
+
+
+def _clip_history_text(text: str, limit: int, marker: str) -> str:
+    if limit <= 0 or len(text) <= limit:
+        return text
+    return text[:limit] + f"\n...[{marker} truncated to {limit:,} characters]"
+
+
+# Tool arguments are replayed so the model remembers the exact command/path it
+# used. Large string values (a write_file body, for example) are clipped to
+# keep the replayed transcript bounded; the file itself is still on disk.
+_HISTORY_ARGUMENT_CHARS = 4_000
+
+
+def _history_arguments(args: Any) -> str:
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except json.JSONDecodeError:
+            args = {"raw": args[:_HISTORY_ARGUMENT_CHARS]}
+    if not isinstance(args, dict):
+        args = {"raw": str(args)[:_HISTORY_ARGUMENT_CHARS]}
+    compact: dict[str, Any] = {}
+    for key, value in args.items():
+        if isinstance(value, str) and len(value) > _HISTORY_ARGUMENT_CHARS:
+            value = (
+                value[:_HISTORY_ARGUMENT_CHARS]
+                + f"\n...[argument truncated from {len(value):,} characters]"
+            )
+        compact[key] = value
+    try:
+        return json.dumps(compact, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return json.dumps({"raw": str(args)[:_HISTORY_ARGUMENT_CHARS]}, ensure_ascii=False)
+
+
+def _assistant_history_text(content: str, reasoning: str) -> str:
+    """Combine a past assistant turn's reasoning and final answer.
+
+    Providers differ on whether they accept ``reasoning`` fields on input
+    messages, so the reasoning is embedded in the assistant text instead of
+    relying on a provider-specific field. It is clearly labelled so the model
+    reads it as its own earlier thinking rather than as a user instruction.
+    """
+    content = (content or "").strip()
+    reasoning = _clip_history_text(
+        (reasoning or "").strip(),
+        CONFIG.history_reasoning_chars,
+        "reasoning",
+    )
+    if not reasoning:
+        return content
+    block = (
+        "[Previous turn reasoning — kept for continuity, not part of the visible reply]\n"
+        f"{reasoning}\n"
+        "[End of previous reasoning]"
+    )
+    return f"{block}\n\n{content}" if content else block
+
+
+def _tool_output_from_event(event: dict) -> str:
+    """Rebuild the tool result the model saw, from a persisted tool event.
+
+    New events carry the exact output under ``output``. Older rows only have
+    the UI summary/data, so fall back to a readable JSON record rather than
+    dropping the evidence that the call already happened.
+    """
+    output = event.get("output")
+    text = output if isinstance(output, str) and output.strip() else ""
+    if not text:
+        name = str(event.get("name") or "tool")
+        summary = str(event.get("summary") or "").strip()
+        status = "failed" if event.get("ok") is False else "ok"
+        header = f"{name} ({status})"
+        if summary:
+            header += f": {summary}"
+        data = event.get("data")
+        if isinstance(data, dict) and data:
+            try:
+                payload = json.dumps(data, ensure_ascii=False)
+            except (TypeError, ValueError):
+                payload = str(data)
+            text = f"{header}\n{payload}"
+        else:
+            text = header
+    text = _clip_history_text(text, CONFIG.history_tool_output_chars, "tool output")
+    return text or "(tool returned no output)"
+
+
+def _assistant_tool_history(row: dict) -> list[dict]:
+    """Replay a stored assistant turn as its original tool-call sequence."""
+    events = [event for event in (row.get("tool_events") or []) if isinstance(event, dict)]
+    pairs: list[tuple[dict, dict]] = []
+    for index, event in enumerate(events):
+        name = str(event.get("name") or "").strip()
+        if not name:
+            continue
+        call_id = f"hist_{row['id']}_{index}"
+        call = {
+            "id": call_id,
+            "type": "function",
+            "function": {"name": name, "arguments": _history_arguments(event.get("args"))},
+        }
+        pairs.append((call, event))
+    if not pairs:
+        return []
+
+    messages: list[dict] = [
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [call for call, _event in pairs],
+        }
+    ]
+    for call, event in pairs:
+        messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": call["id"],
+                "name": call["function"]["name"],
+                "content": _tool_output_from_event(event),
+            }
+        )
+    return messages
+
+
 async def build_context(db: Database, chat_id: str, skip_ids: set[str] | None = None) -> list[dict]:
     skip_ids = skip_ids or set()
     rows = await db.list_messages(chat_id)
@@ -159,8 +303,14 @@ async def build_context(db: Database, chat_id: str, skip_ids: set[str] | None = 
         if row["id"] in skip_ids or row["role"] not in {"user", "assistant"}:
             continue
         if row["role"] == "assistant":
-            if row["content"].strip():
-                messages.append({"role": "assistant", "content": row["content"]})
+            # Restore the tool calls and results before the final answer, so
+            # the model can see what it already did. Dropping these made the
+            # next turn look like a blank slate: it re-ran the same searches
+            # and commands after a tool-budget handoff or a manual continue.
+            messages.extend(_assistant_tool_history(row))
+            text = _assistant_history_text(row.get("content") or "", row.get("reasoning") or "")
+            if text:
+                messages.append({"role": "assistant", "content": text})
             continue
 
         text = row["content"].strip()
@@ -225,6 +375,12 @@ async def build_context(db: Database, chat_id: str, skip_ids: set[str] | None = 
         selected.append(message)
         chars += size
     selected.reverse()
+
+    # A tool result is only valid directly after the assistant message that
+    # called it. If the window boundary fell inside a tool-call group, drop the
+    # orphaned results at the start rather than sending an invalid transcript.
+    while selected and selected[0].get("role") == "tool":
+        selected.pop(0)
 
     # At most six images total, newest first.
     remaining = 6
@@ -352,6 +508,8 @@ async def run_turn(
     all_reasoning: list[str] = []
     tool_events: list[dict] = []
     tool_outputs: list[dict] = []
+    messages: list[dict] = []
+    history: list[dict] = []
     usage: dict | None = None
     error_message: str | None = None
     cancelled = False
@@ -380,6 +538,7 @@ async def run_turn(
         email_api_key = await db.get_setting("email_api_key", "")
         email_inbox_id = await db.get_setting("email_inbox_id", "")
         email_configured = bool(email_api_key and email_inbox_id)
+        tasks = await db.list_tasks(chat_id)
         messages: list[dict] = [
             {
                 "role": "system",
@@ -390,14 +549,21 @@ async def run_turn(
                     assistant_email=CONFIG.assistant_email,
                     gitlab_account=CONFIG.gitlab_account,
                     github_account=CONFIG.github_account,
+                    goal=chat.get("goal", ""),
+                    tasks=tasks,
                 ),
             },
             *history,
         ]
         if continuation:
-            # The truncated reply is already the last history message; this
-            # synthetic prompt asks the model to pick up from there without a
-            # visible user bubble in the transcript.
+            # The truncated reply is skipped from history above; re-attach its
+            # tool work and stopped text so "continue where you stopped" has
+            # something concrete to go on.
+            continued = await db.get_message(assistant_message_id) or {}
+            messages.extend(_assistant_tool_history(continued))
+            partial = (continued.get("content") or "").strip()
+            if partial:
+                messages.append({"role": "assistant", "content": partial})
             messages.append({"role": "user", "content": CONTINUE_MANUALLY})
         tools = schemas() if resolved.supports_tools else []
         client = StreamClient(resolved.provider, resolved.key)
@@ -432,7 +598,7 @@ async def run_turn(
                 "version": active_version.get("version", 1),
                 "version_source": active_version.get("source", "original"),
                 "reply_to_version_id": active_version.get("reply_to_version_id", ""),
-                "versions": active_message.get("versions", []),
+                "versions": _strip_version_outputs(active_message.get("versions", [])),
                 "tool_count": len(tool_events),
                 "model": resolved.name,
                 "provider": resolved.provider.label,
@@ -652,12 +818,18 @@ async def run_turn(
 
         if budget_exhausted and not cancelled:
             # Tool budget exhausted: ask for a final answer with tools disabled.
+            # The answer is the handoff for the next turn, so it must state the
+            # real state precisely instead of vaguely promising to continue.
             messages.append(
                 {
                     "role": "system",
                     "content": (
-                        "The tool budget for this turn is exhausted. Answer now using everything "
-                        "you have learned. Do not call more tools."
+                        "The tool budget for this turn is exhausted. Stop calling tools and "
+                        "answer now using everything you have learned. State briefly what is "
+                        "done, what is still missing, and the exact next step. The task list "
+                        "and your tool results are kept for the next turn, so do not claim "
+                        "work you did not complete and do not plan to repeat work already "
+                        "done."
                     ),
                 }
             )
@@ -705,6 +877,16 @@ async def run_turn(
         duration_ms = int((time.monotonic() - started) * 1000)
         content = "".join(all_content).strip()
         reasoning = "\n\n".join(all_reasoning).strip()
+        # Persist the tool output the model actually ended the turn with (after
+        # per-turn elision) so later turns can replay the work instead of
+        # repeating it. New events already have ``output``; this also captures
+        # cancellations and budget handoffs.
+        for index, event in enumerate(tool_events):
+            if index >= len(tool_outputs):
+                break
+            position = tool_outputs[index].get("index")
+            if isinstance(position, int) and 0 <= position < len(messages):
+                event["output"] = messages[position].get("content") or ""
         if not content and error_message:
             content = f"_Could not generate a response: {error_message}_"
         if not content and cancelled:
@@ -776,7 +958,7 @@ async def run_turn(
                     "message_id": assistant_message_id,
                     "content": content,
                     "reasoning": reasoning,
-                    "tool_events": tool_events,
+                    "tool_events": _strip_tool_outputs(tool_events),
                     "duration_ms": duration_ms,
                     "usage": usage,
                     "cancelled": cancelled,
@@ -788,7 +970,7 @@ async def run_turn(
                     "provider": resolved.provider.id if resolved else "",
                     "version_id": final_version_id,
                     "version": final_version,
-                    "versions": versions,
+                    "versions": _strip_version_outputs(versions),
                 }
             )
         except Exception:

@@ -40,6 +40,27 @@ def db_of(request: Request) -> Database:
     return request.app.state.db
 
 
+def _public_message(message: dict) -> dict:
+    """Return a message without the internal output kept for context replay.
+
+    ``tool_events[*].output`` exists so later turns can rebuild what a tool
+    returned. The UI only needs the summary/data already shown in the timeline,
+    so trim it from API responses to keep chat loads small.
+    """
+    public = dict(message)
+    events = public.get("tool_events")
+    if events:
+        public["tool_events"] = [
+            {key: value for key, value in event.items() if key != "output"}
+            for event in events
+            if isinstance(event, dict)
+        ]
+    versions = public.get("versions")
+    if versions:
+        public["versions"] = [_public_message(version) for version in versions]
+    return public
+
+
 class ChatCreate(BaseModel):
     title: str | None = None
     model: str | None = None
@@ -118,7 +139,7 @@ async def get_chat(request: Request, chat_id: str) -> dict:
         )
     return {
         "chat": chat,
-        "messages": await db.list_messages(chat_id),
+        "messages": [_public_message(message) for message in await db.list_messages(chat_id)],
         "tasks": await db.list_tasks(chat_id),
         "model_available": model_available,
     }
@@ -475,11 +496,11 @@ async def patch_message(message_id: str, body: MessagePatch, request: Request):
     if not content and not message.get("attachments"):
         raise HTTPException(400, "Message is empty.")
     if content == (message.get("content") or ""):
-        return {"ok": True, "message": message}
+        return {"ok": True, "message": _public_message(message)}
     updated = await db.create_message_version(message_id, content=content, source="edit")
     if updated is None:
         raise HTTPException(404, "Message not found")
-    return {"ok": True, "message": updated}
+    return {"ok": True, "message": _public_message(updated)}
 
 
 @router.get("/chats/{chat_id}/messages/{message_id}/versions")
@@ -491,7 +512,7 @@ async def list_message_versions(chat_id: str, message_id: str, request: Request)
     return {
         "message_id": message_id,
         "active_version_id": message.get("active_version_id", ""),
-        "versions": message.get("versions", []),
+        "versions": [_public_message(version) for version in message.get("versions", [])],
     }
 
 
@@ -507,11 +528,11 @@ async def create_message_version(
     if not content and not message.get("attachments"):
         raise HTTPException(400, "Message is empty.")
     if content == (message.get("content") or ""):
-        return {"ok": True, "message": message}
+        return {"ok": True, "message": _public_message(message)}
     updated = await db.create_message_version(message_id, content=content, source="edit")
     if updated is None:
         raise HTTPException(404, "Message not found")
-    return {"ok": True, "message": updated}
+    return {"ok": True, "message": _public_message(updated)}
 
 
 @router.post("/messages/{message_id}/versions/{version_id}/activate")
@@ -553,7 +574,7 @@ async def activate_message_version(message_id: str, version_id: str, request: Re
                     updated_messages.append(following_updated)
 
     await db.touch_chat(message["chat_id"])
-    return {"messages": updated_messages}
+    return {"messages": [_public_message(updated) for updated in updated_messages]}
 
 
 @router.delete("/messages/{message_id}/after")

@@ -55,6 +55,12 @@ class Config(BaseSettings):
     # few large reads/fetches cannot crowd out the actual conversation.
     max_tool_output_chars: int = 80_000
     tool_result_keep_recent: int = 3
+    # How much of an earlier turn's reasoning and tool output is replayed when
+    # the next turn rebuilds context. This is what stops the model from
+    # restarting completed research after a stop, a tool-budget handoff, or a
+    # manual "continue": it can see the commands it ran and what they returned.
+    history_reasoning_chars: int = 20_000
+    history_tool_output_chars: int = 20_000
     max_search_results: int = 6
     max_upload_mb: int = 50
     # Native visual reading: images and PDF pages are rendered and sent to
