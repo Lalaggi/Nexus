@@ -38,7 +38,7 @@ Get a chat with its messages and tasks.
 - `limit`: returns only the newest page of 1–100 messages, in chronological order. The web app requests 24.
 - `before`: pass the previous page's `next_before` cursor to fetch the page immediately before it. Defaults to a limit of 24 if `limit` is omitted.
 
-**Response:** `{ chat, messages[], tasks[], model_available }`. Paged responses also include `next_before` (a cursor string, or `null` when there are no older messages).
+**Response:** `{ chat, messages[], tasks[], model_available, active_run }`. Paged responses also include `next_before` (a cursor string, or `null` when there are no older messages). `active_run` is `null`, or `{ message_id, seq, status }` for a turn that is still generating on the backend; the client can reattach with the replay endpoint below.
 
 ### `PATCH /api/chats/{chat_id}`
 
@@ -58,18 +58,27 @@ Send a user message and stream the assistant's response as SSE.
 
 **Body:** `{ content, attachment_ids[], model?, provider? }`
 
-**Response:** `text/event-stream`. Events:
+**Response:** `text/event-stream`. Every event carries a monotonically increasing `seq` (also sent as the SSE `id`). Closing the connection does **not** cancel the run; only `POST /chats/{chat_id}/stop` does. The server emits a `: ping` comment every 15 seconds as a liveness hint only. Events:
 
 - `user_message` — the created user message + resolved provider/model
 - `meta` — provider, model, version info for the assistant message
+- `snapshot` — full current answer, reasoning, tool timeline, duration, and version info, sent when a client reattaches with no usable cursor
 - `delta` — text delta
 - `reasoning` — reasoning delta
 - `tool_call` — a tool call the model is making (`id`, `name`, `args`)
 - `tool_result` — the tool's result (`ok`, `summary`, `data`, `duration`)
 - `retry` — provider retry in progress (`attempt`, `max_attempts`, `delay_ms`, `message`)
 - `title` — generated chat title (first assistant turn only)
-- `done` — turn complete (`content`, `reasoning`, `tool_events`, `duration_ms`, `usage`, `cancelled`, version info)
+- `done` — turn complete (`content`, `reasoning`, `tool_events`, `duration_ms`, `usage`, `cancelled`, `status`, version info)
 - `error` — a fatal error
+
+### `GET /api/chats/{chat_id}/runs/{message_id}/stream?after=<seq>`
+
+Reattach to a backend-owned run. Events after `seq` are replayed, then live events follow on the same connection. `after=0`, or a cursor that has fallen out of the retained event window, produces a `snapshot` instead of replaying individual deltas. Returns `404` if the run is unknown or has been pruned (terminal runs stay replayable for about ten minutes); the client should refetch the chat and use the persisted message instead.
+
+### `POST /api/chats/{chat_id}/messages/{message_id}/continue`
+
+Continue an interrupted or truncated assistant reply, appending to its existing content instead of replacing it. **Body:** `{ model_id? }`.
 
 ### `POST /api/chats/{chat_id}/regenerate`
 
@@ -93,7 +102,7 @@ Delete all messages after the given message in a chat (used when editing mid-con
 
 ### `POST /chats/{chat_id}/stop`
 
-Cancel the in-progress run for a chat.
+Cancel the in-progress run for a chat. This is the only request that stops generation; disconnecting a stream only detaches that client.
 
 ## Tasks — `/api/tasks`
 
@@ -185,12 +194,13 @@ Lists catalog entries with `id`, `provider`, `model_id`, `name`, `enabled`, `is_
 |-------|---------|
 | `user_message` | User message created; stream starting |
 | `meta` | Provider/model/version info for the assistant message |
+| `snapshot` | Full current answer/tool state for a reattaching client |
 | `delta` | Assistant text delta |
 | `reasoning` | Reasoning delta |
 | `tool_call` | Model is calling a tool |
 | `tool_result` | Tool result returned |
 | `retry` | Provider retry in progress (backoff/wait) |
 | `title` | Chat title generated (first turn) |
-| `done` | Turn complete |
+| `done` | Turn complete (`status` is `complete`, `error`, or `interrupted`) |
 | `error` | Fatal error |
-| `ping` | Keep-alive (comment line `: ping`) |
+| `ping` | Keep-alive comment line (`: ping`), not a JSON event |

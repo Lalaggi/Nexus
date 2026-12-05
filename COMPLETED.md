@@ -4,6 +4,15 @@ Canonical record of features and polish items that have been implemented and shi
 
 ## Core features
 
+### Background-safe reconnectable runs ✅
+- Runs are now owned by the backend, not the HTTP request. `src/nexus/runs.py` keeps a `RunRegistry` keyed by assistant message id: each run owns its `run_turn` task, a monotonic event log, subscriber queues, aggregate UI state, and a cancel event. A dropped client only unsubscribes; only `POST /api/chats/{id}/stop` cancels the turn.
+- New `GET /api/chats/{chat_id}/runs/{message_id}/stream?after=<seq>` replays events after a cursor and then follows live events. A zero or stale cursor gets a `snapshot` event with the full current content, reasoning, tool timeline, duration, and version info, so a reload never duplicates or loses text.
+- Progress is persisted every ~2 seconds and on tool boundaries (`db.save_message_progress`), and the active version stays `streaming` until the final `update_message` writes `complete`, `error`, or `interrupted`. On startup, orphaned `streaming` versions become `interrupted` so a crashed backend leaves a coherent, continuable message.
+- `GET /api/chats/{id}` returns `active_run` (`message_id`, `seq`, `status`) so the frontend can reattach after a reload. The 15-second SSE comment is now only a liveness ping; disconnects are normal.
+- Frontend: `App.tsx` tracks `{chatId, messageId, seq}` for the active run, reconnects with backoff instead of finalising `_No response._`, handles `snapshot`/`meta`/`done` uniformly, and reattaches on `visibilitychange`, `online`, Capacitor `appStateChange`, and `resume`. Explicit Stop asks the backend to cancel and then collects the cancelled `done`; switching versions or leaving the chat abandons the local reader without cancelling anything else.
+- `MessageView` shows an **Interrupted** banner with Continue for replies left partial by a backend restart.
+- Tests: `tests/test_runs.py` (sequence/replay/snapshot/terminal/subscriber/registry), route tests for `active_run`, replay, disconnect-not-cancel, and streaming through the registry, plus startup recovery and progress persistence. Frontend: `npx tsc --noEmit` and `npm --prefix web run build`.
+
 ### On-demand loading for long conversations ✅
 - Opening a chat fetches the newest 24 messages and their versions. Scrolling near the top fetches an older page by cursor and inserts it without moving the message being read.
 - `ChatView` mounts only the messages near the viewport. Rows are measured as Markdown, media, and tool details change height. Streaming follows the newest reply while at the bottom, and **Jump to latest** resumes following from older history.

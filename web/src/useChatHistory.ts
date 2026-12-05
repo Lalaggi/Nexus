@@ -16,16 +16,9 @@
 
 import { useCallback, useRef, useState } from 'react';
 import { api } from './api';
-import type { Chat, Message, TaskItem } from './types';
+import type { ChatPage, Message } from './types';
 
 const PAGE_SIZE = 24;
-
-interface ChatPage {
-  chat: Chat;
-  messages: Message[];
-  tasks: TaskItem[];
-  next_before?: string | null;
-}
 
 export function fetchChatPage(chatId: string, before?: string) {
   const query = new URLSearchParams({ limit: String(PAGE_SIZE) });
@@ -35,7 +28,13 @@ export function fetchChatPage(chatId: string, before?: string) {
 
 function visibleMessages(page: ChatPage): Message[] {
   return page.messages.filter(
-    (message) => message.role === 'user' || message.content || message.tool_events?.length
+    (message) =>
+      message.role === 'user' ||
+      message.content ||
+      message.tool_events?.length ||
+      message.status === 'streaming' ||
+      message.status === 'interrupted' ||
+      message.status === 'error'
   );
 }
 

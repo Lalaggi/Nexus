@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 from types import SimpleNamespace
 
 import httpx
@@ -11,6 +13,7 @@ from fastapi import FastAPI
 from nexus.crypto import get_cipher
 from nexus.db import Database
 from nexus.routes import chats
+from nexus.runs import RunRegistry
 
 
 @pytest.fixture
@@ -20,9 +23,10 @@ async def ctx(tmp_path):
     db = Database(tmp_path / "nexus.db", cipher=get_cipher())
     await db.connect()
     app.state.db = db
+    app.state.runs = RunRegistry()
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
-        yield SimpleNamespace(http=http, db=db)
+        yield SimpleNamespace(http=http, db=db, app=app)
     await db.close()
 
 
@@ -216,3 +220,209 @@ async def test_message_version_routes(ctx):
     )
     assert response.status_code == 200
     assert response.json()["message"]["content"] == "patched"
+
+
+async def test_get_chat_exposes_an_active_run(ctx):
+    chat = await _make_chat(ctx, "Running")
+    assistant = await ctx.db.add_message(chat["id"], "assistant", "", status="streaming")
+    run = await ctx.app.state.runs.create(ctx.db, chat["id"], assistant["id"])
+    await run.emit({"type": "delta", "text": "Hel"})
+
+    body = (await ctx.http.get(f"/api/chats/{chat['id']}")).json()
+    assert body["active_run"] == {
+        "message_id": assistant["id"],
+        "seq": 1,
+        "status": "running",
+    }
+
+    await run.emit({"type": "delta", "text": "lo"})
+    await run.finish("done")
+    body = (await ctx.http.get(f"/api/chats/{chat['id']}")).json()
+    assert body["active_run"] is None
+
+
+async def test_run_replay_streams_events_after_the_cursor(ctx):
+    chat = await _make_chat(ctx, "Replay")
+    assistant = await ctx.db.add_message(chat["id"], "assistant", "", status="streaming")
+    run = await ctx.app.state.runs.create(ctx.db, chat["id"], assistant["id"])
+    await run.emit({"type": "delta", "text": "first"})
+    await run.emit({"type": "delta", "text": "second"})
+    await run.finish("done")
+
+    response = await ctx.http.get(
+        f"/api/chats/{chat['id']}/runs/{assistant['id']}/stream", params={"after": 1}
+    )
+    assert response.status_code == 200
+    events = [
+        json.loads(line[len("data: ") :])
+        for line in response.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    assert [event["seq"] for event in events] == [2, 3]
+    assert events[0]["text"] == "second"
+    assert events[-1]["type"] == "done"
+
+    missing = await ctx.http.get(f"/api/chats/{chat['id']}/runs/nope/stream")
+    assert missing.status_code == 404
+
+
+async def test_closing_a_stream_does_not_cancel_the_run(ctx):
+    class FakeRequest:
+        async def is_disconnected(self) -> bool:
+            return False
+
+    run = await ctx.app.state.runs.create(ctx.db, "chat", "message")
+    response = chats._sse_response(FakeRequest(), run)
+    iterator = response.body_iterator
+
+    pending = asyncio.create_task(anext(iterator))
+    await asyncio.sleep(0)
+    await run.emit({"type": "delta", "text": "still here"})
+    chunk = await asyncio.wait_for(pending, timeout=1)
+    assert "still here" in (chunk.decode() if isinstance(chunk, bytes) else chunk)
+
+    await iterator.aclose()
+    assert not run.cancel.is_set()
+    assert run.status == "running"
+
+
+async def test_send_message_rejects_a_second_run_for_the_chat(ctx):
+    chat = await _make_chat(ctx, "Busy")
+    run = await ctx.app.state.runs.create(ctx.db, chat["id"], "assistant")
+    response = await ctx.http.post(
+        f"/api/chats/{chat['id']}/messages", json={"content": "hello"}
+    )
+    assert response.status_code == 409
+    await run.finish("done")
+
+
+async def test_send_message_streams_through_the_run_registry(ctx, monkeypatch):
+    async def fake_selection(*args, **kwargs):
+        return "nim", "fake/model"
+
+    async def fake_resolve(*args, **kwargs):
+        return SimpleNamespace(
+            provider=SimpleNamespace(id="nim", label="NVIDIA NIM"),
+            name="Fake model",
+            model_id="fake/model",
+            account_label="Test key",
+            account_id="acc_1",
+        )
+
+    async def fake_run_turn(db, chat_id, message_id, emit, run, model_id=None, continuation=False):
+        await emit(
+            {
+                "type": "meta",
+                "message_id": message_id,
+                "provider": "nim",
+                "model": "Fake model",
+                "model_id": "fake/model",
+                "version_id": "",
+                "version": 1,
+            }
+        )
+        await emit({"type": "delta", "text": "hello"})
+        await db.update_message(message_id, "hello", status="complete")
+        await emit(
+            {
+                "type": "done",
+                "message_id": message_id,
+                "content": "hello",
+                "reasoning": "",
+                "tool_events": [],
+                "duration_ms": 5,
+                "status": "complete",
+            }
+        )
+
+    monkeypatch.setattr(chats, "resolve_selection", fake_selection)
+    monkeypatch.setattr(chats, "resolve_provider", fake_resolve)
+    monkeypatch.setattr(chats, "run_turn", fake_run_turn)
+
+    chat = await _make_chat(ctx, "Stream")
+    response = await ctx.http.post(
+        f"/api/chats/{chat['id']}/messages", json={"content": "hi"}
+    )
+    assert response.status_code == 200
+    events = [
+        json.loads(line[len("data: ") :])
+        for line in response.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    assert events[0]["type"] == "user_message"
+    assert events[0]["seq"] == 1
+    assert any(event["type"] == "delta" and event["text"] == "hello" for event in events)
+    assert events[-1]["type"] == "done"
+
+    body = (await ctx.http.get(f"/api/chats/{chat['id']}")).json()
+    assert body["active_run"] is None
+    assistant = next(message for message in body["messages"] if message["role"] == "assistant")
+    assert assistant["content"] == "hello"
+    assert assistant["status"] == "complete"
+
+
+async def test_stream_after_prefix_keeps_events_emitted_before_subscribe(ctx):
+    run = await ctx.app.state.runs.create(ctx.db, "chat", "message")
+    first = await run.emit(
+        {"type": "user_message", "message": {"id": "user", "role": "user", "content": "hi"}}
+    )
+    await run.emit({"type": "meta", "message_id": "message"})
+    await run.emit({"type": "delta", "text": "early"})
+    await run.finish("done")
+
+    class FakeRequest:
+        async def is_disconnected(self) -> bool:
+            return False
+
+    response = chats._sse_response(FakeRequest(), run, after=first["seq"], prefix=[first])
+    chunks = [chunk async for chunk in response.body_iterator]
+    events = [
+        json.loads(line[len("data: ") :])
+        for chunk in chunks
+        for line in (chunk.decode() if isinstance(chunk, bytes) else chunk).splitlines()
+        if line.startswith("data: ")
+    ]
+    assert [event["type"] for event in events] == ["user_message", "meta", "delta", "done"]
+    assert events[2]["text"] == "early"
+
+
+async def test_continue_route_appends_to_the_existing_reply(ctx, monkeypatch):
+    async def fake_run_turn(db, chat_id, message_id, emit, run, model_id=None, continuation=False):
+        assert continuation
+        assert run.content == "half"
+        await emit({"type": "delta", "text": " more"})
+        await db.update_message(message_id, "half more", status="complete")
+        await emit(
+            {
+                "type": "done",
+                "message_id": message_id,
+                "content": "half more",
+                "reasoning": "",
+                "tool_events": [],
+                "duration_ms": 5,
+                "status": "complete",
+            }
+        )
+
+    monkeypatch.setattr(chats, "run_turn", fake_run_turn)
+    chat = await _make_chat(ctx, "Continue")
+    assistant = await ctx.db.add_message(chat["id"], "assistant", "half", status="complete")
+
+    path = f"/api/chats/{chat['id']}/messages/{assistant['id']}/continue"
+    response = await ctx.http.post(path, json={})
+    assert response.status_code == 200
+    events = [
+        json.loads(line[len("data: ") :])
+        for line in response.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    assert any(
+        (event["type"] == "delta" and event["text"] == " more")
+        or (event["type"] == "snapshot" and event["content"] == "half more")
+        for event in events
+    )
+    assert events[-1]["type"] == "done"
+    assert events[-1]["content"] == "half more"
+    stored = await ctx.db.get_message(assistant["id"])
+    assert stored["content"] == "half more"
+    assert stored["status"] == "complete"

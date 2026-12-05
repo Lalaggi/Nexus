@@ -242,6 +242,7 @@ class Database:
         self._conn = conn
         await self._migrate_message_versions()
         await self._migrate_message_provenance()
+        await self._migrate_interrupted_runs()
         await self._encrypt_plaintext()
         await self._migrate_provider_accounts()
         await self._seed_model_catalog()
@@ -364,6 +365,18 @@ class Database:
                    WHERE m.id = message_versions.message_id AND m.model != ''
                )
             """
+        )
+        await self.conn.commit()
+
+    async def _migrate_interrupted_runs(self) -> None:
+        """Mark turns that were mid-stream when the process died.
+
+        Runs are backend-owned but their event log lives in memory.  A restart
+        cannot resume generation, so the partial reply becomes an explicit
+        ``interrupted`` version that the UI can continue or regenerate.
+        """
+        await self.conn.execute(
+            "UPDATE message_versions SET status = 'interrupted' WHERE status = 'streaming'"
         )
         await self.conn.commit()
 
@@ -746,8 +759,16 @@ class Database:
             self._decrypt_message(row)
         versions = await self._versions_for([row["id"] for row in rows])
         for row in rows:
-            row["versions"] = versions.get(row["id"], [])
+            self._attach_versions(row, versions.get(row["id"], []))
         return rows
+
+    @staticmethod
+    def _attach_versions(row: dict, versions: list[dict]) -> None:
+        """Attach versions and expose the active version's status on the message."""
+        row["versions"] = versions
+        active_id = row.get("active_version_id") or ""
+        active = next((version for version in versions if version.get("id") == active_id), None)
+        row["status"] = (active or {}).get("status") or "complete"
 
     async def get_message(self, message_id: str) -> dict | None:
         row = await self._fetchone("SELECT * FROM messages WHERE id = ?", (message_id,))
@@ -755,7 +776,7 @@ class Database:
             return None
         self._decrypt_message(row)
         versions = await self._versions_for([message_id])
-        row["versions"] = versions.get(message_id, [])
+        self._attach_versions(row, versions.get(message_id, []))
         return row
 
     async def add_message(
@@ -782,7 +803,7 @@ class Database:
         stamp = now()
         if source not in {"original", "edit", "regenerate", "draft"}:
             source = "original"
-        if status not in {"complete", "streaming", "error"}:
+        if status not in {"complete", "streaming", "error", "interrupted"}:
             status = "complete"
         await self.conn.execute(
             """INSERT INTO messages
@@ -846,8 +867,11 @@ class Database:
         model_label: str | None = None,
         finish_reason: str | None = None,
         truncated: bool | None = None,
+        status: str = "complete",
     ) -> None:
         """Write the finished turn into the message's active version."""
+        if status not in {"complete", "streaming", "error", "interrupted"}:
+            status = "complete"
         row = await self._fetchone(
             "SELECT active_version_id FROM messages WHERE id = ?", (message_id,)
         )
@@ -879,13 +903,14 @@ class Database:
             await self.conn.execute(
                 f"""UPDATE message_versions
                    SET content = ?, reasoning = ?, tool_events = ?, duration_ms = ?,
-                       status = 'complete'{extra_sql}
+                       status = ?{extra_sql}
                    WHERE id = ?""",  # noqa: S608 - fixed fragments only
                 (
                     encrypted_content,
                     encrypted_reasoning,
                     encrypted_tools,
                     duration_ms,
+                    status,
                     *extra_values,
                     version_id,
                 ),
@@ -904,6 +929,70 @@ class Database:
             ),
         )
         await self.conn.commit()
+
+    async def save_message_progress(
+        self,
+        message_id: str,
+        content: str,
+        reasoning: str = "",
+        tool_events: list[dict] | None = None,
+        *,
+        duration_ms: int = 0,
+    ) -> None:
+        """Persist a streaming turn without marking it complete.
+
+        The active version stays ``streaming`` so a backend restart can turn it
+        into an ``interrupted`` reply instead of leaving a blank message.
+        """
+        row = await self._fetchone(
+            "SELECT active_version_id FROM messages WHERE id = ?", (message_id,)
+        )
+        version_id = (row or {}).get("active_version_id") or ""
+        encrypted_content = self._encrypt(content)
+        encrypted_reasoning = self._encrypt(reasoning)
+        encrypted_tools = self._encrypt(_json(tool_events or []))
+        await self.conn.execute(
+            """UPDATE messages
+               SET content = ?, reasoning = ?, tool_events = ?, duration_ms = ?
+               WHERE id = ?""",
+            (
+                encrypted_content,
+                encrypted_reasoning,
+                encrypted_tools,
+                duration_ms,
+                message_id,
+            ),
+        )
+        if version_id:
+            await self.conn.execute(
+                """UPDATE message_versions
+                   SET content = ?, reasoning = ?, tool_events = ?, duration_ms = ?,
+                       status = 'streaming'
+                   WHERE id = ?""",
+                (
+                    encrypted_content,
+                    encrypted_reasoning,
+                    encrypted_tools,
+                    duration_ms,
+                    version_id,
+                ),
+            )
+        await self.conn.commit()
+
+    async def set_message_status(self, message_id: str, status: str) -> None:
+        """Update only the active version's status."""
+        if status not in {"complete", "streaming", "error", "interrupted"}:
+            return
+        row = await self._fetchone(
+            "SELECT active_version_id FROM messages WHERE id = ?", (message_id,)
+        )
+        version_id = (row or {}).get("active_version_id") or ""
+        if version_id:
+            await self.conn.execute(
+                "UPDATE message_versions SET status = ? WHERE id = ?",
+                (status, version_id),
+            )
+            await self.conn.commit()
 
     async def set_message_content(self, message_id: str, content: str) -> None:
         row = await self._fetchone(
@@ -947,7 +1036,7 @@ class Database:
             attachments = message.get("attachments") or []
         if source not in {"original", "edit", "regenerate", "draft"}:
             source = "edit"
-        if status not in {"complete", "streaming", "error"}:
+        if status not in {"complete", "streaming", "error", "interrupted"}:
             status = "complete"
         # An edit keeps the provenance of the message it edits; a regenerate
         # can pass the model that actually produced the new version.

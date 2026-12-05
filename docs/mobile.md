@@ -50,6 +50,12 @@ The launch theme (`AppTheme.NoActionBarLaunch`) uses the Android 12 splash scree
 
 The legacy `res/drawable-*/splash.png` images are generated from `assets/splash.svg` (gradient background, full icon centered at 128dp) and remain as the fallback for `SplashScreen.show()`.
 
+## Backgrounding and reconnect
+
+Android freezes the WebView and its sockets when the app is backgrounded, the screen is locked, or another app takes focus. Nexus treats that as a normal client disconnect: the backend keeps the run going, persists progress, and keeps a replayable event log. On `appStateChange` (active), `resume`, `visibilitychange`, and `online`, the app refetches the chat tail and reattaches to any `active_run` with its last sequence number. A dropped socket shows **Reconnecting…** instead of failing the message.
+
+The server sends a `: ping` comment every 15 seconds only as a liveness hint; it is not what keeps the run alive. Only the Stop button cancels a turn. If the backend itself restarts, generation cannot resume: the partial reply is marked `interrupted` and offers **Continue** or Regenerate. Run the backend with a single Uvicorn worker so the in-process run registry is authoritative.
+
 ## Composer input
 
 On the native app and other touch-only devices, **Return inserts a newline** and the send button is the only way to send. Android keyboards such as Gboard cannot produce Shift+Enter, so this is what makes multi-line messages possible; the textarea uses `enterKeyHint="enter"` so the IME shows a return key rather than a send key. Desktop keeps Enter-to-send with Shift+Enter for a newline.

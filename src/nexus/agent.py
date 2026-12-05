@@ -20,7 +20,6 @@ import base64
 import json
 import logging
 import time
-from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
 from pathlib import Path
@@ -36,6 +35,7 @@ from .providers import (
     extract_delta,
     resolve_provider,
 )
+from .runs import Run
 from .tools.base import ToolContext, execute, schemas
 
 Emit = Callable[[dict], Awaitable[None]]
@@ -111,33 +111,6 @@ async def _generate_title(
     if len(title) > 80:
         title = title[:80].strip()
     return title or "New chat"
-
-
-@dataclass
-class RunState:
-    chat_id: str
-    cancel: asyncio.Event = field(default_factory=asyncio.Event)
-
-
-RUNS: dict[str, RunState] = {}
-
-
-def start_run(chat_id: str) -> RunState:
-    state = RunState(chat_id=chat_id)
-    RUNS[chat_id] = state
-    return state
-
-
-def finish_run(chat_id: str) -> None:
-    RUNS.pop(chat_id, None)
-
-
-def cancel_run(chat_id: str) -> bool:
-    state = RUNS.get(chat_id)
-    if state is None:
-        return False
-    state.cancel.set()
-    return True
 
 
 def _text_of(content: Any) -> str:
@@ -500,7 +473,7 @@ async def run_turn(
     chat_id: str,
     assistant_message_id: str,
     emit: Emit,
-    state: RunState,
+    state: Run,
     model_id: str | None = None,
     continuation: bool = False,
 ) -> None:
@@ -513,6 +486,7 @@ async def run_turn(
     usage: dict | None = None
     error_message: str | None = None
     cancelled = False
+    interrupted = False
     images_sent = 0
     started = time.monotonic()
     resolved = None
@@ -533,6 +507,16 @@ async def run_turn(
             db, selected_provider, model_id or chat.get("model") or DEFAULT_MODEL
         )
         history = await build_context(db, chat_id, {assistant_message_id})
+        continued_message = (
+            await db.get_message(assistant_message_id) or {} if continuation else {}
+        )
+        if continuation:
+            # Continue appends to the existing reply. Seed the accumulated text
+            # with what is already there so progress saves and the final `done`
+            # event do not replace the first half of the answer.
+            prefix = (continued_message.get("content") or "").strip()
+            if prefix and prefix not in {"_Stopped._", "_Interrupted._"}:
+                all_content.append(prefix)
         user_notes = await db.list_notes()
         custom_instructions = await db.get_setting("custom_instructions", "")
         email_api_key = await db.get_setting("email_api_key", "")
@@ -869,6 +853,7 @@ async def run_turn(
         )
     except asyncio.CancelledError:
         cancelled = True
+        interrupted = True
         raise
     except Exception as exc:
         error_message = f"{type(exc).__name__}: {exc}"
@@ -877,6 +862,7 @@ async def run_turn(
         duration_ms = int((time.monotonic() - started) * 1000)
         content = "".join(all_content).strip()
         reasoning = "\n\n".join(all_reasoning).strip()
+        status = "interrupted" if interrupted else ("error" if error_message else "complete")
         # Persist the tool output the model actually ended the turn with (after
         # per-turn elision) so later turns can replay the work instead of
         # repeating it. New events already have ``output``; this also captures
@@ -890,7 +876,7 @@ async def run_turn(
         if not content and error_message:
             content = f"_Could not generate a response: {error_message}_"
         if not content and cancelled:
-            content = "_Stopped._"
+            content = "_Stopped._" if status == "complete" else "_Interrupted._"
         try:
             await db.update_message(
                 assistant_message_id,
@@ -909,6 +895,7 @@ async def run_turn(
                 ),
                 finish_reason=finish_reason or "",
                 truncated=truncated,
+                status=status,
             )
             await db.touch_chat(chat_id)
         except Exception as exc:
@@ -971,8 +958,8 @@ async def run_turn(
                     "version_id": final_version_id,
                     "version": final_version,
                     "versions": _strip_version_outputs(versions),
+                    "status": status,
                 }
             )
         except Exception:
             pass
-        finish_run(chat_id)

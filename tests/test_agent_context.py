@@ -8,10 +8,11 @@ from types import SimpleNamespace
 import pytest
 
 from nexus import agent
-from nexus.agent import build_context, run_turn, start_run
+from nexus.agent import build_context, run_turn
 from nexus.crypto import get_cipher
 from nexus.db import Database
 from nexus.prompt import system_prompt
+from nexus.runs import Run
 
 
 @pytest.fixture
@@ -196,7 +197,13 @@ async def test_run_turn_persists_tool_output_for_the_next_turn(db, monkeypatch):
     async def emit(event):
         events.append(event)
 
-    await run_turn(db, chat["id"], assistant["id"], emit, start_run(chat["id"]))
+    await run_turn(
+        db,
+        chat["id"],
+        assistant["id"],
+        emit,
+        Run(chat_id=chat["id"], message_id=assistant["id"]),
+    )
 
     stored = await db.get_message(assistant["id"])
     tool_event = stored["tool_events"][0]

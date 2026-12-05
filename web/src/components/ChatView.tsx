@@ -28,6 +28,7 @@ const BOTTOM_THRESHOLD = 4;
 export default function ChatView({
   messages,
   streaming,
+  reconnecting,
   streamingMessageId,
   historyBefore,
   historyStatus,
@@ -41,6 +42,7 @@ export default function ChatView({
 }: {
   messages: Message[];
   streaming: boolean;
+  reconnecting?: boolean;
   streamingMessageId: string | null;
   historyBefore: string | null;
   historyStatus: HistoryStatus;
@@ -210,6 +212,7 @@ export default function ChatView({
                 <MessageView
                   message={message}
                   streaming={streaming && message.id === streamingMessageId}
+                  reconnecting={reconnecting && message.id === streamingMessageId}
                   isLast={isLast}
                   isLastUser={isLastUser}
                   controllingUserVersionId={controllingVersions[index]}
@@ -217,7 +220,11 @@ export default function ChatView({
                   onEdit={isLastUser ? onEdit : undefined}
                   onOpenFile={onOpenFile}
                   onActivateVersion={handleActivateVersion}
-                  onContinue={message.truncated ? onContinue : undefined}
+                  onContinue={
+                    message.truncated || message.status === 'interrupted'
+                      ? onContinue
+                      : undefined
+                  }
                   onCloseVersionSwitchers={onCloseVersionSwitchers}
                 />
               </div>

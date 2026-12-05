@@ -58,6 +58,124 @@ type Boot = 'loading' | 'login' | 'ready' | 'error';
 
 const MOBILE_QUERY = '(max-width: 900px)';
 
+// Reconnect backoff for a stream that dropped while the app was frozen. The
+// backend run keeps going, so this only controls how quickly the UI catches up.
+const RECONNECT_DELAYS = [800, 1600, 3000, 6000, 10000];
+
+interface StreamRun {
+  chatId: string;
+  /** Message id currently rendered in the thread (may be a local placeholder). */
+  targetId: string;
+  /** Server assistant message id, learned from `meta`, `snapshot`, or a reload. */
+  serverId: string;
+  userLocalId?: string;
+  seq: number;
+  finished: boolean;
+  stopping: boolean;
+  reconnectAttempt: number;
+  /** Number of consecutive replay 404s (a pruned or restarted run). */
+  replayMisses: number;
+  /** The registry no longer has this run; treat the persisted tail as final. */
+  replayMissing: boolean;
+  controller: AbortController | null;
+  pending: { text: string; reasoning: string };
+  frame: number | null;
+  flush: () => void;
+  handleEvent: (event: StreamEvent) => void;
+  finish: () => void;
+  connectPost: (path: string, method: 'POST', body: Record<string, unknown> | undefined) => void;
+  connectResume: (after: number) => void;
+}
+
+interface BeginStreamOptions {
+  userLocalId?: string;
+  serverId?: string;
+  /** Keep the existing text on `meta` (used when continuing a reply). */
+  preserveOnMeta?: boolean;
+}
+
+type BeginStream = (
+  chatId: string,
+  targetId: string,
+  options?: BeginStreamOptions
+) => StreamRun;
+
+/** Map backend run statuses onto the status stored on a message row. */
+function messageStatus(raw: unknown, fallback: Message['status']): Message['status'] {
+  const value = String(raw ?? '');
+  if (value === 'running' || value === 'streaming') return 'streaming';
+  if (value === 'done' || value === 'cancelled' || value === 'complete') return 'complete';
+  if (value === 'error' || value === 'interrupted') return value;
+  return fallback;
+}
+
+/** Merge a freshly fetched chat tail with optimistic and partially streamed rows. */
+function mergeServerTail(
+  previous: Message[],
+  server: Message[],
+  targetId: string,
+  serverId: string,
+  userLocalId?: string,
+  activeId?: string
+): Message[] {
+  const firstSeq = server.find((message) => typeof message.seq === 'number')?.seq;
+  const keep =
+    typeof firstSeq === 'number'
+      ? previous.filter(
+          (message) => typeof message.seq === 'number' && message.seq < firstSeq
+        )
+      : [];
+  const localTarget = previous.find(
+    (message) => message.id === targetId || message.id === serverId
+  );
+  const localUser = userLocalId
+    ? previous.find((message) => message.id === userLocalId)
+    : undefined;
+  const fallbackId = targetId.startsWith('local-')
+    ? [...server].reverse().find((message) => message.role === 'assistant')?.id
+    : undefined;
+  const merged = server.map((message) => {
+    if (
+      message.role === 'assistant' &&
+      (message.id === serverId ||
+        message.id === targetId ||
+        message.id === activeId ||
+        message.id === fallbackId)
+    ) {
+      if (!localTarget) return message;
+      // Progress is saved every couple of seconds. Keep the richer local copy
+      // when it is ahead; replayed events fill any remaining gap.
+      return {
+        ...message,
+        content:
+          localTarget.content.length >= (message.content?.length ?? 0)
+            ? localTarget.content
+            : message.content,
+        reasoning:
+          localTarget.reasoning.length >= (message.reasoning?.length ?? 0)
+            ? localTarget.reasoning
+            : message.reasoning,
+        tool_events:
+          (localTarget.tool_events?.length ?? 0) > (message.tool_events?.length ?? 0)
+            ? localTarget.tool_events
+            : message.tool_events,
+      };
+    }
+    if (message.role === 'user' && localUser && message.content === localUser.content) {
+      return {
+        ...message,
+        attachments: localUser.attachments?.length ? localUser.attachments : message.attachments,
+      };
+    }
+    return message;
+  });
+  const missingUser =
+    localUser &&
+    !keep.some((message) => message.id === localUser.id) &&
+    !server.some((message) => message.role === 'user' && message.content === localUser.content);
+  return [...keep, ...merged, ...(missingUser ? [localUser] : [])];
+}
+
 // Enter-to-send assumes a physical keyboard. Touch-first devices (phones,
 // tablets, and the native app) use the send button instead so Return can
 // insert a newline. A touchscreen laptop with a trackpad still reports a fine
@@ -93,6 +211,7 @@ export default function App() {
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [streaming, setStreaming] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
   const [isMobile, setIsMobile] = useState(() => window.matchMedia(MOBILE_QUERY).matches);
   const [sidebarOpen, setSidebarOpen] = useState(() => !window.matchMedia(MOBILE_QUERY).matches);
   const [panel, setPanel] = useState<'tasks' | 'files' | null>(null);
@@ -115,6 +234,11 @@ export default function App() {
   const abortRef = useRef<AbortController | null>(null);
   const activeIdRef = useRef<string | null>(null);
   const streamingIdRef = useRef<string | null>(null);
+  const streamRunRef = useRef<StreamRun | null>(null);
+  const beginStreamRef = useRef<BeginStream | null>(null);
+  const reconnectStreamRef = useRef<() => Promise<void>>(async () => {});
+  const reconnectTimerRef = useRef<number | null>(null);
+  const reconnectInFlightRef = useRef(false);
   const chatLoadRef = useRef(0);
   const versionSwitcherCloseFnsRef = useRef(new Set<() => void>());
 
@@ -260,6 +384,35 @@ export default function App() {
     });
     return () => subscription.remove();
   }, [IS_NATIVE]);
+
+  // Android freezes the WebView and its sockets while the app is backgrounded.
+  // On return (or when the network comes back), refresh the chat tail and
+  // reattach to any run that is still active on the backend.
+  useEffect(() => {
+    const resume = () => {
+      if (streamRunRef.current) void reconnectStreamRef.current();
+    };
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') resume();
+    };
+    const onAppState = (state: { isActive: boolean }) => {
+      if (state.isActive) resume();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('online', resume);
+    if (IS_NATIVE) {
+      (NativeApp as any).addListener('appStateChange', onAppState);
+      (NativeApp as any).addListener('resume', resume);
+    }
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('online', resume);
+      if (IS_NATIVE) {
+        (NativeApp as any).removeListener('appStateChange', onAppState);
+        (NativeApp as any).removeListener('resume', resume);
+      }
+    };
+  }, []);
 
   const handleConnect = async (url: string) => {
     saveServerUrl(url);
@@ -447,6 +600,468 @@ export default function App() {
     }
   }, []);
 
+  const clearReconnectTimer = useCallback(() => {
+    if (reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+  }, []);
+
+  const finalizeStream = useCallback(
+    (run: StreamRun) => {
+      run.finished = true;
+      if (run.frame !== null) {
+        window.cancelAnimationFrame(run.frame);
+        run.frame = null;
+      }
+      run.pending.text = '';
+      run.pending.reasoning = '';
+      if (streamRunRef.current === run) streamRunRef.current = null;
+      if (streamingIdRef.current === run.targetId) streamingIdRef.current = null;
+      clearReconnectTimer();
+      setReconnecting(false);
+      setStreaming(false);
+      void refreshChats();
+    },
+    [clearReconnectTimer, refreshChats]
+  );
+
+  const scheduleReconnect = useCallback(() => {
+    const run = streamRunRef.current;
+    if (!run || run.finished || reconnectTimerRef.current !== null) return;
+    const delay = RECONNECT_DELAYS[Math.min(run.reconnectAttempt, RECONNECT_DELAYS.length - 1)];
+    run.reconnectAttempt += 1;
+    setReconnecting(true);
+    reconnectTimerRef.current = window.setTimeout(() => {
+      reconnectTimerRef.current = null;
+      void reconnectStreamRef.current();
+    }, delay);
+  }, []);
+
+  const beginStream: BeginStream = (chatId, targetId, options) => {
+    const run: StreamRun = {
+      chatId,
+      targetId,
+      serverId: options?.serverId ?? targetId,
+      userLocalId: options?.userLocalId,
+      seq: 0,
+      finished: false,
+      stopping: false,
+      reconnectAttempt: 0,
+      replayMisses: 0,
+      replayMissing: false,
+      controller: null,
+      pending: { text: '', reasoning: '' },
+      frame: null,
+      flush: () => {},
+      handleEvent: () => {},
+      finish: () => {},
+      connectPost: () => {},
+      connectResume: () => {},
+    };
+    streamRunRef.current = run;
+    streamingIdRef.current = targetId;
+    setStreaming(true);
+    setReconnecting(false);
+    clearReconnectTimer();
+
+    const scheduleFlush = () => {
+      if (run.frame === null) {
+        run.frame = window.requestAnimationFrame(() => {
+          run.frame = null;
+          run.flush();
+        });
+      }
+    };
+
+    run.flush = () => {
+      if (!run.pending.text && !run.pending.reasoning) return;
+      const text = run.pending.text;
+      const reasoning = run.pending.reasoning;
+      run.pending.text = '';
+      run.pending.reasoning = '';
+      // React runs functional updaters later; capture the id now so a later
+      // `meta` rename cannot make this update miss the row.
+      const targetId = run.targetId;
+      setMessages((previous) =>
+        previous.map((message) =>
+          message.id === targetId
+            ? {
+                ...message,
+                content: (message.content ?? '') + text,
+                reasoning: (message.reasoning ?? '') + reasoning,
+                status: 'streaming',
+                retry: undefined,
+              }
+            : message
+        )
+      );
+    };
+
+    run.finish = () => finalizeStream(run);
+
+    run.handleEvent = (event: StreamEvent) => {
+      run.reconnectAttempt = 0;
+      run.replayMisses = 0;
+      run.replayMissing = false;
+      if (typeof event.seq === 'number') run.seq = event.seq;
+      switch (event.type) {
+        case 'user_message': {
+          const message = event.message as Message;
+          if (run.userLocalId) {
+            const localId = run.userLocalId;
+            setMessages((previous) =>
+              previous.map((item) => (item.id === localId ? message : item))
+            );
+            run.userLocalId = undefined;
+          }
+          const chat = event.chat as Chat | undefined;
+          if (chat) {
+            setActiveChat(chat);
+            setChats((previous) =>
+              previous.map((item) => (item.id === chat.id ? { ...item, ...chat } : item))
+            );
+          }
+          break;
+        }
+        case 'meta': {
+          const targetId = run.targetId;
+          const messageId = String(event.message_id ?? targetId);
+          const versionId = String(event.version_id ?? '');
+          const versions = event.versions as Message['versions'];
+          const clearContent = !options?.preserveOnMeta;
+          setMessages((previous) =>
+            previous.map((message) =>
+              message.id === targetId
+                ? {
+                    ...message,
+                    id: messageId,
+                    status: 'streaming',
+                    ...(clearContent ? { content: '', reasoning: '', tool_events: [] } : {}),
+                    ...(versionId ? { active_version_id: versionId } : {}),
+                    ...(versions ? { versions } : {}),
+                  }
+                : message
+            )
+          );
+          run.targetId = messageId;
+          run.serverId = messageId;
+          streamingIdRef.current = messageId;
+          break;
+        }
+        case 'snapshot': {
+          const targetId = run.targetId;
+          const messageId = String(event.message_id ?? run.serverId ?? targetId);
+          const content = String(event.content ?? '');
+          const reasoning = String(event.reasoning ?? '');
+          const toolEvents = (event.tool_events as Message['tool_events']) ?? [];
+          const status = messageStatus(event.status, 'streaming');
+          const versionId = String(event.version_id ?? '');
+          const versions = event.versions as Message['versions'];
+          setMessages((previous) => {
+            let found = false;
+            const next = previous.map((message) => {
+              if (message.id !== targetId && message.id !== messageId) return message;
+              found = true;
+              return {
+                ...message,
+                id: messageId,
+                content,
+                reasoning,
+                tool_events: toolEvents,
+                duration_ms: Number(event.duration_ms ?? message.duration_ms ?? 0) || undefined,
+                status,
+                ...(versionId ? { active_version_id: versionId } : {}),
+                ...(versions ? { versions } : {}),
+              };
+            });
+            if (!found) {
+              next.push({
+                id: messageId,
+                role: 'assistant',
+                content,
+                reasoning,
+                tool_events: toolEvents,
+                attachments: [],
+                created_at: new Date().toISOString(),
+                duration_ms: Number(event.duration_ms ?? 0) || undefined,
+                status,
+                active_version_id: versionId || undefined,
+                versions,
+              });
+            }
+            return next;
+          });
+          run.targetId = messageId;
+          run.serverId = messageId;
+          streamingIdRef.current = messageId;
+          break;
+        }
+        case 'title': {
+          const newTitle = String(event.title ?? '');
+          const id = String(event.chat_id ?? '');
+          if (newTitle && id) {
+            setActiveChat((previous) => (previous ? { ...previous, title: newTitle } : previous));
+            setChats((previous) =>
+              previous.map((item) => (item.id === id ? { ...item, title: newTitle } : item))
+            );
+          }
+          break;
+        }
+        case 'delta': {
+          run.pending.text += String(event.text ?? '');
+          scheduleFlush();
+          break;
+        }
+        case 'reasoning': {
+          run.pending.reasoning += String(event.text ?? '');
+          scheduleFlush();
+          break;
+        }
+        case 'retry': {
+          run.flush();
+          const targetId = run.targetId;
+          setMessages((previous) =>
+            previous.map((message) =>
+              message.id === targetId
+                ? {
+                    ...message,
+                    retry: {
+                      attempt: Number(event.attempt ?? 0) || 1,
+                      max_attempts: Number(event.max_attempts ?? 0) || 1,
+                      delay_ms: Number(event.delay_ms ?? 0) || 0,
+                      message: String(event.message ?? ''),
+                    },
+                  }
+                : message
+            )
+          );
+          break;
+        }
+        case 'tool_call': {
+          run.flush();
+          const targetId = run.targetId;
+          setMessages((previous) =>
+            previous.map((message) =>
+              message.id === targetId
+                ? {
+                    ...message,
+                    tool_events: [
+                      ...(message.tool_events ?? []),
+                      {
+                        id: String(event.id ?? ''),
+                        name: String(event.name ?? 'tool'),
+                        args: (event.args as Record<string, unknown>) ?? {},
+                        status: 'running',
+                      },
+                    ],
+                  }
+                : message
+            )
+          );
+          break;
+        }
+        case 'tool_result': {
+          const targetId = run.targetId;
+          setMessages((previous) =>
+            previous.map((message) =>
+              message.id === targetId
+                ? {
+                    ...message,
+                    tool_events: (message.tool_events ?? []).map((tool) =>
+                      tool.id === String(event.id ?? '')
+                        ? {
+                            ...tool,
+                            status: 'done',
+                            ok: Boolean(event.ok),
+                            summary: String(event.summary ?? ''),
+                            duration: Number(event.duration ?? 0) || undefined,
+                            data: event.data as typeof tool.data,
+                          }
+                        : tool
+                    ),
+                  }
+                : message
+            )
+          );
+          break;
+        }
+        case 'tasks': {
+          setTasks((event.tasks as TaskItem[]) ?? []);
+          setGoal(String(event.goal ?? ''));
+          break;
+        }
+        case 'error': {
+          const text = String(event.message ?? 'Something went wrong.');
+          notify(text);
+          const targetId = run.targetId;
+          setMessages((previous) =>
+            previous.map((message) =>
+              message.id === targetId
+                ? { ...message, error: text, status: 'error', retry: undefined }
+                : message
+            )
+          );
+          break;
+        }
+        case 'done': {
+          if (run.frame !== null) {
+            window.cancelAnimationFrame(run.frame);
+            run.frame = null;
+          }
+          run.pending.text = '';
+          run.pending.reasoning = '';
+          const finalContent = String(event.content ?? '');
+          const finalReasoning = String(event.reasoning ?? '');
+          const finalTools = (event.tool_events as Message['tool_events']) ?? [];
+          const cancelled = Boolean(event.cancelled);
+          const status = messageStatus(event.status, 'complete');
+          const targetId = run.targetId;
+          const serverId = run.serverId;
+          const versionId = String(event.version_id ?? '');
+          const versions = event.versions as Message['versions'];
+          setMessages((previous) =>
+            previous.map((message) =>
+              message.id === targetId
+                ? {
+                    ...message,
+                    id: serverId || message.id,
+                    content:
+                      finalContent ||
+                      message.content ||
+                      (cancelled ? '_Stopped._' : '_No response._'),
+                    reasoning: finalReasoning || message.reasoning,
+                    tool_events: finalTools.length ? finalTools : message.tool_events,
+                    duration_ms: Number(event.duration_ms ?? message.duration_ms ?? 0) || undefined,
+                    status,
+                    error: status === 'error' ? message.error : undefined,
+                    retry: undefined,
+                    ...(versions ? { versions } : {}),
+                    ...(versionId ? { active_version_id: versionId } : {}),
+                  }
+                : message
+            )
+          );
+          run.finish();
+          break;
+        }
+        default:
+          break;
+      }
+    };
+
+    const listen = (url: string, init: RequestInit) => {
+      run.controller?.abort();
+      const controller = new AbortController();
+      run.controller = controller;
+      abortRef.current = controller;
+      void streamRequest(url, init, run.handleEvent, controller.signal)
+        .then(() => {
+          if (!run.finished) scheduleReconnect();
+        })
+        .catch((error) => {
+          if (error instanceof DOMException && error.name === 'AbortError') return;
+          if (error instanceof ApiError && error.status === 401) {
+            setBoot('login');
+            return;
+          }
+          if (error instanceof ApiError && error.status === 404 && !run.finished) {
+            // The registry pruned or lost the run (for example after a server
+            // restart). Refetch the tail; a second miss finalises from the
+            // persisted message instead of retrying forever.
+            run.replayMisses += 1;
+            if (run.replayMisses >= 2) run.replayMissing = true;
+            void reconnectStreamRef.current();
+            return;
+          }
+          if (!run.finished) scheduleReconnect();
+        })
+        .finally(() => {
+          if (run.controller === controller) run.controller = null;
+          if (abortRef.current === controller) abortRef.current = null;
+        });
+    };
+
+    run.connectPost = (path, method, body) => {
+      listen(path, {
+        method,
+        body: body ? JSON.stringify(body) : undefined,
+      });
+    };
+    run.connectResume = (after) => {
+      listen(`/api/chats/${chatId}/runs/${run.serverId}/stream?after=${after}`, {
+        method: 'GET',
+      });
+    };
+    return run;
+  };
+  beginStreamRef.current = beginStream;
+
+  const reconnectStream = useCallback(async () => {
+    const run = streamRunRef.current;
+    if (!run || run.finished || reconnectInFlightRef.current) return;
+    reconnectInFlightRef.current = true;
+    clearReconnectTimer();
+    if (run.frame !== null) {
+      window.cancelAnimationFrame(run.frame);
+      run.frame = null;
+    }
+    run.flush();
+    run.controller?.abort();
+    run.controller = null;
+    setReconnecting(!run.stopping);
+    if (run.stopping) {
+      // The stop request may have been sent while the socket was frozen; send
+      // it again so the server definitely cancels the turn.
+      void fetch(`/api/chats/${run.chatId}/stop`, { method: 'POST' }).catch(() => {});
+    }
+    try {
+      const page = await fetchChatPage(run.chatId);
+      if (streamRunRef.current !== run || run.finished) return;
+      setActiveChat((previous) =>
+        previous && previous.id === page.chat.id ? page.chat : previous
+      );
+      setTasks(page.tasks);
+      setGoal(page.chat.goal || '');
+      const previousServerId = run.serverId;
+      const active = run.replayMissing ? null : page.active_run ?? null;
+      setMessages((previous) =>
+        mergeServerTail(
+          previous,
+          page.messages,
+          run.targetId,
+          run.serverId,
+          run.userLocalId,
+          active?.message_id
+        )
+      );
+      if (active) {
+        const assistant = page.messages.find((message) => message.id === active.message_id);
+        if (assistant) {
+          run.targetId = assistant.id;
+          run.serverId = assistant.id;
+          streamingIdRef.current = assistant.id;
+        }
+        setStreaming(true);
+        setReconnecting(false);
+        const sameRun = active.message_id === previousServerId;
+        run.connectResume(sameRun ? run.seq : 0);
+        return;
+      }
+      // No backend run: the turn finished (or the process restarted) while we
+      // were away. The persisted tail above is the final state.
+      finalizeStream(run);
+    } catch {
+      if (streamRunRef.current === run && !run.finished) {
+        setReconnecting(true);
+        scheduleReconnect();
+      }
+    } finally {
+      reconnectInFlightRef.current = false;
+    }
+  }, [clearReconnectTimer, finalizeStream, scheduleReconnect]);
+  reconnectStreamRef.current = reconnectStream;
+
   const toggleSidebar = useCallback(() => {
     if (!sidebarOpen) void refreshChats();
     setSidebarOpen((value) => !value);
@@ -454,6 +1069,10 @@ export default function App() {
 
   const resetToNew = useCallback(() => {
     chatLoadRef.current += 1;
+    clearReconnectTimer();
+    const run = streamRunRef.current;
+    if (run) run.finished = true;
+    streamRunRef.current = null;
     if (abortRef.current) {
       abortRef.current.abort();
       abortRef.current = null;
@@ -461,6 +1080,7 @@ export default function App() {
     const id = activeIdRef.current;
     if (id) void fetch(`/api/chats/${id}/stop`, { method: 'POST' }).catch(() => {});
     setStreaming(false);
+    setReconnecting(false);
     streamingIdRef.current = null;
     setActiveChat(null);
     activeIdRef.current = null;
@@ -476,7 +1096,7 @@ export default function App() {
     setFiles([]);
     window.history.pushState({}, '', '/');
     window.setTimeout(() => inputRef.current?.focus(), 50);
-  }, [resetHistory]);
+  }, [clearReconnectTimer, resetHistory]);
 
   const loadChat = useCallback(
     async (id: string) => {
@@ -505,6 +1125,14 @@ export default function App() {
         setEditingMessageId(null);
         window.history.pushState({}, '', `?c=${data.chat.id}`);
         if (window.innerWidth < 900) setSidebarOpen(false);
+        // Reopen the stream for a turn that is still running on the backend
+        // (for example after the Android WebView was frozen and recreated).
+        if (data.active_run) {
+          const run = beginStreamRef.current?.(id, data.active_run.message_id, {
+            serverId: data.active_run.message_id,
+          });
+          run?.connectResume(0);
+        }
       } catch (error) {
         if (request === chatLoadRef.current) {
           notify(error instanceof Error ? error.message : 'Could not open that chat.');
@@ -584,7 +1212,8 @@ export default function App() {
     method: 'POST',
     body: Record<string, unknown> | undefined,
     userLocalId?: string,
-    targetAssistantId?: string
+    targetAssistantId?: string,
+    preserveContent = false
   ) => {
     chatLoadRef.current += 1;
     // When targetAssistantId is given we stream a new version into an existing
@@ -592,9 +1221,6 @@ export default function App() {
     // placeholder, so previous versions stay available as alternate timelines.
     const localAssistantId = `local-a-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const targetId = targetAssistantId ?? localAssistantId;
-    streamingIdRef.current = targetId;
-    let serverAssistantId = targetAssistantId ?? localAssistantId;
-
     if (!targetAssistantId) {
       const placeholder: Message = {
         id: localAssistantId,
@@ -604,258 +1230,16 @@ export default function App() {
         tool_events: [],
         attachments: [],
         created_at: new Date().toISOString(),
+        status: 'streaming',
       };
       setMessages((previous) => [...previous, placeholder]);
-    } else {
-      // Regenerating into an existing assistant message: keep the previous
-      // content visible until the server confirms the new run (the meta
-      // event). Destroying a good answer before the replacement is guaranteed
-      // feels like data loss if the stream then fails.
     }
-    setStreaming(true);
-
-    const pending = { text: '', reasoning: '' };
-    let frame: number | null = null;
-
-    const flush = () => {
-      frame = null;
-      if (!pending.text && !pending.reasoning) return;
-      const text = pending.text;
-      const reasoning = pending.reasoning;
-      pending.text = '';
-      pending.reasoning = '';
-      setMessages((previous) =>
-        previous.map((message) =>
-          message.id === targetId
-            ? {
-                ...message,
-                content: message.content + text,
-                reasoning: message.reasoning + reasoning,
-                retry: undefined,
-              }
-            : message
-        )
-      );
-    };
-
-    const schedule = () => {
-      if (frame === null) frame = window.requestAnimationFrame(flush);
-    };
-
-    const handleEvent = (event: StreamEvent) => {
-      switch (event.type) {
-        case 'user_message': {
-          const message = event.message as Message;
-          if (userLocalId) {
-            setMessages((previous) =>
-              previous.map((item) => (item.id === userLocalId ? message : item))
-            );
-          }
-          const chat = event.chat as Chat | undefined;
-          if (chat) {
-            setActiveChat(chat);
-            setChats((previous) =>
-              previous.map((item) => (item.id === chat.id ? { ...item, ...chat } : item))
-            );
-          }
-          break;
-        }
-        case 'meta': {
-          serverAssistantId = String(event.message_id ?? localAssistantId);
-          // When streaming into an existing assistant message, switch it to the
-          // new (empty, streaming) version so previous versions stay switchable.
-          if (targetAssistantId && String(event.message_id) === targetAssistantId) {
-            setMessages((previous) =>
-              previous.map((message) =>
-                message.id === targetAssistantId
-                  ? {
-                      ...message,
-                      content: '',
-                      active_version_id: String(
-                        event.version_id ?? message.active_version_id ?? ''
-                      ),
-                      versions: (event.versions as Message['versions']) ?? message.versions,
-                    }
-                  : message
-              )
-            );
-          }
-          break;
-        }
-        case 'title': {
-          const newTitle = String(event.title ?? '');
-          const id = String(event.chat_id ?? '');
-          if (newTitle && id) {
-            setActiveChat((previous) => (previous ? { ...previous, title: newTitle } : previous));
-            setChats((previous) =>
-              previous.map((item) => (item.id === id ? { ...item, title: newTitle } : item))
-            );
-          }
-          break;
-        }
-        case 'delta': {
-          pending.text += String(event.text ?? '');
-          schedule();
-          break;
-        }
-        case 'reasoning': {
-          pending.reasoning += String(event.text ?? '');
-          schedule();
-          break;
-        }
-        case 'retry': {
-          flush();
-          setMessages((previous) =>
-            previous.map((message) =>
-              message.id === targetId
-                ? {
-                    ...message,
-                    retry: {
-                      attempt: Number(event.attempt ?? 0) || 1,
-                      max_attempts: Number(event.max_attempts ?? 0) || 1,
-                      delay_ms: Number(event.delay_ms ?? 0) || 0,
-                      message: String(event.message ?? ''),
-                    },
-                  }
-                : message
-            )
-          );
-          break;
-        }
-        case 'tool_call': {
-          flush();
-          setMessages((previous) =>
-            previous.map((message) =>
-              message.id === targetId
-                ? {
-                    ...message,
-                    tool_events: [
-                      ...message.tool_events,
-                      {
-                        id: String(event.id ?? ''),
-                        name: String(event.name ?? 'tool'),
-                        args: (event.args as Record<string, unknown>) ?? {},
-                        status: 'running',
-                      },
-                    ],
-                  }
-                : message
-            )
-          );
-          break;
-        }
-        case 'tool_result': {
-          setMessages((previous) =>
-            previous.map((message) =>
-              message.id === targetId
-                ? {
-                    ...message,
-                    tool_events: message.tool_events.map((tool) =>
-                      tool.id === String(event.id ?? '')
-                        ? {
-                            ...tool,
-                            status: 'done',
-                            ok: Boolean(event.ok),
-                            summary: String(event.summary ?? ''),
-                            duration: Number(event.duration ?? 0) || undefined,
-                            data: event.data as typeof tool.data,
-                          }
-                        : tool
-                    ),
-                  }
-                : message
-            )
-          );
-          break;
-        }
-        case 'tasks': {
-          setTasks((event.tasks as TaskItem[]) ?? []);
-          setGoal(String(event.goal ?? ''));
-          break;
-        }
-        case 'error': {
-          const text = String(event.message ?? 'Something went wrong.');
-          notify(text);
-          setMessages((previous) =>
-            previous.map((message) =>
-              message.id === targetId ? { ...message, error: text, retry: undefined } : message
-            )
-          );
-          break;
-        }
-        case 'done': {
-          if (frame !== null) {
-            window.cancelAnimationFrame(frame);
-            frame = null;
-          }
-          pending.text = '';
-          pending.reasoning = '';
-          const finalContent = String(event.content ?? '');
-          const finalReasoning = String(event.reasoning ?? '');
-          const finalTools = (event.tool_events as Message['tool_events']) ?? [];
-          const cancelled = Boolean(event.cancelled);
-          setMessages((previous) =>
-            previous.map((message) =>
-              message.id === targetId
-                ? {
-                    ...message,
-                    id: serverAssistantId,
-                    content:
-                      finalContent ||
-                      (cancelled || message.content ? message.content : '_Stopped._'),
-                    reasoning: finalReasoning || message.reasoning,
-                    tool_events: finalTools.length ? finalTools : message.tool_events,
-                    duration_ms: Number(event.duration_ms ?? message.duration_ms ?? 0) || undefined,
-                    retry: undefined,
-                  }
-                : message
-            )
-          );
-          setStreaming(false);
-          streamingIdRef.current = null;
-          void refreshChats();
-          break;
-        }
-        default:
-          break;
-      }
-    };
-
-    const controller = new AbortController();
-    abortRef.current = controller;
-
-    void streamRequest(
-      path,
-      {
-        method,
-        body: body ? JSON.stringify(body) : undefined,
-      },
-      handleEvent,
-      controller.signal
-    )
-      .catch((error) => {
-        if (error instanceof DOMException && error.name === 'AbortError') return;
-        if (error instanceof ApiError && error.status === 401) {
-          setBoot('login');
-          return;
-        }
-        notify(error instanceof Error ? error.message : 'The response stream failed.');
-      })
-      .finally(() => {
-        if (abortRef.current === controller) abortRef.current = null;
-        setStreaming(false);
-        streamingIdRef.current = null;
-        setMessages((previous) =>
-          previous.map((message) =>
-            message.id === targetId && !message.content && !message.tool_events.length
-              ? { ...message, content: '_No response._', retry: undefined }
-              : message.id === targetId
-                ? { ...message, retry: undefined }
-                : message
-          )
-        );
-        void refreshChats();
-      });
+    const run = beginStream(chatId, targetId, {
+      userLocalId,
+      serverId: targetAssistantId ?? localAssistantId,
+      preserveOnMeta: preserveContent,
+    });
+    run.connectPost(path, method, body);
   };
 
   const send = async () => {
@@ -991,19 +1375,27 @@ export default function App() {
       'POST',
       { model_id: selectedModel?.model_id ?? '' },
       undefined,
-      messageId
+      messageId,
+      true
     );
   };
 
   const handleActivateVersion = useCallback(
     async (_direction: 'next' | 'prev', messageId: string, versionId: string) => {
-      // Abort any in-flight stream so its `done` event can't race with the
-      // version switch and write to a stale target message.
+      // Abandon any in-flight stream so its `done` event can't race with the
+      // version switch and write to a stale target message. The server run is
+      // stopped explicitly; no reconnect is scheduled.
       const id = activeIdRef.current;
       if (id) void fetch(`/api/chats/${id}/stop`, { method: 'POST' }).catch(() => {});
+      const run = streamRunRef.current;
+      if (run) run.finished = true;
+      streamRunRef.current = null;
+      clearReconnectTimer();
       abortRef.current?.abort();
       abortRef.current = null;
+      setReconnecting(false);
       setStreaming(false);
+      streamingIdRef.current = null;
       try {
         const data = await api<{ messages: Message[] }>(
           `/api/messages/${messageId}/versions/${versionId}/activate`,
@@ -1030,7 +1422,7 @@ export default function App() {
         notify(error instanceof Error ? error.message : 'Could not switch versions.');
       }
     },
-    [notify, setMessages]
+    [clearReconnectTimer, notify, setMessages]
   );
 
   const editMessage = useCallback((message: Message) => {
@@ -1041,20 +1433,23 @@ export default function App() {
   }, []);
 
   const stopStream = () => {
-    const id = activeIdRef.current;
+    const run = streamRunRef.current;
+    const id = run?.chatId ?? activeIdRef.current;
     if (id) void fetch(`/api/chats/${id}/stop`, { method: 'POST' }).catch(() => {});
-    abortRef.current?.abort();
-    abortRef.current = null;
-    setStreaming(false);
-    const streamingId = streamingIdRef.current;
-    setMessages((previous) =>
-      previous.map((message) =>
-        message.id === streamingId
-          ? { ...message, content: message.content || '_Stopped._', retry: undefined }
-          : message
-      )
-    );
-    streamingIdRef.current = null;
+    if (!run) {
+      setStreaming(false);
+      return;
+    }
+    run.stopping = true;
+    // Abort only our reader. The backend keeps the run long enough to finish
+    // with a cancelled `done` event, which the reconnect below collects.
+    run.controller?.abort();
+    run.controller = null;
+    clearReconnectTimer();
+    reconnectTimerRef.current = window.setTimeout(() => {
+      reconnectTimerRef.current = null;
+      void reconnectStreamRef.current();
+    }, 400);
   };
 
   const upload = async (incoming: FileList | File[]) => {
@@ -1335,6 +1730,7 @@ export default function App() {
               key={activeChat?.id}
               messages={messages}
               streaming={streaming}
+              reconnecting={reconnecting}
               streamingMessageId={streamingIdRef.current}
               historyBefore={historyBefore}
               historyStatus={historyStatus}

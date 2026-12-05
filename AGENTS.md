@@ -64,6 +64,7 @@ React UI (web/src)  <== HTTP/SSE /api ==>  FastAPI backend (src/nexus)
 | `db.py` | SQLite persistence (aiosqlite), schema, migrations, encryption |
 | `crypto.py` | Fernet at-rest encryption for sensitive DB fields |
 | `agent.py` | Streaming tool-use loop: context building, tool calling, SSE emission, title generation |
+| `runs.py` | Backend-owned `Run`/`RunRegistry`: replayable event log, subscribers, progress persistence, cancellation |
 | `providers.py` | Provider registry, named API-key accounts, model/account resolution, streaming client |
 | `retry.py` | `RetryPolicy`, `parse_retry_after_ms`, `is_retryable`, `next_delay` |
 | `prompt.py` | System prompt |
@@ -101,14 +102,14 @@ React + TypeScript + Vite, packaged with Capacitor for Android
 ### One chat turn (data flow)
 
 1. Frontend `POST /api/chats/{chat_id}/messages` with content + attachments.
-2. Backend creates a user message and assistant message (version 1), starts a run, returns an SSE stream.
+2. Backend creates a user message and assistant message (version 1, status `streaming`), registers a backend-owned run, and returns an SSE stream.
 3. `agent.run_turn` builds context from the DB (recent window, ≤350k chars,
    ≤70 messages, ≤6 images), replaying earlier reasoning, tool calls, and tool
    results, and adds the system prompt (with user notes, custom instructions,
    and the live goal/task list), then streams from the provider.
 4. On tool calls, the backend executes the tool, emits `tool_call`/`tool_result` SSE events, appends tool messages, and continues the loop (up to `max_tool_steps`).
-5. On completion, `update_message` writes the active version, a title is generated on the first turn, and a `done` event is emitted with version info.
-6. Frontend renders deltas, reasoning, tool events, and the version switcher.
+5. Progress is persisted every ~2 seconds and at tool boundaries. On completion, `update_message` writes the active version with `complete`, `error`, or `interrupted`, a title is generated on the first turn, and a `done` event is emitted with version info.
+6. Frontend renders deltas, reasoning, tool events, and the version switcher. A dropped socket reattaches via `GET /api/chats/{chat_id}/runs/{message_id}/stream?after=<seq>`; a disconnect never cancels the run.
 
 ### Database & storage
 
@@ -130,6 +131,8 @@ React + TypeScript + Vite, packaged with Capacitor for Android
 
 - Single-user by design: no multi-tenant isolation. Run one instance per
   person, each with its own database and encryption key.
+- Run the backend with a single Uvicorn worker. The run registry and replay
+  event log are in-process; multiple workers would each own different runs.
 - `data/`, `*.db`, `.env`, and key files are gitignored.
 - The sandbox protects your home directory and keys from the model's code,
   **not** the app process from you.

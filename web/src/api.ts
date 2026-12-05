@@ -91,8 +91,10 @@ export async function streamRequest(
           if (!payload || payload === '[DONE]') continue;
           try {
             onEvent(withFileUrls(JSON.parse(payload) as StreamEvent));
-          } catch {
-            // A malformed keepalive should never break the conversation.
+          } catch (error) {
+            // A malformed keepalive should never break the conversation, but
+            // handler bugs must be visible instead of silently dropping events.
+            console.error('Failed to handle stream event', error, payload);
           }
         }
         boundary = buffer.indexOf('\n\n');

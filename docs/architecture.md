@@ -36,6 +36,7 @@ Nexus is a single FastAPI process serving a React UI. This document describes th
 | `db.py` | SQLite persistence (aiosqlite), schema, migrations, encryption |
 | `crypto.py` | Fernet at-rest encryption for sensitive DB fields |
 | `agent.py` | Streaming tool-use loop: context building, tool calling, SSE emission, title generation |
+| `runs.py` | Backend-owned `Run`/`RunRegistry`: event log, replay, subscribers, progress persistence, cancellation |
 | `providers.py` | Provider registry, named API-key accounts, model/account resolution, OpenAI-compatible streaming client |
 | `retry.py` | Retry/rate-limit handling: `RetryPolicy`, `parse_retry_after_ms`, `is_retryable`, `next_delay` |
 | `prompt.py` | System prompt |
@@ -72,11 +73,21 @@ React + TypeScript + Vite, packaged with Capacitor for Android.
 ## Data flow — one chat turn
 
 1. Frontend `POST /api/chats/{chat_id}/messages` with content + attachments, plus optional `model` and `provider`.
-2. Backend resolves the chat's model/provider against the model catalog (`model_catalog` table) and streams from the chosen provider.
+2. Backend resolves the chat's model/provider against the model catalog (`model_catalog` table), creates the user message and a `streaming` assistant message, and registers a backend-owned run in `RunRegistry`.
 3. `agent.run_turn` builds context from the database (recent window, up to 350k chars, ≤70 messages, ≤6 images). Earlier assistant turns are replayed with their reasoning, tool calls, and tool results, and the persisted goal/task list is added to the system prompt, so a continuation does not restart from a blank slate. The system prompt also carries user notes and custom instructions.
 4. On tool calls, the backend executes the tool, emits `tool_call`/`tool_result` SSE events, appends tool messages to the context, and continues the loop (up to `max_tool_steps`). When the budget is exhausted, the final answer is a handoff that names what is done, what remains, and the next step; the tool results are persisted for the next turn.
-5. On completion, `update_message` writes the active version, a title is generated on the first turn, and a `done` event is emitted with version info.
-6. Frontend renders deltas, reasoning, tool events, and the version switcher.
+5. While streaming, the run persists partial content, reasoning, and tool events every couple of seconds and at tool boundaries. On completion, `update_message` writes the active version with `complete`, `error`, or `interrupted`, a title is generated on the first turn, and a `done` event is emitted with version info.
+6. Frontend renders deltas, reasoning, tool events, and the version switcher. If the socket drops, it reattaches with the last seen `seq` (or a snapshot) instead of failing the turn.
+
+## Background-safe runs
+
+Runs are owned by `RunRegistry`, not by the HTTP request that started them. Each `Run` owns its `run_turn` task, a monotonically sequenced event log, subscriber queues, aggregate content/reasoning/tool state, and a cancel event. A client disconnect only unsubscribes; `POST /api/chats/{chat_id}/stop` is the only user cancellation.
+
+`GET /api/chats/{chat_id}/runs/{message_id}/stream?after=<seq>` replays events after a cursor and then follows live events. A zero or stale cursor returns a `snapshot` with the full current state, so a reload never duplicates deltas. Terminal runs stay replayable for ten minutes (`TERMINAL_TTL`), then return `404`; the frontend refetches the persisted chat.
+
+`GET /api/chats/{chat_id}` includes `active_run` so the app can reattach after a reload or Android WebView recreation. The frontend reconnects on `visibilitychange`, `online`, Capacitor `appStateChange`, and `resume`, with backoff. The 15-second SSE comment is only a liveness ping.
+
+Because the registry is in-process, run this app with a single Uvicorn worker, which matches the single-user design. A backend restart cannot resume generation: startup marks orphaned `streaming` versions `interrupted`, and the UI offers Continue or Regenerate.
 
 ## Database
 

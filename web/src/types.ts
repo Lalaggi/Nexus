@@ -69,7 +69,7 @@ export interface ToolEvent {
 }
 
 export type VersionSource = 'original' | 'edit' | 'regenerate' | 'draft';
-export type VersionStatus = 'complete' | 'streaming' | 'error';
+export type VersionStatus = 'complete' | 'streaming' | 'error' | 'interrupted';
 
 export interface MessageVersion {
   id: string;
@@ -102,6 +102,7 @@ export interface Message {
   created_at: string;
   duration_ms?: number;
   seq?: number;
+  status?: VersionStatus;
   error?: string;
   retry?: RetryStatus;
   versions?: MessageVersion[];
@@ -252,5 +253,20 @@ export interface CustomModel {
 
 export interface StreamEvent {
   type: string;
+  seq?: number;
   [key: string]: unknown;
+}
+
+export interface ActiveRun {
+  message_id: string;
+  seq: number;
+  status: string;
+}
+
+export interface ChatPage {
+  chat: Chat;
+  messages: Message[];
+  tasks: TaskItem[];
+  next_before?: string | null;
+  active_run?: ActiveRun | null;
 }

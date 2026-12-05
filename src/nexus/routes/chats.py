@@ -26,10 +26,11 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from ..agent import RUNS, run_turn, start_run
+from ..agent import run_turn
 from ..config import CONFIG
 from ..db import Database
 from ..providers import ProviderError, resolve_provider, resolve_selection
+from ..runs import Run, RunConflict, RunRegistry
 from ..tools.files import unique_filename
 
 logger = logging.getLogger(__name__)
@@ -39,6 +40,21 @@ router = APIRouter(prefix="/api", tags=["chats"])
 
 def db_of(request: Request) -> Database:
     return request.app.state.db
+
+
+def runs_of(request: Request) -> RunRegistry:
+    registry = getattr(request.app.state, "runs", None)
+    if registry is None:
+        registry = RunRegistry()
+        request.app.state.runs = registry
+    return registry
+
+
+def _active_run_payload(registry: RunRegistry, chat_id: str) -> dict | None:
+    run = registry.active_for_chat(chat_id)
+    if run is None:
+        return None
+    return {"message_id": run.message_id, "seq": run.seq, "status": run.status}
 
 
 def _public_message(message: dict) -> dict:
@@ -142,6 +158,7 @@ async def get_chat(
         "chat": chat,
         "tasks": await db.list_tasks(chat_id),
         "model_available": model_available,
+        "active_run": _active_run_payload(runs_of(request), chat_id),
     }
     if limit is None and before is None:
         messages = await db.list_messages(chat_id)
@@ -170,6 +187,7 @@ async def delete_chat(request: Request, chat_id: str) -> dict:
     db = db_of(request)
     if await db.get_chat(chat_id) is None:
         raise HTTPException(404, "Chat not found")
+    await runs_of(request).cancel_chat_and_wait(chat_id)
     await db.delete_chat(chat_id)
     for directory in (
         CONFIG.chat_workspace_dir(chat_id),
@@ -203,59 +221,48 @@ async def patch_task(request: Request, task_id: str, body: TaskPatch) -> dict:
     return {"task": updated, "tasks": await db.list_tasks(task["chat_id"])}
 
 
-def _sse_stream(
+def _format_sse(event: dict) -> str:
+    seq = event.get("seq")
+    prefix = f"id: {seq}\n" if isinstance(seq, int) else ""
+    return f"{prefix}data: {json.dumps(event, ensure_ascii=False)}\n\n"
+
+
+def _sse_response(
     request: Request,
-    chat_id: str,
-    assistant_id: str,
-    state,
-    model_id: str | None = None,
-    first_event: dict | None = None,
-    continuation: bool = False,
+    run: Run,
+    *,
+    after: int = 0,
+    prefix: list[dict] | None = None,
 ) -> StreamingResponse:
+    """Stream a run's events without owning the run.
+
+    The 15 second comment is only a liveness check: a client that goes away
+    (Android freezing the WebView, a closed tab) simply unsubscribes.  Only an
+    explicit stop request sets the run's cancel event.
+    """
+
     async def generator():
-        queue: asyncio.Queue[dict | None] = asyncio.Queue()
-
-        async def emit(event: dict) -> None:
-            await queue.put(event)
-
-        task = asyncio.create_task(
-            run_turn(
-                db_of(request),
-                chat_id,
-                assistant_id,
-                emit,
-                state,
-                model_id=model_id,
-                continuation=continuation,
-            )
-        )
-
+        replay, queue = run.subscribe(after)
         try:
-            if first_event is not None:
-                yield f"data: {json.dumps(first_event, ensure_ascii=False)}\n\n"
+            for event in [*(prefix or []), *replay]:
+                yield _format_sse(event)
+                if event.get("type") == "done":
+                    return
             while True:
                 try:
                     event = await asyncio.wait_for(queue.get(), timeout=15)
                 except TimeoutError:
                     if await request.is_disconnected():
-                        state.cancel.set()
-                        task.cancel()
                         break
                     yield ": ping\n\n"
                     continue
                 if event is None:
                     break
-                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+                yield _format_sse(event)
                 if event.get("type") == "done":
                     break
         finally:
-            if not task.done():
-                state.cancel.set()
-                task.cancel()
-            try:
-                await asyncio.shield(task)
-            except (asyncio.CancelledError, Exception):
-                pass
+            run.unsubscribe(queue)
 
     return StreamingResponse(
         generator(),
@@ -266,6 +273,43 @@ def _sse_stream(
             "X-Accel-Buffering": "no",
         },
     )
+
+
+async def _begin_run(
+    request: Request,
+    chat_id: str,
+    message_id: str,
+    *,
+    model_id: str | None = None,
+    continuation: bool = False,
+    first_event: dict | None = None,
+    initial_content: str = "",
+) -> Run:
+    db = db_of(request)
+    registry = runs_of(request)
+    try:
+        run = await registry.create(
+            db,
+            chat_id,
+            message_id,
+            first_event=first_event,
+            initial_content=initial_content,
+        )
+    except RunConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    registry.start(
+        run,
+        lambda: run_turn(
+            db,
+            chat_id,
+            message_id,
+            run.emit,
+            run,
+            model_id=model_id,
+            continuation=continuation,
+        ),
+    )
+    return run
 
 
 async def _prepare_attachments(
@@ -322,7 +366,7 @@ async def send_message(request: Request, chat_id: str, body: SendMessage):
     chat = await db.get_chat(chat_id)
     if chat is None:
         raise HTTPException(404, "Chat not found")
-    if chat_id in RUNS:
+    if runs_of(request).active_for_chat(chat_id) is not None:
         raise HTTPException(409, "This conversation is already generating a response.")
     attachments = await _prepare_attachments(db, body.attachment_ids, chat_id)
     if not body.content.strip() and not attachments:
@@ -355,28 +399,45 @@ async def send_message(request: Request, chat_id: str, body: SendMessage):
         "assistant",
         "",
         reply_to_version_id=user_message.get("active_version_id", ""),
+        status="streaming",
         model=resolved.model_id,
         provider=resolved.provider.id,
         model_label=resolved.name,
     )
-    state = start_run(chat_id)
-    return _sse_stream(
+    first_event = {
+        "type": "user_message",
+        "message": user_message,
+        "chat": chat,
+        "provider": resolved.provider.id,
+        "provider_label": resolved.provider.label,
+        "account": resolved.account_label,
+        "account_id": resolved.account_id,
+        "model": resolved.name,
+        "model_id": resolved.model_id,
+    }
+    try:
+        run = await _begin_run(
+            request,
+            chat_id,
+            nexus["id"],
+            model_id=selected_model,
+            first_event=first_event,
+        )
+    except HTTPException:
+        # The optimistic rows would otherwise linger as an empty streaming
+        # reply if another request won the race for this chat.
+        await db.delete_message(nexus["id"])
+        await db.delete_message(user_message["id"])
+        raise
+    # ``first_event`` is already sent as the prefix; replay from just after it
+    # rather than from the run's current seq, which could skip early meta or
+    # delta events emitted between starting the task and opening the stream.
+    after = int((run.first_event or {}).get("seq") or 0)
+    return _sse_response(
         request,
-        chat_id,
-        nexus["id"],
-        state,
-        model_id=selected_model,
-        first_event={
-            "type": "user_message",
-            "message": user_message,
-            "chat": chat,
-            "provider": resolved.provider.id,
-            "provider_label": resolved.provider.label,
-            "account": resolved.account_label,
-            "account_id": resolved.account_id,
-            "model": resolved.name,
-            "model_id": resolved.model_id,
-        },
+        run,
+        after=after,
+        prefix=[run.first_event] if run.first_event is not None else [first_event],
     )
 
 
@@ -386,7 +447,7 @@ async def regenerate(request: Request, chat_id: str, body: RegenerateBody | None
     chat = await db.get_chat(chat_id)
     if chat is None:
         raise HTTPException(404, "Chat not found")
-    if chat_id in RUNS:
+    if runs_of(request).active_for_chat(chat_id) is not None:
         raise HTTPException(409, "This conversation is already generating a response.")
     messages = await db.list_messages(chat_id)
     if not messages:
@@ -434,6 +495,7 @@ async def regenerate(request: Request, chat_id: str, body: RegenerateBody | None
             break
 
     if assistant is not None:
+        previous_version_id = assistant.get("active_version_id", "")
         assistant_message = await db.create_message_version(
             assistant["id"],
             content="",
@@ -447,6 +509,7 @@ async def regenerate(request: Request, chat_id: str, body: RegenerateBody | None
         if assistant_message is None:
             raise HTTPException(404, "Assistant message not found")
     else:
+        previous_version_id = ""
         assistant_message = await db.add_message(
             chat_id,
             "assistant",
@@ -459,16 +522,25 @@ async def regenerate(request: Request, chat_id: str, body: RegenerateBody | None
             model_label=resolved.name,
         )
 
-    state = start_run(chat_id)
-    return _sse_stream(
-        request,
-        chat_id,
-        assistant_message["id"],
-        state,
-        model_id=selected_model,
-    )
+    try:
+        run = await _begin_run(
+            request,
+            chat_id,
+            assistant_message["id"],
+            model_id=selected_model,
+        )
+    except HTTPException:
+        # Another request won the race for this chat. Restore the previous
+        # timeline instead of leaving an empty interrupted version.
+        if assistant is not None and previous_version_id:
+            await db.activate_message_version(assistant["id"], previous_version_id)
+        elif assistant is None:
+            await db.delete_message(assistant_message["id"])
+        raise
+    return _sse_response(request, run)
 
 
+@router.post("/chats/{chat_id}/messages/{message_id}/continue")
 @router.post("/chats/{chat_id}/continue")
 async def continue_message(
     request: Request,
@@ -478,21 +550,46 @@ async def continue_message(
 ):
     db = db_of(request)
     message = await db.get_message(message_id)
-    if message is None:
+    if message is None or message["chat_id"] != chat_id:
         raise HTTPException(404, "Message not found")
     if message["role"] != "assistant":
         raise HTTPException(400, "Can only continue assistant messages")
-    # The continuation message will be created by run_turn, so we just need to
-    # tell the state to continue with the same chat_id and assistant_id.
-    state = start_run(chat_id)
-    return await _sse_stream(
-        request,
-        chat_id,
-        message["id"],
-        state,
-        model_id=body.get("model_id"),
-        continuation=True,
-    )
+    if runs_of(request).active_for_chat(chat_id) is not None:
+        raise HTTPException(409, "This conversation is already generating a response.")
+    # Continue appends to the existing reply; seed the run with what is already
+    # there so snapshots and progress saves never drop the first half.
+    prefix = (message.get("content") or "").strip()
+    if prefix in {"_Stopped._", "_Interrupted._"}:
+        prefix = ""
+    previous_status = message.get("status") or "complete"
+    await db.set_message_status(message_id, "streaming")
+    try:
+        run = await _begin_run(
+            request,
+            chat_id,
+            message["id"],
+            model_id=body.get("model_id"),
+            continuation=True,
+            initial_content=prefix,
+        )
+    except HTTPException:
+        await db.set_message_status(message_id, previous_status)
+        raise
+    return _sse_response(request, run)
+
+
+@router.get("/chats/{chat_id}/runs/{message_id}/stream")
+async def resume_run(
+    request: Request,
+    chat_id: str,
+    message_id: str,
+    after: Annotated[int, Query(ge=0)] = 0,
+):
+    """Reattach to a backend-owned run, replaying events after ``after``."""
+    run = runs_of(request).get(message_id)
+    if run is None or run.chat_id != chat_id:
+        raise HTTPException(404, "Run not found")
+    return _sse_response(request, run, after=after)
 
 
 @router.patch("/messages/{message_id}")
@@ -600,10 +697,8 @@ async def delete_messages_after(message_id: str, request: Request):
 
 
 @router.post("/chats/{chat_id}/stop")
-async def stop_chat(chat_id: str):
-    from ..agent import cancel_run
-
-    return {"stopped": cancel_run(chat_id)}
+async def stop_chat(request: Request, chat_id: str):
+    return {"stopped": runs_of(request).cancel_chat(chat_id)}
 
 
 @router.get("/models")

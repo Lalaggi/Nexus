@@ -234,6 +234,7 @@ function formatRetryDelay(ms: number): string {
 export default memo(function MessageView({
   message,
   streaming,
+  reconnecting,
   isLast,
   isLastUser,
   onRegenerate,
@@ -246,6 +247,7 @@ export default memo(function MessageView({
 }: {
   message: Message;
   streaming?: boolean;
+  reconnecting?: boolean;
   isLast?: boolean;
   isLastUser?: boolean;
   onRegenerate?: () => void;
@@ -370,6 +372,13 @@ export default memo(function MessageView({
           </div>
         )}
 
+        {streaming && reconnecting && !message.retry && (
+          <div className="retry-status" role="status">
+            <Loader2 size={13} className="spin" />
+            <span>Reconnecting… the response is still running on the server.</span>
+          </div>
+        )}
+
         {hasVisibleContent ? (
           <Markdown content={message.content} onOpenFile={onOpenFile} />
         ) : streaming && message.retry ? null : streaming ? (
@@ -411,6 +420,22 @@ export default memo(function MessageView({
                 type="button"
                 onClick={() => onContinue?.(message.id)}
                 aria-label="Continue response"
+              >
+                Continue
+              </button>
+            </span>
+          </div>
+        )}
+
+        {!streaming && message.status === 'interrupted' && (
+          <div className="truncated-banner" role="status">
+            <AlertTriangle size={13} />
+            <span>
+              Response interrupted — the server stopped while this reply was streaming{' '}
+              <button
+                type="button"
+                onClick={() => onContinue?.(message.id)}
+                aria-label="Continue interrupted response"
               >
                 Continue
               </button>

@@ -16,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from .config import CONFIG
 from .db import Database
 from .routes import chats, files, notes, settings
+from .runs import RunRegistry
 from .tools.base import load_builtin_tools
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -41,6 +42,7 @@ async def lifespan(app: FastAPI):
     db = Database(CONFIG.db_path)
     await db.connect()
     app.state.db = db
+    app.state.runs = RunRegistry()
     app.state.session_token = _session_token()
     logger.info(
         "data=%s uploads=%s outputs=%s", CONFIG.data_dir, CONFIG.uploads_dir, CONFIG.outputs_dir
@@ -58,6 +60,7 @@ async def lifespan(app: FastAPI):
             "no ASSISTANT_PASSWORD set; bind to 127.0.0.1 or put this behind a reverse proxy"
         )
     yield
+    await app.state.runs.shutdown()
     await db.close()
 
 
