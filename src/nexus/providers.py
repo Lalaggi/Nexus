@@ -287,6 +287,41 @@ async def default_account(db: Database, provider: str) -> ProviderAccount | None
     return next((account for account in enabled if account.is_default), enabled[0])
 
 
+async def disable_unavailable_models(db: Database) -> int:
+    """Disable catalog models that cannot resolve an API key.
+
+    The model picker already hides these, and the account controls lock the
+    toggle for a provider with no key.  Without this pass such a model could
+    stay ``enabled`` after its last key was removed: it would be invisible in
+    the composer yet impossible to switch off in Settings.
+    """
+    catalog = await db.list_model_catalog()
+    enabled_by_provider: dict[str, set[str]] = {}
+    for provider in PROVIDER_IDS:
+        accounts = await list_accounts(db, provider)
+        enabled_by_provider[provider] = {
+            account.id for account in accounts if account.enabled
+        }
+    # A brand-new install has no keys at all. Leave the seeded catalog alone
+    # rather than disabling everything before the first key is added.
+    if not any(enabled_by_provider.values()):
+        return 0
+
+    changed = 0
+    for provider in PROVIDER_IDS:
+        enabled_ids = enabled_by_provider[provider]
+        for row in catalog:
+            if row.get("provider") != provider or not row.get("enabled"):
+                continue
+            bound_id = str(row.get("account_id") or "")
+            usable = bool(enabled_ids) and (not bound_id or bound_id in enabled_ids)
+            if usable:
+                continue
+            await db.set_model_catalog_enabled(row["id"], False)
+            changed += 1
+    return changed
+
+
 async def api_keys(db: Database) -> dict[str, str]:
     """Return the default key for each provider (compatibility helper)."""
     result: dict[str, str] = {}

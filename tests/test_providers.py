@@ -11,6 +11,7 @@ from nexus.config import CONFIG
 from nexus.providers import (
     ProviderError,
     StreamClient,
+    disable_unavailable_models,
     openrouter_routing,
     resolve_provider,
     resolve_selection,
@@ -202,3 +203,46 @@ async def test_nim_request_has_no_provider_routing(db):
     assert len(captured) == 1
     body = json.loads(captured[0].content)
     assert "provider" not in body
+
+
+async def test_models_without_a_provider_key_are_disabled(db):
+    await db.create_provider_account("nim", "NIM", "test-nim-key")
+    nim_entry = await db.upsert_model_catalog_entry(
+        "nim", "nim/usable", "Usable", enabled=1
+    )
+    or_entry = await db.upsert_model_catalog_entry(
+        "openrouter", "openrouter/unusable", "Unusable", enabled=1
+    )
+
+    changed = await disable_unavailable_models(db)
+
+    assert changed >= 1
+    assert (await db.get_model_catalog_entry(nim_entry["id"]))["enabled"] == 1
+    assert (await db.get_model_catalog_entry(or_entry["id"]))["enabled"] == 0
+
+
+async def test_models_bound_to_a_disabled_account_are_disabled(db):
+    first = await db.create_provider_account("openrouter", "First", "key-1")
+    second = await db.create_provider_account("openrouter", "Second", "key-2")
+    unbound = await db.upsert_model_catalog_entry(
+        "openrouter", "openrouter/default-key", "Default key", enabled=1
+    )
+    bound = await db.upsert_model_catalog_entry(
+        "openrouter", "openrouter/bound", "Bound", enabled=1
+    )
+    await db.set_model_catalog_account(bound["id"], second["id"])
+    await db.update_provider_account(second["id"], enabled=False)
+
+    await disable_unavailable_models(db)
+
+    assert (await db.get_model_catalog_entry(unbound["id"]))["enabled"] == 1
+    assert (await db.get_model_catalog_entry(bound["id"]))["enabled"] == 0
+    assert first["id"]  # the other enabled account remains usable
+
+
+async def test_fresh_install_catalog_is_left_alone(db):
+    catalog = await db.list_model_catalog()
+    enabled_before = sum(1 for row in catalog if row["enabled"])
+    assert enabled_before > 0
+    assert await disable_unavailable_models(db) == 0
+    assert sum(1 for row in await db.list_model_catalog() if row["enabled"]) == enabled_before

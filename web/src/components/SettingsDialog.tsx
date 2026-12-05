@@ -1936,9 +1936,11 @@ function ModelCatalogPanel({
                     <span className="catalog-toggle-thumb" />
                   </label>
                   <span className="catalog-card-provider">{provider}</span>
-                  {model.account_missing && (
+                  {model.account_missing ? (
                     <span className="account-badge off">Missing key</span>
-                  )}
+                  ) : !available.has(model.provider) ? (
+                    <span className="account-badge off">No key</span>
+                  ) : null}
                   {accountsByProvider.get(model.provider)?.length ? (
                     <select
                       className="catalog-account-select"

@@ -7,6 +7,7 @@ Canonical record of features and polish items that have been implemented and shi
 ### Usable model selection and visible API errors ✅
 - The composer lists only enabled catalog models whose provider has an enabled key and whose bound account (if any) still exists and is enabled. A new chat, chat load, or fresh default uses the first usable model when the stored default cannot run, instead of starting a turn that the backend must reject.
 - Hard 4xx failures (`400`, `403`, `404`, …) from starting a stream are shown as an inline error and finish the turn immediately; they are no longer treated as a temporary disconnect. If a reconnected run has neither an active backend run nor persisted output, the UI explains that the response never started rather than showing an empty reply.
+- Catalog entries left enabled after their provider's last key was removed are automatically disabled on startup, when settings load, and after account create/update/delete. The settings toggle then shows an unchecked, locked state instead of an enabled model the user cannot switch off. A fresh install with no keys keeps its seeded catalog untouched, and tests cover provider loss, missing/disabled bound accounts, and the fresh-install case.
 - Verified against the live NIM key and in Chromium: a real Nemotron turn completes and survives reload; a forced `400 No API key configured for OpenRouter` renders inline with no "Reconnecting" state.
 
 ### Background-safe reconnectable runs ✅

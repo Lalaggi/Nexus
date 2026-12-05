@@ -21,6 +21,7 @@ from ..providers import (
     ProviderAccount,
     _account_from_row,
     default_account,
+    disable_unavailable_models,
     get_account,
     list_accounts,
     openrouter_routing,
@@ -270,6 +271,9 @@ def _login_blocked(ip: str) -> bool:
 
 async def _snapshot(request: Request) -> dict:
     db = db_of(request)
+    # Keep the catalog honest before it is shown: a model whose provider or
+    # bound account lost its key is disabled, not left enabled-but-locked.
+    await disable_unavailable_models(db)
     github_pat = await db.get_setting("github_pat", "")
     gitlab_pat = await db.get_setting("gitlab_pat", "")
     provider = await preferred_provider(db)
@@ -540,6 +544,7 @@ async def create_provider_account_endpoint(
         )
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
+    await disable_unavailable_models(db)
     return {"account": _account_public(_account_from_row(account))}
 
 
@@ -571,6 +576,7 @@ async def update_provider_account_endpoint(
         raise HTTPException(409, str(exc)) from exc
     if account is None:
         raise HTTPException(404, "Provider account not found.")
+    await disable_unavailable_models(db)
     return {"account": _account_public(_account_from_row(account))}
 
 
@@ -579,6 +585,7 @@ async def delete_provider_account_endpoint(request: Request, account_id: str) ->
     db = db_of(request)
     if not await db.delete_provider_account(account_id):
         raise HTTPException(404, "Provider account not found.")
+    await disable_unavailable_models(db)
     return {"ok": True}
 
 
