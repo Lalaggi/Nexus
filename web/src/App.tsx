@@ -32,6 +32,7 @@ import {
 } from './server';
 import type {
   Attachment,
+  CatalogModel,
   Chat,
   FileItem,
   Message,
@@ -250,24 +251,50 @@ export default function App() {
     };
   }, []);
 
+  // A model is only offerable when its provider has an enabled key and, if it
+  // is bound to a specific account, that account still exists and is enabled.
+  // Otherwise the backend rejects the turn with a 400 after the user has
+  // already typed a prompt.
+  const modelUsable = useCallback(
+    (m: CatalogModel): boolean => {
+      if (!m.enabled) return false;
+      const provider = settings?.providers.find((p) => p.id === m.provider);
+      if (!provider?.available) return false;
+      if (m.account_missing) return false;
+      if (m.account_id && !provider.accounts.some((a) => a.id === m.account_id && a.enabled)) {
+        return false;
+      }
+      return true;
+    },
+    [settings]
+  );
+
+  const usableModels = useMemo(
+    () => (settings ? settings.models.filter((m) => modelUsable(m)) : []),
+    [settings, modelUsable]
+  );
+
+  const defaultUsable = useMemo(() => {
+    if (!settings) return undefined;
+    const stored = settings.default_model;
+    if (stored && usableModels.some((m) => m.id === stored.id)) return stored;
+    return usableModels[0];
+  }, [settings, usableModels]);
+
   const availableModels = useMemo(() => {
-    if (!settings) return [];
-    // Only enabled models appear in the composer picker; the default model is
-    // listed first, then the rest alphabetically by pretty name.
-    const enabled = settings.models.filter((m) => m.enabled);
-    const defaultModel = settings.default_model;
-    const ids = new Set(enabled.map((m) => m.model_id));
+    // Only models that can actually run appear in the composer picker; the
+    // usable default is listed first, then the rest alphabetically.
     const models: Array<{ id: string; name: string; provider: string; model_id: string }> = [];
-    if (defaultModel && enabled.some((m) => m.model_id === defaultModel.model_id)) {
+    if (defaultUsable) {
       models.push({
-        id: `${defaultModel.provider}:${defaultModel.model_id}`,
-        name: defaultModel.name,
-        provider: defaultModel.provider,
-        model_id: defaultModel.model_id,
+        id: `${defaultUsable.provider}:${defaultUsable.model_id}`,
+        name: defaultUsable.name,
+        provider: defaultUsable.provider,
+        model_id: defaultUsable.model_id,
       });
     }
-    for (const m of enabled.sort((a, b) => a.name.localeCompare(b.name))) {
-      if (m.model_id === defaultModel?.model_id) continue;
+    for (const m of [...usableModels].sort((a, b) => a.name.localeCompare(b.name))) {
+      if (defaultUsable && m.id === defaultUsable.id) continue;
       models.push({
         id: `${m.provider}:${m.model_id}`,
         name: m.name,
@@ -280,19 +307,20 @@ export default function App() {
     // one would send an unroutable provider and fail. Revisit once custom
     // models carry a provider.
     return models;
-  }, [settings]);
+  }, [defaultUsable, usableModels]);
 
-  const toSelectedModel = (
-    m: { provider: string; model_id: string; name: string } | undefined | null
-  ) => {
-    if (!m) return null;
-    return {
-      id: `${m.provider}:${m.model_id}`,
-      provider: m.provider,
-      model_id: m.model_id,
-      name: m.name,
-    };
-  };
+  const toSelectedModel = useCallback(
+    (m: { provider: string; model_id: string; name: string } | undefined | null) => {
+      if (!m) return null;
+      return {
+        id: `${m.provider}:${m.model_id}`,
+        provider: m.provider,
+        model_id: m.model_id,
+        name: m.name,
+      };
+    },
+    []
+  );
 
   // True when the active chat's stored model is no longer enabled in the
   // catalog. Re-evaluated whenever settings (and thus the catalog) change so
@@ -300,13 +328,20 @@ export default function App() {
   const evaluateStaleModelNotice = useCallback(
     (chat: Chat | null, settings: SettingsSnapshot | null): string | null => {
       if (!chat || !chat.model || !settings) return null;
-      const enabled = settings.models.some((m) => m.enabled && m.model_id === chat.model);
-      if (!enabled) {
+      const entry = settings.models.find(
+        (m) => m.model_id === chat.model && (!chat.provider || m.provider === chat.provider)
+      );
+      if (!entry || !entry.enabled) {
         return `The stored model (${chat.model}) is no longer enabled — replies will use the default.`;
+      }
+      if (!modelUsable(entry)) {
+        return `The stored model (${chat.model}) has no usable API key — replies will use ${
+          defaultUsable?.name ?? 'the default model'
+        }.`;
       }
       return null;
     },
-    []
+    [defaultUsable, modelUsable]
   );
   // Keep the composer's model selection in sync with the enabled catalog. If
   // the currently selected model is disabled or removed while a chat is open,
@@ -316,9 +351,9 @@ export default function App() {
     if (!settings) return;
     const stillAvailable = availableModels.some((m) => m.id === selectedModel?.id);
     if (selectedModel && !stillAvailable) {
-      setSelectedModel(toSelectedModel(settings.default_model));
+      setSelectedModel(toSelectedModel(defaultUsable));
     }
-  }, [availableModels, selectedModel, settings, toSelectedModel]);
+  }, [availableModels, selectedModel, settings, toSelectedModel, defaultUsable]);
   const toastTimer = useRef<number | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const appRef = useRef<HTMLDivElement>(null);
@@ -624,6 +659,47 @@ export default function App() {
       void refreshChats();
     },
     [clearReconnectTimer, refreshChats]
+  );
+
+  const failStream = useCallback(
+    (run: StreamRun, text: string) => {
+      if (run.finished) return;
+      if (run.frame !== null) {
+        window.cancelAnimationFrame(run.frame);
+        run.frame = null;
+      }
+      // Keep whatever streamed before the failure, then replace the spinner
+      // with the server's error instead of pretending the run is still alive.
+      run.flush();
+      run.pending.text = '';
+      run.pending.reasoning = '';
+      const targetId = run.targetId;
+      setMessages((previous) => {
+        let found = false;
+        const next = previous.map((message) => {
+          if (message.id !== targetId) return message;
+          found = true;
+          return { ...message, error: text, status: 'error' as const, retry: undefined };
+        });
+        if (!found) {
+          next.push({
+            id: targetId,
+            role: 'assistant',
+            content: '',
+            reasoning: '',
+            tool_events: [],
+            attachments: [],
+            created_at: new Date().toISOString(),
+            status: 'error' as const,
+            error: text,
+          });
+        }
+        return next;
+      });
+      notify(text);
+      finalizeStream(run);
+    },
+    [finalizeStream, notify, setMessages]
   );
 
   const scheduleReconnect = useCallback(() => {
@@ -974,6 +1050,23 @@ export default function App() {
             void reconnectStreamRef.current();
             return;
           }
+          if (error instanceof ApiError) {
+            if (error.status === 409) {
+              // Another run already owns this chat; attach to it rather than
+              // reporting a connection failure.
+              void reconnectStreamRef.current();
+              return;
+            }
+            const retryable =
+              error.status === 408 || error.status === 425 || error.status === 429;
+            if (error.status >= 400 && error.status < 500 && !retryable) {
+              // A 400/403/404 here is a hard failure (for example a missing or
+              // disabled API key). Reconnecting can never fix it, so show the
+              // server's message instead of spinning forever.
+              failStream(run, error.message);
+              return;
+            }
+          }
           if (!run.finished) scheduleReconnect();
         })
         .finally(() => {
@@ -1048,8 +1141,29 @@ export default function App() {
         run.connectResume(sameRun ? run.seq : 0);
         return;
       }
-      // No backend run: the turn finished (or the process restarted) while we
-      // were away. The persisted tail above is the final state.
+      if (run.stopping) {
+        finalizeStream(run);
+        return;
+      }
+      // No backend run and nothing persisted means the turn never started:
+      // the original POST failed (bad key, server restart, lost request). Do
+      // not leave an empty bubble that looks like an empty answer.
+      const persisted =
+        page.messages.find(
+          (message) => message.id === run.serverId || message.id === run.targetId
+        ) ??
+        (run.targetId.startsWith('local-')
+          ? [...page.messages].reverse().find((message) => message.role === 'assistant')
+          : undefined);
+      if (!persisted?.content && !persisted?.tool_events?.length) {
+        failStream(
+          run,
+          'The response never started. Check that the selected model has a working API key, then try again.'
+        );
+        return;
+      }
+      // The turn finished (or the process restarted) while we were away. The
+      // persisted tail above is the final state.
       finalizeStream(run);
     } catch {
       if (streamRunRef.current === run && !run.finished) {
@@ -1059,7 +1173,7 @@ export default function App() {
     } finally {
       reconnectInFlightRef.current = false;
     }
-  }, [clearReconnectTimer, finalizeStream, scheduleReconnect]);
+  }, [clearReconnectTimer, failStream, finalizeStream, scheduleReconnect]);
   reconnectStreamRef.current = reconnectStream;
 
   const toggleSidebar = useCallback(() => {
@@ -1090,13 +1204,13 @@ export default function App() {
     setDraft('');
     setDraftAttachments([]);
     setEditingMessageId(null);
-    setSelectedModel(settings?.default_model ?? null);
+    setSelectedModel(toSelectedModel(defaultUsable));
     setPanel(null);
     setPreview(null);
     setFiles([]);
     window.history.pushState({}, '', '/');
     window.setTimeout(() => inputRef.current?.focus(), 50);
-  }, [clearReconnectTimer, resetHistory]);
+  }, [clearReconnectTimer, defaultUsable, resetHistory, toSelectedModel]);
 
   const loadChat = useCallback(
     async (id: string) => {
@@ -1113,12 +1227,14 @@ export default function App() {
         resetHistory(data);
         setTasks(data.tasks);
         setGoal(data.chat.goal || '');
-        setSelectedModel(
-          data.chat.model
-            ? (availableModels.find((m) => m.model_id === data.chat.model) ??
-                toSelectedModel(settings?.default_model))
-            : toSelectedModel(settings?.default_model)
-        );
+        const chatModel = data.chat.model
+          ? availableModels.find(
+              (m) =>
+                m.model_id === data.chat.model &&
+                (!data.chat.provider || m.provider === data.chat.provider)
+            )
+          : undefined;
+        setSelectedModel(chatModel ?? toSelectedModel(defaultUsable));
         setStaleModelNotice(evaluateStaleModelNotice(data.chat, settings));
         setPreview(null);
         setFiles([]);
@@ -1139,7 +1255,7 @@ export default function App() {
         }
       }
     },
-    [notify, resetHistory, streaming]
+    [availableModels, defaultUsable, evaluateStaleModelNotice, notify, resetHistory, settings, streaming, toSelectedModel]
   );
   loadChatRef.current = loadChat;
 
@@ -1285,7 +1401,11 @@ export default function App() {
       try {
         chat = await api<Chat>('/api/chats', {
           method: 'POST',
-          body: JSON.stringify({ title: 'New chat' }),
+          body: JSON.stringify({
+            title: 'New chat',
+            model: selectedModel?.model_id ?? defaultUsable?.model_id,
+            provider: selectedModel?.provider ?? defaultUsable?.provider,
+          }),
         });
         setActiveChat(chat);
         activeIdRef.current = chat.id;

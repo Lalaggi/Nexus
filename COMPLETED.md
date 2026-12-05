@@ -4,6 +4,11 @@ Canonical record of features and polish items that have been implemented and shi
 
 ## Core features
 
+### Usable model selection and visible API errors ✅
+- The composer lists only enabled catalog models whose provider has an enabled key and whose bound account (if any) still exists and is enabled. A new chat, chat load, or fresh default uses the first usable model when the stored default cannot run, instead of starting a turn that the backend must reject.
+- Hard 4xx failures (`400`, `403`, `404`, …) from starting a stream are shown as an inline error and finish the turn immediately; they are no longer treated as a temporary disconnect. If a reconnected run has neither an active backend run nor persisted output, the UI explains that the response never started rather than showing an empty reply.
+- Verified against the live NIM key and in Chromium: a real Nemotron turn completes and survives reload; a forced `400 No API key configured for OpenRouter` renders inline with no "Reconnecting" state.
+
 ### Background-safe reconnectable runs ✅
 - Runs are now owned by the backend, not the HTTP request. `src/nexus/runs.py` keeps a `RunRegistry` keyed by assistant message id: each run owns its `run_turn` task, a monotonic event log, subscriber queues, aggregate UI state, and a cancel event. A dropped client only unsubscribes; only `POST /api/chats/{id}/stop` cancels the turn.
 - New `GET /api/chats/{chat_id}/runs/{message_id}/stream?after=<seq>` replays events after a cursor and then follows live events. A zero or stale cursor gets a `snapshot` event with the full current content, reasoning, tool timeline, duration, and version info, so a reload never duplicates or loses text.
