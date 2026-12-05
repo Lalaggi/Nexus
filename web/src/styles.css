@@ -1107,6 +1107,8 @@ a {
   min-height: 0;
   display: flex;
   flex-direction: column;
+  /* Keep transforms off the virtual thread's measured scroll extent. */
+  animation: fadeUp var(--dur-med) var(--ease-emphasized-decel);
 }
 
 .chat-scroll {
@@ -1114,34 +1116,52 @@ a {
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
+  /* The virtualizer compensates for row movement and height changes. */
+  overflow-anchor: none;
 }
 
 .chat-thread {
+  --message-inset: 28px;
+  --message-gap: 26px;
+  position: relative;
   width: 100%;
   max-width: 850px;
   margin: 0 auto;
-  padding: 26px 28px 36px;
-  display: flex;
-  flex-direction: column;
-  gap: 26px;
-  /* Cross-fade/slide when switching to a different chat. */
-  animation: fadeUp var(--dur-med) var(--ease-emphasized-decel);
 }
 
 /* Sideways page-flip when switching between message versions. */
-.chat-thread[data-flip="next"] {
+.chat-thread[data-flip="next"] .message {
   animation: timelineSlideNext var(--dur-med) var(--ease-emphasized-decel);
 }
 
-.chat-thread[data-flip="prev"] {
+.chat-thread[data-flip="prev"] .message {
   animation: timelineSlidePrev var(--dur-med) var(--ease-emphasized-decel);
 }
 
-.thread-end {
-  height: 4px;
+.chat-history {
+  position: absolute;
+  inset: 0 0 auto;
+  display: grid;
+  place-items: center;
+  height: 26px;
+  color: var(--muted);
+  font-size: 12px;
 }
 
-.message {
+.chat-history button {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-decoration: underline;
+}
+
+.chat-message {
+  position: absolute;
+  inset-inline: var(--message-inset);
+  padding-bottom: var(--message-gap);
+}
+
+.chat-message[data-new] > .message {
   animation: fadeUp 260ms var(--ease-emphasized-decel);
 }
 
@@ -4460,8 +4480,8 @@ a {
     display: none;
   }
   .chat-thread {
-    padding: 18px 16px 28px;
-    gap: 22px;
+    --message-inset: 16px;
+    --message-gap: 22px;
   }
 
   .user-bubble {
@@ -4713,7 +4733,7 @@ a {
   }
 
   .chat-thread {
-    padding: 14px 12px 24px;
+    --message-inset: 12px;
   }
 
   .preview-markdown {
@@ -4739,6 +4759,12 @@ a {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+
+  /* Updating the virtual scroll extent and row positions must be immediate. */
+  .chat-thread,
+  .chat-message {
+    transition-property: none;
   }
 }
 

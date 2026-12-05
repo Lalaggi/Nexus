@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -231,7 +231,7 @@ function formatRetryDelay(ms: number): string {
   return rest ? `${minutes}m ${rest}s` : `${minutes}m`;
 }
 
-export default function MessageView({
+export default memo(function MessageView({
   message,
   streaming,
   isLast,
@@ -255,8 +255,8 @@ export default function MessageView({
   onActivateVersion?: (direction: 'next' | 'prev', messageId: string, versionId: string) => void;
   onContinue?: (messageId: string) => void;
   controllingUserVersionId?: string;
-  /** Registers a callback that closes all version switchers in this MessageView. */
-  onCloseVersionSwitchers?: (closeAll: () => void) => void;
+  /** Registers an open version menu with the system back handler. */
+  onCloseVersionSwitchers?: (close: () => void) => () => void;
 }) {
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'error'>('idle');
   const copyTimer = useRef<number | null>(null);
@@ -266,7 +266,7 @@ export default function MessageView({
   // Scope Nexus versions to only the responses belonging to the active user
   // timeline branch (linked via reply_to_version_id). User messages show all
   // their own edits; Nexus messages show only responses to the selected prompt.
-  const nexusVersions = controllingUserVersionId
+  const nexusVersions = !isUser && controllingUserVersionId
     ? (message.versions || []).filter((v) => v.reply_to_version_id === controllingUserVersionId)
     : message.versions || [];
 
@@ -276,26 +276,6 @@ export default function MessageView({
     },
     []
   );
-
-  // Collect close functions from this MessageView's version switchers and
-  // register a single "close all" callback with the parent so the system
-  // back button can dismiss open version menus.
-  const versionCloseFns = useRef<Array<() => void>>([]);
-
-  const registerVersionClose = useCallback((closeFn: () => void) => {
-    versionCloseFns.current.push(closeFn);
-  }, []);
-
-  const closeAllVersionSwitchers = useCallback(() => {
-    versionCloseFns.current.forEach((fn) => fn());
-    versionCloseFns.current = [];
-  }, []);
-
-  useEffect(() => {
-    if (onCloseVersionSwitchers) {
-      onCloseVersionSwitchers(closeAllVersionSwitchers);
-    }
-  }, [onCloseVersionSwitchers, closeAllVersionSwitchers]);
 
   const copy = async () => {
     const ok = await copyText(message.content);
@@ -330,7 +310,7 @@ export default function MessageView({
             onActivate={(direction, versionId) =>
               onActivateVersion?.(direction, message.id, versionId)
             }
-            requestClose={registerVersionClose}
+            requestClose={onCloseVersionSwitchers}
           />
         )}
         {!streaming && hasVisibleContent && (
@@ -418,7 +398,7 @@ export default function MessageView({
             onActivate={(direction, versionId) =>
               onActivateVersion?.(direction, message.id, versionId)
             }
-            requestClose={registerVersionClose}
+            requestClose={onCloseVersionSwitchers}
           />
         )}
 
@@ -464,4 +444,4 @@ export default function MessageView({
       </div>
     </div>
   );
-}
+});

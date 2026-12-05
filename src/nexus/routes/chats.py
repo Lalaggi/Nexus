@@ -19,9 +19,10 @@ import asyncio
 import json
 import logging
 import shutil
+from typing import Annotated
 from urllib.parse import quote
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -121,7 +122,12 @@ async def create_chat(request: Request, body: ChatCreate | None = None) -> dict:
 
 
 @router.get("/chats/{chat_id}")
-async def get_chat(request: Request, chat_id: str) -> dict:
+async def get_chat(
+    request: Request,
+    chat_id: str,
+    limit: Annotated[int | None, Query(ge=1, le=100)] = None,
+    before: Annotated[str | None, Query(pattern=r"^[0-9]{1,18}:[^:]+$", max_length=128)] = None,
+) -> dict:
     db = db_of(request)
     chat = await db.get_chat(chat_id)
     if chat is None:
@@ -130,19 +136,24 @@ async def get_chat(request: Request, chat_id: str) -> dict:
     # can show a stale-selection notice and fall back to the default.
     model_available = True
     if chat.get("model") and chat.get("provider") and chat["provider"] != "auto":
-        catalog = await db.list_model_catalog()
-        model_available = any(
-            row["model_id"] == chat["model"]
-            and row["provider"] == chat["provider"]
-            and bool(row["enabled"])
-            for row in catalog
-        )
-    return {
+        entry = await db.get_model_catalog_entry_by_model(chat["provider"], chat["model"])
+        model_available = entry is not None and bool(entry["enabled"])
+    result: dict = {
         "chat": chat,
-        "messages": [_public_message(message) for message in await db.list_messages(chat_id)],
         "tasks": await db.list_tasks(chat_id),
         "model_available": model_available,
     }
+    if limit is None and before is None:
+        messages = await db.list_messages(chat_id)
+    else:
+        cursor = None
+        if before is not None:
+            seq, message_id = before.split(":", 1)
+            cursor = (int(seq), message_id)
+        messages, has_older = await db.list_message_page(chat_id, limit or 24, cursor)
+        result["next_before"] = f"{messages[0]['seq']}:{messages[0]['id']}" if has_older else None
+    result["messages"] = [_public_message(message) for message in messages]
+    return result
 
 
 @router.patch("/chats/{chat_id}")

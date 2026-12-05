@@ -23,6 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - System prompt now guides the model to use KaTeX (`$…$` for inline maths, `$$…$$` for display), never wrap maths in backtick code blocks, and write literal pricing as `\$` outside math spans so dollars render as plain `$` instead of being swallowed into equations.
 
 ### Changed
+- Long conversations open on the newest 24 messages. Older messages load as you scroll up, and the chat renders only the messages near the viewport.
 - `providers.py` is now a declarative provider registry with named accounts instead of two global key settings. Provider/model resolution can never pair a model with the wrong provider or silently swap API keys; requests use the model's bound account or the provider default.
 - `resolve_provider` now takes an explicit provider + API model id; the hardcoded Nemotron registry (`CuratedModel`/`MODELS`) is removed.
 - Chats persist both `model` and `provider`; composer dropdown shows only enabled models.

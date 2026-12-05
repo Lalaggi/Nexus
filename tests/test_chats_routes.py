@@ -90,6 +90,51 @@ async def test_get_missing_chat_404(ctx):
     assert response.status_code == 404
 
 
+async def test_chat_history_pages_preserve_order_and_versions(ctx):
+    chat = await _make_chat(ctx)
+    chat_id = chat["id"]
+    path = f"/api/chats/{chat_id}"
+    messages = [
+        await ctx.db.add_message(chat_id, "user", content=f"Message {index}")
+        for index in range(5)
+    ]
+    await ctx.db.create_message_version(messages[-1]["id"], content="Edited", source="edit")
+
+    latest = (await ctx.http.get(path, params={"limit": 2})).json()
+    assert [m["content"] for m in latest["messages"]] == ["Message 3", "Edited"]
+    assert [v["content"] for v in latest["messages"][-1]["versions"]] == ["Message 4", "Edited"]
+
+    # New turns do not shift the older page or repeat a message at its boundary.
+    await ctx.db.add_message(chat_id, "user", "New turn")
+    middle = (await ctx.http.get(path, params={"limit": 2, "before": latest["next_before"]})).json()
+    assert [m["content"] for m in middle["messages"]] == ["Message 1", "Message 2"]
+    earliest = (await ctx.http.get(path, params={"limit": 2, "before": middle["next_before"]})).json()
+    assert [m["id"] for m in earliest["messages"]] == [messages[0]["id"]]
+    assert earliest["next_before"] is None
+
+    full = (await ctx.http.get(path)).json()
+    assert len(full["messages"]) == 6
+    assert "next_before" not in full
+
+
+async def test_chat_history_cursor_handles_duplicate_sequence_numbers(ctx):
+    chat_id = (await _make_chat(ctx))["id"]
+    first = await ctx.db.add_message(chat_id, "user", "First")
+    second = await ctx.db.add_message(chat_id, "user", "Second")
+    await ctx.db.conn.execute("UPDATE messages SET seq = ? WHERE id = ?", (first["seq"], second["id"]))
+    await ctx.db.conn.commit()
+
+    path = f"/api/chats/{chat_id}"
+    latest = (await ctx.http.get(path, params={"limit": 1})).json()
+    older = (await ctx.http.get(path, params={"limit": 1, "before": latest["next_before"]})).json()
+    assert [older["messages"][0]["id"], latest["messages"][0]["id"]] == sorted(
+        [first["id"], second["id"]]
+    )
+    assert older["next_before"] is None
+    assert (await ctx.http.get(path, params={"before": "bad-cursor"})).status_code == 422
+    assert (await ctx.http.get(path, params={"limit": 101})).status_code == 422
+
+
 async def test_patch_chat(ctx):
     created = await _make_chat(ctx, "Old")
     chat_id = created["id"]

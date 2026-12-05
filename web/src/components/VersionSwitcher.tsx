@@ -51,7 +51,7 @@ export default function VersionSwitcher({
   /** Called with the flip direction ('next' | 'prev') and the version id to activate. */
   onActivate: (direction: 'next' | 'prev', versionId: string) => void;
   /** External request to close the version menu (e.g. system back button). */
-  requestClose?: (closeFn: () => void) => void;
+  requestClose?: (closeFn: () => void) => () => void;
 }) {
   const [open, setOpen] = useState(false);
   // Keep the menu mounted long enough to play its closing animation instead
@@ -59,11 +59,10 @@ export default function VersionSwitcher({
   const [rendered, setRendered] = useState(open);
   const [closing, setClosing] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
-  const closeRef = useRef<(() => void) | null>(null);
-  closeRef.current = () => setOpen(false);
+  const canBrowse = (versions?.length ?? 0) > 1;
 
   useEffect(() => {
-    if (!open) return undefined;
+    if (!open || !canBrowse) return;
     const onPointer = (event: MouseEvent) => {
       if (!wrapRef.current?.contains(event.target as Node)) setOpen(false);
     };
@@ -72,11 +71,13 @@ export default function VersionSwitcher({
     };
     document.addEventListener('mousedown', onPointer);
     document.addEventListener('keydown', onKey);
+    const unregister = requestClose?.(() => setOpen(false));
     return () => {
       document.removeEventListener('mousedown', onPointer);
       document.removeEventListener('keydown', onKey);
+      unregister?.();
     };
-  }, [open]);
+  }, [open, canBrowse, requestClose]);
 
   useEffect(() => {
     if (open) {
@@ -93,12 +94,6 @@ export default function VersionSwitcher({
     return () => window.clearTimeout(timer);
   }, [open, rendered]);
 
-  // Register the close function with the parent so the system back button can
-  // dismiss open version menus.
-  useEffect(() => {
-    if (requestClose) requestClose(closeRef.current!);
-  }, [requestClose]);
-
   if (!versions || versions.length < 2) return null;
 
   const ordered = [...versions].sort((a, b) => a.version - b.version);
@@ -106,7 +101,6 @@ export default function VersionSwitcher({
     0,
     ordered.findIndex((version) => version.id === activeVersionId)
   );
-  const active = ordered[index];
   const canGoBack = !disabled && index > 0;
   const canGoForward = !disabled && index < ordered.length - 1;
 

@@ -76,6 +76,8 @@ Use `$…$` for equations and `\$` for literal pricing outside math spans (for e
 
 Paste, drop, or attach up to ten files per message. Clipboard images are uploaded as soon as they are pasted, and each upload gets a unique name inside the chat, so pasting several screenshots that all share a generic clipboard filename never replaces an earlier attachment.
 
+Long chats open at the latest messages. Older messages load automatically as you scroll up, and the thread keeps your place while they are added. The browser's Find command can only see messages near the viewport.
+
 The chat follows streaming output only while you are at the bottom. If you scroll up to read, auto-scroll pauses and a **Jump to latest** button appears above the composer; click it (or scroll back down) to resume following. Sending a message always scrolls to the new turn.
 
 ## Message versions (editing & regeneration)

@@ -69,12 +69,6 @@ Items are grouped roughly in suggested implementation order (lowest risk first),
 
 ## Next up (planned)
 
-### 5. Smart loading of chats to avoid lag with long chats
-
-**Problem:** Long chats render all messages at once, causing lag on load and while scrolling.
-
-**Plan:** Implement virtualized/windowed rendering: load and unload chat messages based on scroll position, keeping only the visible window plus a small buffer in the DOM, hydrating/dehydrating messages as the user scrolls.
-
 ### 6. Background-safe runs: keep generating when the app is minimised, locked, or switched away
 
 **Problem:** A turn is currently owned by the HTTP request that started it. `_sse_stream` in `routes/chats.py` cancels `run_turn` as soon as `request.is_disconnected()` is true (or the stream generator is torn down). Android aggressively throttles/freezes WebView sockets when the app is backgrounded, the screen is locked, or another app takes focus (a split-screen/floating window keeps it alive, which is why that case works). The result is that locking the phone or switching apps silently kills the run mid-answer, and reopening the app shows a truncated message.

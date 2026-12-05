@@ -51,6 +51,7 @@ import Login from './components/Login';
 import Connect from './components/Connect';
 import { Brandmark } from './components/Brandmark';
 import { NexusLogo, SidebarToggleIcon } from './components/NexusIcons';
+import useChatHistory, { fetchChatPage } from './useChatHistory';
 import { useDrag } from './useGesture';
 
 type Boot = 'loading' | 'login' | 'ready' | 'error';
@@ -83,7 +84,8 @@ export default function App() {
   const [searxngOk, setSearxngOk] = useState<boolean | null>(null);
   const [chats, setChats] = useState<Chat[]>([]);
   const [activeChat, setActiveChat] = useState<Chat | null>(null);
-  const [messages, setMessages] = useState<Message[]>([]);
+  const { messages, setMessages, historyBefore, historyStatus, resetHistory, loadOlder } =
+    useChatHistory();
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [goal, setGoal] = useState('');
   const [draft, setDraft] = useState('');
@@ -113,11 +115,15 @@ export default function App() {
   const abortRef = useRef<AbortController | null>(null);
   const activeIdRef = useRef<string | null>(null);
   const streamingIdRef = useRef<string | null>(null);
-  /** Holds callbacks that close all open version switchers (registered by MessageView). */
-  const versionSwitcherCloseFnsRef = useRef<Array<() => void>>([]);
+  const chatLoadRef = useRef(0);
+  const versionSwitcherCloseFnsRef = useRef(new Set<() => void>());
 
   const registerVersionSwitcherClose = useCallback((closeFn: () => void) => {
-    versionSwitcherCloseFnsRef.current.push(closeFn);
+    const closeFns = versionSwitcherCloseFnsRef.current;
+    closeFns.add(closeFn);
+    return () => {
+      closeFns.delete(closeFn);
+    };
   }, []);
 
   const availableModels = useMemo(() => {
@@ -232,10 +238,8 @@ export default function App() {
       setPanel(null);
       return;
     }
-    if (versionSwitcherCloseFnsRef.current.length > 0) {
-      const fns = [...versionSwitcherCloseFnsRef.current];
-      versionSwitcherCloseFnsRef.current = [];
-      fns.forEach((fn) => fn());
+    if (versionSwitcherCloseFnsRef.current.size > 0) {
+      versionSwitcherCloseFnsRef.current.forEach((close) => close());
       return;
     }
     if (isMobile && sidebarOpen) {
@@ -449,6 +453,7 @@ export default function App() {
   }, [refreshChats, sidebarOpen]);
 
   const resetToNew = useCallback(() => {
+    chatLoadRef.current += 1;
     if (abortRef.current) {
       abortRef.current.abort();
       abortRef.current = null;
@@ -459,7 +464,7 @@ export default function App() {
     streamingIdRef.current = null;
     setActiveChat(null);
     activeIdRef.current = null;
-    setMessages([]);
+    resetHistory();
     setTasks([]);
     setGoal('');
     setDraft('');
@@ -471,7 +476,7 @@ export default function App() {
     setFiles([]);
     window.history.pushState({}, '', '/');
     window.setTimeout(() => inputRef.current?.focus(), 50);
-  }, []);
+  }, [resetHistory]);
 
   const loadChat = useCallback(
     async (id: string) => {
@@ -479,20 +484,13 @@ export default function App() {
         notify('Stop the current response before switching chats.');
         return;
       }
+      const request = ++chatLoadRef.current;
       try {
-        const data = await api<{
-          chat: Chat;
-          messages: Message[];
-          tasks: TaskItem[];
-          model_available?: boolean;
-        }>(`/api/chats/${id}`);
+        const data = await fetchChatPage(id);
+        if (request !== chatLoadRef.current) return;
         setActiveChat(data.chat);
         activeIdRef.current = data.chat.id;
-        setMessages(
-          data.messages.filter(
-            (message) => message.role === 'user' || message.content || message.tool_events?.length
-          )
-        );
+        resetHistory(data);
         setTasks(data.tasks);
         setGoal(data.chat.goal || '');
         setSelectedModel(
@@ -508,10 +506,12 @@ export default function App() {
         window.history.pushState({}, '', `?c=${data.chat.id}`);
         if (window.innerWidth < 900) setSidebarOpen(false);
       } catch (error) {
-        notify(error instanceof Error ? error.message : 'Could not open that chat.');
+        if (request === chatLoadRef.current) {
+          notify(error instanceof Error ? error.message : 'Could not open that chat.');
+        }
       }
     },
-    [notify, streaming]
+    [notify, resetHistory, streaming]
   );
   loadChatRef.current = loadChat;
 
@@ -586,6 +586,7 @@ export default function App() {
     userLocalId?: string,
     targetAssistantId?: string
   ) => {
+    chatLoadRef.current += 1;
     // When targetAssistantId is given we stream a new version into an existing
     // assistant message (edit/regenerate on a timeline) instead of creating a
     // placeholder, so previous versions stay available as alternate timelines.
@@ -994,46 +995,50 @@ export default function App() {
     );
   };
 
-  const handleActivateVersion = async (
-    _direction: 'next' | 'prev',
-    messageId: string,
-    versionId: string
-  ) => {
-    // Abort any in-flight stream so its `done` event can't race with the
-    // version switch and write to a stale target message.
-    const id = activeIdRef.current;
-    if (id) void fetch(`/api/chats/${id}/stop`, { method: 'POST' }).catch(() => {});
-    abortRef.current?.abort();
-    abortRef.current = null;
-    setStreaming(false);
-    try {
-      const data = await api<{ messages: Message[] }>(
-        `/api/messages/${messageId}/versions/${versionId}/activate`,
-        { method: 'POST' }
-      );
-      // Only swap in the message whose version changed. Keeping every other
-      // message reference identical prevents the whole thread from re-rendering
-      // (and flickering) right after the version-slide animation plays.
-      const updated = (data.messages ?? []).find((m) => m.id === messageId);
-      if (!updated) return;
-      setMessages((previous) => {
-        const current = previous.find((m) => m.id === messageId);
-        if (current && current.active_version_id === updated.active_version_id) return previous;
-        return previous.map((m) =>
-          m.id === messageId
-            ? {
-                ...updated,
-                versions: updated.versions ?? current?.versions ?? [],
-                active_version_id: updated.active_version_id ?? undefined,
-              }
-            : m
+  const handleActivateVersion = useCallback(
+    async (_direction: 'next' | 'prev', messageId: string, versionId: string) => {
+      // Abort any in-flight stream so its `done` event can't race with the
+      // version switch and write to a stale target message.
+      const id = activeIdRef.current;
+      if (id) void fetch(`/api/chats/${id}/stop`, { method: 'POST' }).catch(() => {});
+      abortRef.current?.abort();
+      abortRef.current = null;
+      setStreaming(false);
+      try {
+        const data = await api<{ messages: Message[] }>(
+          `/api/messages/${messageId}/versions/${versionId}/activate`,
+          { method: 'POST' }
         );
-      });
-      console.log('[version] switched', { messageId, versionId });
-    } catch (error) {
-      notify(error instanceof Error ? error.message : 'Could not switch versions.');
-    }
-  };
+        // Keep unchanged rows' references stable across a version switch.
+        const updated = (data.messages ?? []).find((m) => m.id === messageId);
+        if (!updated) return;
+        setMessages((previous) => {
+          const current = previous.find((m) => m.id === messageId);
+          if (current && current.active_version_id === updated.active_version_id) return previous;
+          return previous.map((m) =>
+            m.id === messageId
+              ? {
+                  ...updated,
+                  versions: updated.versions ?? current?.versions ?? [],
+                  active_version_id: updated.active_version_id ?? undefined,
+                }
+              : m
+          );
+        });
+        console.log('[version] switched', { messageId, versionId });
+      } catch (error) {
+        notify(error instanceof Error ? error.message : 'Could not switch versions.');
+      }
+    },
+    [notify, setMessages]
+  );
+
+  const editMessage = useCallback((message: Message) => {
+    setDraft(message.content || '');
+    setDraftAttachments(message.attachments || []);
+    setEditingMessageId(message.id);
+    window.setTimeout(() => inputRef.current?.focus(), 50);
+  }, []);
 
   const stopStream = () => {
     const id = activeIdRef.current;
@@ -1203,7 +1208,7 @@ export default function App() {
 
   const providerReady = Boolean(settings?.providers.some((provider) => provider.available));
   const taskCount = tasks.filter((task) => task.status === 'in_progress').length;
-  const hasMessages = messages.length > 0;
+  const hasMessages = messages.length > 0 || historyBefore !== null;
 
   return (
     <div
@@ -1327,16 +1332,15 @@ export default function App() {
         {hasMessages ? (
           <>
             <ChatView
-              chatId={activeChat?.id ?? null}
+              key={activeChat?.id}
               messages={messages}
               streaming={streaming}
+              streamingMessageId={streamingIdRef.current}
+              historyBefore={historyBefore}
+              historyStatus={historyStatus}
+              onLoadOlder={loadOlder}
               onRegenerate={regenerate}
-              onEdit={(message) => {
-                setDraft(message.content || '');
-                setDraftAttachments(message.attachments || []);
-                setEditingMessageId(message.id);
-                window.setTimeout(() => inputRef.current?.focus(), 50);
-              }}
+              onEdit={editMessage}
               onOpenFile={setPreview}
               onActivateVersion={handleActivateVersion}
               onContinue={continueMessage}

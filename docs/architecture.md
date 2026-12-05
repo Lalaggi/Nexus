@@ -61,10 +61,13 @@ React + TypeScript + Vite, packaged with Capacitor for Android.
 | `App.tsx` | Composition root: boot/auth, chat loading, streaming, settings wiring |
 | `api.ts` | API client (`streamRequest`, `uploadFile`, fetch helpers) |
 | `server.ts` | Server URL/token storage (native + web) |
+| `useChatHistory.ts` | Fetch the latest chat page and prepend older pages as requested |
 | `useGesture.ts` | Drag-follow touch gesture hook |
 | `types.ts` | TypeScript interfaces (Chat, Message, ToolEvent, SettingsSnapshot, ...) |
 | `styles.css` | Global styles |
 | `components/` | `ChatView`, `MessageView`, `Composer`, `Sidebar`, `SettingsDialog`, `TasksPanel`, `ToolTimeline`, `VersionSwitcher`, `FilePreview`, `Markdown`, `Connect`, `Login`, `Welcome`, `Brandmark`, `NexusIcons` |
+
+`ChatView` uses TanStack Virtual to mount a measured window of messages. The chat route pages history by `(seq, id)` and decrypts message and version data only for the requested page. Loaded pages stay in the client's transcript state, so scrolling back through them needs no request.
 
 ## Data flow — one chat turn
 

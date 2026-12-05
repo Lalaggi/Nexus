@@ -34,7 +34,11 @@ Update title, goal, model, or provider.
 
 Get a chat with its messages and tasks.
 
-**Response:** `{ chat, messages[], tasks[] }`
+- No query parameters: returns the full transcript.
+- `limit`: returns only the newest page of 1–100 messages, in chronological order. The web app requests 24.
+- `before`: pass the previous page's `next_before` cursor to fetch the page immediately before it. Defaults to a limit of 24 if `limit` is omitted.
+
+**Response:** `{ chat, messages[], tasks[], model_available }`. Paged responses also include `next_before` (a cursor string, or `null` when there are no older messages).
 
 ### `PATCH /api/chats/{chat_id}`
 

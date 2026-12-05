@@ -720,6 +720,28 @@ class Database:
         rows = await self._fetchall(
             "SELECT * FROM messages WHERE chat_id = ? ORDER BY seq ASC", (chat_id,)
         )
+        return await self._hydrate_messages(rows)
+
+    async def list_message_page(
+        self, chat_id: str, limit: int, before: tuple[int, str] | None = None
+    ) -> tuple[list[dict], bool]:
+        """Read one page in chronological order, plus whether older rows exist."""
+        # Use the message ID to break ties: seq isn't unique when two writers
+        # read the same MAX(seq). A cursor also works if that row is later deleted.
+        if before is None:
+            rows = await self._fetchall(
+                "SELECT * FROM messages WHERE chat_id = ? ORDER BY seq DESC, id DESC LIMIT ?",
+                (chat_id, limit + 1),
+            )
+        else:
+            rows = await self._fetchall(
+                "SELECT * FROM messages WHERE chat_id = ? AND (seq, id) < (?, ?)"
+                " ORDER BY seq DESC, id DESC LIMIT ?",
+                (chat_id, *before, limit + 1),
+            )
+        return await self._hydrate_messages(rows[:limit][::-1]), len(rows) > limit
+
+    async def _hydrate_messages(self, rows: list[dict]) -> list[dict]:
         for row in rows:
             self._decrypt_message(row)
         versions = await self._versions_for([row["id"] for row in rows])

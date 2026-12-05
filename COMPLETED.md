@@ -4,6 +4,11 @@ Canonical record of features and polish items that have been implemented and shi
 
 ## Core features
 
+### On-demand loading for long conversations ✅
+- Opening a chat fetches the newest 24 messages and their versions. Scrolling near the top fetches an older page by cursor and inserts it without moving the message being read.
+- `ChatView` mounts only the messages near the viewport. Rows are measured as Markdown, media, and tool details change height. Streaming follows the newest reply while at the bottom, and **Jump to latest** resumes following from older history.
+- The existing full-chat API remains available when called without paging parameters. Tests cover cursor ordering, appending during pagination, and version data.
+
 ### Multiple provider accounts and per-model key binding ✅
 - New `provider_accounts` table stores any number of named API keys per provider, with the key and account options encrypted at rest.
 - Accounts have a label, optional base URL, enabled/default state, and OpenRouter `zdr` / `data_collection` / routing options. The **Require ZDR** flag adds `provider.zdr: true` to requests made with that key.

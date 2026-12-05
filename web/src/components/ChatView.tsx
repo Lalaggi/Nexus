@@ -14,17 +14,24 @@
  * limitations under the License.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import { ArrowDown } from 'lucide-react';
 import type { Message } from '../types';
 import type { FileTarget } from '../api';
-import useStickToBottom from '../useStickToBottom';
+import type { HistoryStatus } from '../useChatHistory';
 import MessageView from './MessageView';
 
+const LOAD_OLDER_DISTANCE = 320;
+const BOTTOM_THRESHOLD = 4;
+
 export default function ChatView({
-  chatId,
   messages,
   streaming,
+  streamingMessageId,
+  historyBefore,
+  historyStatus,
+  onLoadOlder,
   onRegenerate,
   onEdit,
   onOpenFile,
@@ -32,103 +39,197 @@ export default function ChatView({
   onContinue,
   onCloseVersionSwitchers,
 }: {
-  chatId: string | null;
   messages: Message[];
   streaming: boolean;
+  streamingMessageId: string | null;
+  historyBefore: string | null;
+  historyStatus: HistoryStatus;
+  onLoadOlder: () => void;
   onRegenerate: () => void;
   onEdit: (message: Message) => void;
   onOpenFile: (file: FileTarget) => void;
   /** Called with the flip direction ('next' | 'prev') and the version id to activate. */
   onActivateVersion: (direction: 'next' | 'prev', messageId: string, versionId: string) => void;
   onContinue?: (messageId: string) => void;
-  onCloseVersionSwitchers?: (closeAll: () => void) => void;
+  onCloseVersionSwitchers?: (close: () => void) => () => void;
 }) {
-  const { viewportRef, contentRef, detached, scrollToBottom } = useStickToBottom(
-    [messages, streaming],
-    chatId
-  );
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const followingRef = useRef(true);
+  const [detached, setDetached] = useState(false);
+  const [nearHistoryStart, setNearHistoryStart] = useState(false);
+
+  const getItemKey = useCallback((index: number) => messages[index].id, [messages]);
+  const virtualizer = useVirtualizer({
+    count: messages.length,
+    getScrollElement: () => viewportRef.current,
+    getItemKey,
+    estimateSize: (index) => (messages[index].role === 'user' ? 95 : 220),
+    overscan: 4,
+    paddingStart: 26,
+    paddingEnd: 40,
+    // Preserve the visible message on prepends and stay at the end when the
+    // latest reply grows (streaming tokens, tool details, or late-loading media).
+    anchorTo: 'end',
+    followOnAppend: true,
+    scrollEndThreshold: BOTTOM_THRESHOLD,
+    initialOffset: (list) => Math.max(0, list.getTotalSize() - (list.scrollRect?.height ?? 0)),
+    directDomUpdates: true,
+    directDomUpdatesMode: 'position',
+  });
+
+  const updateScrollState = useCallback(() => {
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    followingRef.current =
+      viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop <= BOTTOM_THRESHOLD;
+    setDetached(!followingRef.current);
+    setNearHistoryStart(viewport.scrollTop <= LOAD_OLDER_DISTANCE);
+  }, []);
+
+  // A new ChatView is mounted for each conversation. Starting at the end also
+  // reconciles the initial estimate with any rows that have already measured.
+  useLayoutEffect(() => {
+    virtualizer.scrollToEnd();
+    updateScrollState();
+  }, [virtualizer, updateScrollState]);
+
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!viewport || typeof ResizeObserver === 'undefined') return;
+    let height = viewport.clientHeight;
+    const observer = new ResizeObserver(() => {
+      if (height !== viewport.clientHeight && followingRef.current) virtualizer.scrollToEnd();
+      height = viewport.clientHeight;
+      updateScrollState();
+    });
+    observer.observe(viewport);
+    return () => observer.disconnect();
+  }, [virtualizer, updateScrollState]);
+
+  const loadOlderNearStart = useCallback(() => {
+    // A prepend can move scrollTop before the browser emits a scroll event.
+    // Check the live position before requesting another page.
+    const viewport = viewportRef.current;
+    if (
+      historyBefore &&
+      historyStatus === 'idle' &&
+      viewport &&
+      viewport.scrollTop <= LOAD_OLDER_DISTANCE
+    ) {
+      onLoadOlder();
+    }
+  }, [historyBefore, historyStatus, onLoadOlder]);
+
+  useEffect(() => {
+    if (nearHistoryStart) loadOlderNearStart();
+  }, [nearHistoryStart, loadOlderNearStart]);
 
   // Tracks the direction of a version switch so the chat-thread can slide
   // sideways like turning a page. Cleared after the animation plays.
   const [versionFlip, setVersionFlip] = useState<'next' | 'prev' | null>(null);
+  const flipTimer = useRef<number | undefined>(undefined);
 
-  const lastAssistant = [...messages].reverse().find((message) => message.role === 'assistant');
-  const lastMessage = messages[messages.length - 1];
-  const lastUserMessage = [...messages].reverse().find((message) => message.role === 'user');
-
-  // Wrap version activation so a direction is recorded before the switch and
-  // cleared once the slide animation has played.
-  const handleActivateVersion = useCallback(
-    async (direction: 'next' | 'prev', messageId: string, versionId: string) => {
-      setVersionFlip(direction);
-      try {
-        await onActivateVersion(direction, messageId, versionId);
-      } finally {
-        window.setTimeout(() => setVersionFlip(null), 260);
+  // Compute timeline context over the loaded history, not just mounted rows.
+  const { controllingVersions, lastUserId } = useMemo(() => {
+    let userVersion: string | undefined;
+    let lastUserId: string | undefined;
+    const controllingVersions = messages.map((message) => {
+      if (message.role === 'user') {
+        lastUserId = message.id;
+        userVersion = message.active_version_id;
+      } else if (lastUserId === undefined) {
+        // A page can start with a reply whose prompt is in an older page.
+        return message.versions?.find((version) => version.id === message.active_version_id)
+          ?.reply_to_version_id;
       }
+      return userVersion;
+    });
+    return { controllingVersions, lastUserId };
+  }, [messages]);
+
+  const handleActivateVersion = useCallback(
+    (direction: 'next' | 'prev', messageId: string, versionId: string) => {
+      setVersionFlip(direction);
+      window.clearTimeout(flipTimer.current);
+      flipTimer.current = window.setTimeout(() => setVersionFlip(null), 260);
+      onActivateVersion(direction, messageId, versionId);
     },
     [onActivateVersion]
   );
+  useEffect(() => () => window.clearTimeout(flipTimer.current), []);
 
-  // Sending a message always reveals it, even when the user was reading older
-  // history before hitting enter.
-  const lastUserIdRef = useRef<string | undefined>(undefined);
-  useEffect(() => {
-    if (!lastUserMessage || lastUserMessage.id === lastUserIdRef.current) return;
-    lastUserIdRef.current = lastUserMessage.id;
-    scrollToBottom();
-  }, [lastUserMessage, scrollToBottom]);
-
-  // The user version that "controls" a given message. For a user message it's its
-  // own active version; for a Nexus message it's the active version of the nearest
-  // preceding user message. This scopes the Nexus switcher to only the responses
-  // on the selected user timeline.
-  const getControllingUserVersionId = (index: number): string | undefined => {
-    const message = messages[index];
-    if (message.role === 'user') {
-      return message.active_version_id;
-    }
-    for (let j = index - 1; j >= 0; j -= 1) {
-      if (messages[j].role === 'user') {
-        return messages[j].active_version_id;
-      }
-    }
-    return undefined;
-  };
+  useLayoutEffect(() => {
+    // Reveal a newly sent turn even from older history. The server's later
+    // replacement of the optimistic message should not trigger a second jump.
+    if (lastUserId?.startsWith('local-u-')) virtualizer.scrollToEnd();
+  }, [lastUserId, virtualizer]);
 
   return (
     <div className="chat-area">
-      <div className="chat-scroll" ref={viewportRef}>
+      <div
+        className="chat-scroll"
+        ref={viewportRef}
+        role="region"
+        aria-label="Conversation"
+        tabIndex={0}
+        onScroll={() => {
+          updateScrollState();
+          loadOlderNearStart();
+        }}
+      >
         <div
           className="chat-thread"
-          ref={contentRef}
-          key={chatId}
+          ref={virtualizer.containerRef}
           data-flip={versionFlip ?? undefined}
         >
-          {messages.map((message, index) => (
-            <MessageView
-              key={message.id}
-              message={message}
-              streaming={streaming && message.id === lastAssistant?.id}
-              isLast={message.id === lastMessage?.id}
-              isLastUser={message.id === lastUserMessage?.id}
-              controllingUserVersionId={getControllingUserVersionId(index)}
-              onRegenerate={onRegenerate}
-              onEdit={onEdit}
-              onOpenFile={onOpenFile}
-              onActivateVersion={handleActivateVersion}
-              onContinue={onContinue}
-              onCloseVersionSwitchers={onCloseVersionSwitchers}
-            />
-          ))}
-          <div className="thread-end" />
+          {historyBefore && (
+            <div className="chat-history">
+              {historyStatus === 'loading' ? (
+                <span role="status">Loading older messages…</span>
+              ) : (
+                <button type="button" onClick={onLoadOlder} tabIndex={nearHistoryStart ? 0 : -1}>
+                  {historyStatus === 'error'
+                    ? 'Retry loading older messages'
+                    : 'Load older messages'}
+                </button>
+              )}
+            </div>
+          )}
+          {virtualizer.getVirtualItems().map(({ index, key }) => {
+            const message = messages[index];
+            const isLast = index === messages.length - 1;
+            const isLastUser = message.id === lastUserId;
+            return (
+              <div
+                key={key}
+                ref={virtualizer.measureElement}
+                data-index={index}
+                className="chat-message"
+                data-new={message.id.startsWith('local-') || undefined}
+              >
+                <MessageView
+                  message={message}
+                  streaming={streaming && message.id === streamingMessageId}
+                  isLast={isLast}
+                  isLastUser={isLastUser}
+                  controllingUserVersionId={controllingVersions[index]}
+                  onRegenerate={isLast ? onRegenerate : undefined}
+                  onEdit={isLastUser ? onEdit : undefined}
+                  onOpenFile={onOpenFile}
+                  onActivateVersion={handleActivateVersion}
+                  onContinue={message.truncated ? onContinue : undefined}
+                  onCloseVersionSwitchers={onCloseVersionSwitchers}
+                />
+              </div>
+            );
+          })}
         </div>
       </div>
       {detached && (
         <button
           type="button"
           className="scroll-down"
-          onClick={() => scrollToBottom(true)}
+          onClick={() => virtualizer.scrollToEnd()}
           aria-label="Scroll to latest"
           title="Scroll to latest"
         >
