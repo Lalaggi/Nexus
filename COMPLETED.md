@@ -226,6 +226,7 @@ The agent's sandbox already has the configured GitLab/GitHub token injected into
 - Markdown tables: `white-space: nowrap` on `th`/`td` so wide tables scroll horizontally instead of stretching rows vertically.
 - `.custom-model-id`: `min-width: 0` + `word-break: break-all` so long model IDs wrap cleanly.
 - `.dialog-actions` buttons: `white-space: nowrap` so "Change server" / "Save changes" stay on one line.
+- Mobile composer: Return inserts a newline instead of sending. `Composer` takes an `enterSends` prop; `App` sets it false for the native app and touch-only pointers (`(pointer: coarse)` without `(any-pointer: fine)`), and the textarea uses `enterKeyHint="enter"`. Desktop keeps Enter-to-send / Shift+Enter-newline.
 
 ### Mobile settings parity (TODO #10)
 - Added the Integrations card (Zurchin email + GitHub/GitLab PATs) to the mobile bottom-sheet settings, matching the desktop two-column layout. Mobile users can now configure email API key, inbox ID, reply mode, signature, and GitHub/GitLab tokens from the bottom sheet.

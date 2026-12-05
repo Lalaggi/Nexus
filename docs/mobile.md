@@ -50,6 +50,12 @@ The launch theme (`AppTheme.NoActionBarLaunch`) uses the Android 12 splash scree
 
 The legacy `res/drawable-*/splash.png` images are generated from `assets/splash.svg` (gradient background, full icon centered at 128dp) and remain as the fallback for `SplashScreen.show()`.
 
+## Composer input
+
+On the native app and other touch-only devices, **Return inserts a newline** and the send button is the only way to send. Android keyboards such as Gboard cannot produce Shift+Enter, so this is what makes multi-line messages possible; the textarea uses `enterKeyHint="enter"` so the IME shows a return key rather than a send key. Desktop keeps Enter-to-send with Shift+Enter for a newline.
+
+Detection is `IS_NATIVE || ((pointer: coarse) && !(any-pointer: fine))`, computed once in `App.tsx` and passed to `Composer` as `enterSends`. A touchscreen laptop with a trackpad or mouse still has a fine pointer, so it keeps Enter-to-send. A hardware keyboard attached to Android is treated as touch-first: Return inserts a newline and the send button submits.
+
 ## Rebuild loop
 
 After editing web source:

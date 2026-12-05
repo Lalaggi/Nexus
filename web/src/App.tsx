@@ -57,6 +57,17 @@ type Boot = 'loading' | 'login' | 'ready' | 'error';
 
 const MOBILE_QUERY = '(max-width: 900px)';
 
+// Enter-to-send assumes a physical keyboard. Touch-first devices (phones,
+// tablets, and the native app) use the send button instead so Return can
+// insert a newline. A touchscreen laptop with a trackpad still reports a fine
+// pointer, so it keeps the desktop behaviour.
+const ENTER_SENDS =
+  !IS_NATIVE &&
+  !(
+    window.matchMedia('(pointer: coarse)').matches &&
+    !window.matchMedia('(any-pointer: fine)').matches
+  );
+
 export default function App() {
   const [boot, setBoot] = useState<Boot>('loading');
   const [bootError, setBootError] = useState('');
@@ -1367,6 +1378,7 @@ export default function App() {
                   setDraft('');
                   setDraftAttachments([]);
                 }}
+                enterSends={ENTER_SENDS}
               />
             </div>
           </>
@@ -1396,6 +1408,7 @@ export default function App() {
               }
               onOpenSettings={() => setSettingsOpen(true)}
               inputRef={inputRef}
+              enterSends={ENTER_SENDS}
             />
           </div>
         )}

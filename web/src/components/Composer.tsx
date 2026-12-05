@@ -30,6 +30,7 @@ export default function Composer({
   inputRef,
   editing,
   onCancelEdit,
+  enterSends = true,
 }: {
   value: string;
   onChange: (value: string) => void;
@@ -58,6 +59,12 @@ export default function Composer({
   inputRef: React.RefObject<HTMLTextAreaElement | null>;
   editing?: boolean;
   onCancelEdit?: () => void;
+  /**
+   * Desktop sends on Enter and inserts a newline on Shift+Enter. Touch-first
+   * devices leave Enter to the browser so Gboard-style keyboards can write
+   * multi-line messages; sending happens through the send button only.
+   */
+  enterSends?: boolean;
 }) {
   const fileRef = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
@@ -142,11 +149,13 @@ export default function Composer({
           placeholder="Message Nexus"
           onChange={(event) => onChange(event.target.value)}
           onKeyDown={(event) => {
+            if (!enterSends) return;
             if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
               event.preventDefault();
               if (canSend) onSend();
             }
           }}
+          enterKeyHint={enterSends ? 'send' : 'enter'}
           onPaste={(event) => {
             if (event.clipboardData?.files?.length) {
               event.preventDefault();

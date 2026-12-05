@@ -75,6 +75,19 @@ Items are grouped roughly in suggested implementation order (lowest risk first),
 
 **Plan:** Implement virtualized/windowed rendering: load and unload chat messages based on scroll position, keeping only the visible window plus a small buffer in the DOM, hydrating/dehydrating messages as the user scrolls.
 
+### 6. Background-safe runs: keep generating when the app is minimised, locked, or switched away
+
+**Problem:** A turn is currently owned by the HTTP request that started it. `_sse_stream` in `routes/chats.py` cancels `run_turn` as soon as `request.is_disconnected()` is true (or the stream generator is torn down). Android aggressively throttles/freezes WebView sockets when the app is backgrounded, the screen is locked, or another app takes focus (a split-screen/floating window keeps it alive, which is why that case works). The result is that locking the phone or switching apps silently kills the run mid-answer, and reopening the app shows a truncated message.
+
+**Plan:** Make the run backend-owned and reconnectable, rather than trying to keep the socket alive.
+
+- Add a run registry (e.g. `runs.py`) keyed by assistant message id: it owns the `run_turn` task, an event log (monotonic sequence numbers), a cancel flag, and a terminal state. Client disconnects no longer cancel the task; only an explicit Stop does.
+- Persist run progress (assistant text, reasoning, tool events, status) as it is produced — at minimum periodically and on terminal state — so a backend restart leaves a coherent message and a recoverable `interrupted` status.
+- Add a replay endpoint, e.g. `GET /api/chats/{chat_id}/runs/{message_id}/stream?after=<seq>`, that replays logged events and then follows live ones. Keep the existing `POST .../messages` stream working by delegating to the same registry.
+- Frontend: on `visibilitychange` → visible, `online`, and app resume, refetch the chat and re-attach to any still-active run using the last seen sequence number; stop aborting runs on unload/unmount and remove the "connection lost" hard failure. Render partial output while reattaching.
+- Capacitor: listen to `App.addListener("appStateChange", …)` to trigger the reconnect, and re-check on `resume`. Only consider an Android foreground service/keep-alive if reconnect-after-resume proves insufficient, since it needs a persistent notification and Play policy justification.
+- Server-side: shorten/keep the 15s SSE ping as a liveness hint only; treat stream loss as a normal client event, not a run failure. Handle an unrecoverable provider disconnect by marking the run failed and leaving the partial message editable/regenerable.
+
 ## Notes
 
 - `CLEANUP_PLAN.md` item 6 (add public `db.get_message()`) and item 7 (move `import re` to top of `tools/notes.py`) are already done in the current code.
