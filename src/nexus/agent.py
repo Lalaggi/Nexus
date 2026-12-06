@@ -19,6 +19,7 @@ import asyncio
 import base64
 import json
 import logging
+import re
 import time
 
 logger = logging.getLogger(__name__)
@@ -57,6 +58,45 @@ CONTINUE_MANUALLY = (
     "results are already in this conversation. Break the remaining work into "
     "smaller pieces."
 )
+
+
+_URL_RE = re.compile(r"https?://[^\s<>\"]+")
+_FN_DEF_RE = re.compile(r"^\[\^(\d+)\]:\s*(.+?)\s*$", re.MULTILINE)
+_FN_REF_RE = re.compile(r"\[\^(\d+)\]")
+
+
+def normalize_citations(content: str) -> str:
+    """Convert footnote-style citations ([^N] with [^N]: URL definitions)
+    into the inline [!N](url) format the frontend sources-bubble expects.
+
+    Already-correct [!N](url) citations are left untouched. Footnote references
+    that have no resolvable URL definition are left as-is.
+    """
+    defs: dict[str, str] = {}
+    kept_lines: list[str] = []
+    for line in content.split("\n"):
+        m = _FN_DEF_RE.match(line)
+        if m:
+            num, rest = m.group(1), m.group(2)
+            url_match = _URL_RE.search(rest)
+            if url_match:
+                defs[num] = url_match.group(0)
+            # Drop the definition line either way.
+        else:
+            kept_lines.append(line)
+
+    content = "\n".join(kept_lines)
+
+    def repl(match: re.Match[str]) -> str:
+        num = match.group(1)
+        url = defs.get(num)
+        if url:
+            return f"[!{num}]({url})"
+        return match.group(0)
+
+    content = _FN_REF_RE.sub(repl, content)
+    content = re.sub(r"\n{3,}", "\n\n", content)
+    return content.strip()
 
 
 def _extract_user_text(history: list[dict]) -> str:
@@ -861,6 +901,7 @@ async def run_turn(
     finally:
         duration_ms = int((time.monotonic() - started) * 1000)
         content = "".join(all_content).strip()
+        content = normalize_citations(content)
         reasoning = "\n\n".join(all_reasoning).strip()
         status = "interrupted" if interrupted else ("error" if error_message else "complete")
         # Persist the tool output the model actually ended the turn with (after
