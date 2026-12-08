@@ -160,7 +160,7 @@ Images and PDF pages opened with `read_file` are sent to vision-capable models a
 |----------|---------|-------|
 | `ASSISTANT_USER_NAME` | `Ellie` | Name used in the system prompt |
 | `ASSISTANT_ASSISTANT_NAME` | `Nexus` | Assistant name used in the system prompt |
-| `ASSISTANT_ASSISTANT_EMAIL` | blank | Assistant's email address, shown in the Email system-prompt section when set |
+| `ASSISTANT_ASSISTANT_EMAIL` | blank | Assistant's email address, shown in the Email system-prompt section when set. The address discovered by **Email → Test connection** takes precedence. |
 | `ASSISTANT_GITLAB_ACCOUNT` | blank | GitLab account name, shown in the Identity system-prompt section when set |
 | `ASSISTANT_GITHUB_ACCOUNT` | blank | GitHub account name, shown in the Identity system-prompt section when set |
 
@@ -171,14 +171,18 @@ encrypted in the database (never in `.env`) and are managed through **Settings �
 
 | Setting | Notes |
 |---------|-------|
-| Email API key | Zurchin API key for Nexus's inbox. Write-only in the UI; only a hint is shown back. |
-| Inbox ID | The Zurchin inbox UUID (e.g. `nexusassistant@email.lalaggi.xyz`). |
-| Reply mode | `approve` (default): replies wait for your approval in Zurchin before sending. `send`: replies directly (needs a send-level Zurchin key). |
+| OpenEmail app password | Mailbox-scoped app password (`oemp_…`) with send scope. Write-only in the UI; only a hint is shown back. |
+| Mailbox ID | Optional for a mailbox app password; **Test connection** discovers it via `whoami`. Required for an account API key (`oek_…`). |
 | Reply signature | Optional text appended to replies. |
 
-Email is **read and reply only**: Nexus cannot start a new thread or write to an arbitrary address. The
-recipient is always derived from the inbound message being answered. Bodies are read through Zurchin's
-firewall-cleaned output, and suspicious messages are flagged.
+Email is **read and reply only**: Nexus cannot start a new thread or write to an arbitrary address.
+The recipient is always derived by OpenEmail from the conversation being answered, and replies send
+immediately. OpenEmail parses message bodies; each message carries its junk verdict and SPF/DKIM/DMARC
+results, and Nexus never auto-replies to a message flagged as junk.
+
+OpenEmail accounts start in a sandbox that can only send to verified recipients. Replies to arbitrary
+inbound senders fail with `recipient_not_verified` until production access is approved at
+`app.open.email/billing/production-access`.
 
 These values live in the encrypted `settings` table in `nexus.db` (at-rest Fernet encryption), are shared
 across all chats, and are never committed because `data/` and `*.db` are gitignored.

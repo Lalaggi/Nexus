@@ -71,10 +71,9 @@ export interface SettingsPatch {
   openrouter_allow_fallbacks?: boolean;
   clear_github?: boolean;
   clear_gitlab?: boolean;
-  // Email (Zurchin).
+  // Email (OpenEmail).
   email_api_key?: string;
-  email_inbox_id?: string;
-  email_reply_mode?: string;
+  email_mailbox_id?: string;
   email_signature?: string;
   clear_email?: boolean;
 }
@@ -85,6 +84,7 @@ export interface TestResult {
   error?: string;
   label?: string;
   model_visible?: boolean;
+  mailbox_id?: string;
 }
 
 type Category = 'provider' | 'personalisation' | 'stats' | 'integrations' | 'app';
@@ -114,7 +114,7 @@ export default function SettingsDialog({
   onClose: () => void;
   onSave: (patch: SettingsPatch) => Promise<void>;
   onTest: (provider: string, accountId?: string) => Promise<TestResult>;
-  onTestEmail: () => Promise<TestResult>;
+  onTestEmail: (apiKey?: string, mailboxId?: string) => Promise<TestResult>;
   onRefreshSettings: () => Promise<SettingsSnapshot>;
   onNotify: (message: string) => void;
   onSignOut?: () => void;
@@ -134,8 +134,7 @@ export default function SettingsDialog({
   const [clearGitHub, setClearGitHub] = useState(false);
   const [clearGitLab, setClearGitLab] = useState(false);
   const [emailKey, setEmailKey] = useState('');
-  const [emailInboxId, setEmailInboxId] = useState('');
-  const [emailReplyMode, setEmailReplyMode] = useState('approve');
+  const [emailMailboxId, setEmailMailboxId] = useState('');
   const [emailSignature, setEmailSignature] = useState('');
   const [clearEmail, setClearEmail] = useState(false);
   const [emailTest, setEmailTest] = useState<TestResult | null>(null);
@@ -255,9 +254,8 @@ export default function SettingsDialog({
     setClearGitHub(false);
     setClearGitLab(false);
     setEmailKey('');
-    setEmailInboxId(settings.email.inbox_id);
+    setEmailMailboxId(settings.email.mailbox_id);
     setClearEmail(false);
-    setEmailReplyMode(settings.email.reply_mode || 'approve');
     setEmailSignature(settings.email.signature);
     setEmailTest(null);
     setTest(null);
@@ -438,8 +436,7 @@ export default function SettingsDialog({
         clear_github: clearGitHub,
         clear_gitlab: clearGitLab,
         email_api_key: emailKey.trim() || undefined,
-        email_inbox_id: emailInboxId.trim() || undefined,
-        email_reply_mode: emailReplyMode,
+        email_mailbox_id: emailMailboxId.trim() || undefined,
         email_signature: emailSignature.trim() || undefined,
         clear_email: clearEmail,
       });
@@ -448,7 +445,7 @@ export default function SettingsDialog({
       setClearGitHub(false);
       setClearGitLab(false);
       setEmailKey('');
-      setEmailInboxId('');
+      setEmailMailboxId('');
       setClearEmail(false);
       onClose();
     } finally {
@@ -472,7 +469,12 @@ export default function SettingsDialog({
     setTestingEmail(true);
     setEmailTest(null);
     try {
-      setEmailTest(await onTestEmail());
+      const result = await onTestEmail(
+        emailKey.trim() || undefined,
+        emailMailboxId.trim() || undefined,
+      );
+      setEmailTest(result);
+      if (result.ok && result.mailbox_id) setEmailMailboxId(result.mailbox_id);
     } catch (error) {
       setEmailTest({ ok: false, error: String(error) });
     } finally {
@@ -708,10 +710,8 @@ export default function SettingsDialog({
                     settings={settings}
                     emailKey={emailKey}
                     setEmailKey={setEmailKey}
-                    emailInboxId={emailInboxId}
-                    setEmailInboxId={setEmailInboxId}
-                    emailReplyMode={emailReplyMode}
-                    setEmailReplyMode={setEmailReplyMode}
+                    emailMailboxId={emailMailboxId}
+                    setEmailMailboxId={setEmailMailboxId}
                     emailSignature={emailSignature}
                     setEmailSignature={setEmailSignature}
                     clearEmail={clearEmail}
@@ -874,10 +874,8 @@ export default function SettingsDialog({
                     settings={settings}
                     emailKey={emailKey}
                     setEmailKey={setEmailKey}
-                    emailInboxId={emailInboxId}
-                    setEmailInboxId={setEmailInboxId}
-                    emailReplyMode={emailReplyMode}
-                    setEmailReplyMode={setEmailReplyMode}
+                    emailMailboxId={emailMailboxId}
+                    setEmailMailboxId={setEmailMailboxId}
                     emailSignature={emailSignature}
                     setEmailSignature={setEmailSignature}
                     clearEmail={clearEmail}
@@ -918,10 +916,8 @@ function IntegrationsPanel({
   settings,
   emailKey,
   setEmailKey,
-  emailInboxId,
-  setEmailInboxId,
-  emailReplyMode,
-  setEmailReplyMode,
+  emailMailboxId,
+  setEmailMailboxId,
   emailSignature,
   setEmailSignature,
   clearEmail,
@@ -941,10 +937,8 @@ function IntegrationsPanel({
   settings: SettingsSnapshot;
   emailKey: string;
   setEmailKey: (value: string) => void;
-  emailInboxId: string;
-  setEmailInboxId: (value: string) => void;
-  emailReplyMode: string;
-  setEmailReplyMode: (value: string) => void;
+  emailMailboxId: string;
+  setEmailMailboxId: (value: string) => void;
   emailSignature: string;
   setEmailSignature: (value: string) => void;
   clearEmail: boolean;
@@ -973,13 +967,13 @@ function IntegrationsPanel({
         <h3>Integrations</h3>
       </div>
       <p className="section-note">
-        Nexus can read mail from its inbox and reply to existing threads. It cannot start a new
-        thread or write to an arbitrary address. Replies wait for your approval in Zurchin before
-        anything is sent. Credentials are stored encrypted in the database.
+        Nexus can read mail from its OpenEmail mailbox and reply to existing threads. It cannot
+        start a new thread or write to an arbitrary address. Replies send immediately. Credentials
+        are stored encrypted in the database.
       </p>
       <label className="field">
         <span className="field-label">
-          Zurchin API key
+          OpenEmail app password
           {configured && !clearEmail && <em>{keyHint}</em>}
         </span>
         <input
@@ -989,11 +983,15 @@ function IntegrationsPanel({
             setEmailKey(event.target.value);
             if (event.target.value) setClearEmail(false);
           }}
-          placeholder={configured ? 'Paste a new key to replace' : 'pgn_…'}
+          placeholder={configured ? 'Paste a new app password to replace' : 'oemp_…'}
           autoComplete="off"
           spellCheck={false}
         />
         <span className="field-foot">
+          Create a mailbox app password with send scope in{' '}
+          <a href="https://app.open.email" target="_blank" rel="noreferrer">
+            OpenEmail <ExternalLink size={11} />
+          </a>
           {configured && !clearEmail && (
             <button
               type="button"
@@ -1006,25 +1004,19 @@ function IntegrationsPanel({
         </span>
       </label>
       <label className="field">
-        <span className="field-label">Inbox ID</span>
+        <span className="field-label">Mailbox ID</span>
         <input
           type="text"
-          value={emailInboxId}
-          onChange={(event) => setEmailInboxId(event.target.value)}
-          placeholder="5a1b2c3d-…"
+          value={emailMailboxId}
+          onChange={(event) => setEmailMailboxId(event.target.value)}
+          placeholder="01M9… (auto-detected from an app password)"
           autoComplete="off"
           spellCheck={false}
         />
         <span className="field-foot">
-          Find the inbox ID on your Zurchin inboxes page (or after Test connection).
+          Optional with a mailbox app password: Test connection discovers it. Required for account
+          API keys.
         </span>
-      </label>
-      <label className="field">
-        <span className="field-label">Default reply mode</span>
-        <select value={emailReplyMode} onChange={(event) => setEmailReplyMode(event.target.value)}>
-          <option value="approve">Approve — drafts wait for your approval in Zurchin</option>
-          <option value="send">Send — reply directly (needs a send-level key)</option>
-        </select>
       </label>
       <label className="field">
         <span className="field-label">Reply signature</span>
@@ -1041,7 +1033,7 @@ function IntegrationsPanel({
           type="button"
           className="btn-tonal"
           onClick={runTestEmail}
-          disabled={testingEmail || !emailKey || !emailInboxId}
+          disabled={testingEmail || (!emailKey.trim() && !configured) || clearEmail}
         >
           {testingEmail ? <Loader2 size={15} className="spin" /> : <KeyRound size={15} />}
           Test connection
@@ -1056,7 +1048,7 @@ function IntegrationsPanel({
       {configured && address !== '(not set)' && (
         <div className="test-row">
           <span className="field-foot">
-            Configured inbox: <b>{address}</b> ({settings.email.reply_mode} mode)
+            Configured mailbox: <b>{address}</b>
           </span>
         </div>
       )}

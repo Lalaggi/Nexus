@@ -560,8 +560,8 @@ async def run_turn(
         user_notes = await db.list_notes()
         custom_instructions = await db.get_setting("custom_instructions", "")
         email_api_key = await db.get_setting("email_api_key", "")
-        email_inbox_id = await db.get_setting("email_inbox_id", "")
-        email_configured = bool(email_api_key and email_inbox_id)
+        email_configured = bool(email_api_key)
+        email_address = await db.get_setting("email_address", "") or CONFIG.assistant_email
         tasks = await db.list_tasks(chat_id)
         messages: list[dict] = [
             {
@@ -570,7 +570,7 @@ async def run_turn(
                     user_notes,
                     custom_instructions,
                     email_configured=email_configured,
-                    assistant_email=CONFIG.assistant_email,
+                    assistant_email=email_address,
                     gitlab_account=CONFIG.gitlab_account,
                     github_account=CONFIG.github_account,
                     goal=chat.get("goal", ""),

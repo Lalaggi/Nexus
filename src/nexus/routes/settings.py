@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 
 from ..config import CONFIG
 from ..db import Database
-from ..integrations.zurchin import ZurchinClient, ZurchinError
+from ..integrations.openemail import OpenEmailClient, OpenEmailError
 from ..providers import (
     PROVIDERS,
     ProviderAccount,
@@ -61,10 +61,9 @@ class SettingsBody(BaseModel):
     clear_openrouter: bool = False
     clear_github: bool = False
     clear_gitlab: bool = False
-    # Email (Zurchin). email_api_key is write-only: never echoed back.
+    # Email (OpenEmail). email_api_key is write-only: never echoed back.
     email_api_key: str | None = None
-    email_inbox_id: str | None = None
-    email_reply_mode: str | None = None
+    email_mailbox_id: str | None = None
     email_signature: str | None = None
     clear_email: bool = False
 
@@ -72,6 +71,12 @@ class SettingsBody(BaseModel):
 class TestBody(BaseModel):
     provider: str | None = None
     account_id: str | None = None
+
+
+class EmailTestBody(BaseModel):
+    # Optional unsaved values, so Test connection works before Save.
+    api_key: str | None = None
+    mailbox_id: str | None = None
 
 
 class ProviderAccountCreate(BaseModel):
@@ -362,14 +367,10 @@ async def _snapshot(request: Request) -> dict:
             "gitlab": {"set": bool(gitlab_pat), "hint": _hint(gitlab_pat)},
         },
         "email": {
-            "configured": bool(
-                await db.get_setting("email_api_key", "")
-                and await db.get_setting("email_inbox_id", "")
-            ),
-            "provider": await db.get_setting("email_provider", "zurchin"),
-            "inbox_id": await db.get_setting("email_inbox_id", ""),
+            "configured": bool(await db.get_setting("email_api_key", "")),
+            "provider": "openemail",
+            "mailbox_id": await db.get_setting("email_mailbox_id", ""),
             "address": await db.get_setting("email_address", ""),
-            "reply_mode": await db.get_setting("email_reply_mode", "approve"),
             "key_hint": _hint(await db.get_setting("email_api_key", "")),
             "signature": await db.get_setting("email_signature", ""),
         },
@@ -481,19 +482,20 @@ async def put_settings(request: Request, body: SettingsBody) -> dict:
     if body.clear_email:
         await db.delete_setting("email_provider")
         await db.delete_setting("email_api_key")
-        await db.delete_setting("email_inbox_id")
+        await db.delete_setting("email_mailbox_id")
         await db.delete_setting("email_address")
-        await db.delete_setting("email_reply_mode")
         await db.delete_setting("email_signature")
+        # Legacy Zurchin settings, removed on clear.
+        await db.delete_setting("email_inbox_id")
+        await db.delete_setting("email_reply_mode")
     if body.email_api_key and body.email_api_key.strip():
         await db.set_setting("email_api_key", body.email_api_key.strip())
-    if body.email_inbox_id and body.email_inbox_id.strip():
-        await db.set_setting("email_inbox_id", body.email_inbox_id.strip())
-    if body.email_reply_mode is not None:
-        mode = body.email_reply_mode.strip().lower()
-        if mode not in {"approve", "send"}:
-            raise HTTPException(400, "email_reply_mode must be approve or send")
-        await db.set_setting("email_reply_mode", mode)
+    if body.email_mailbox_id is not None:
+        mailbox_id = body.email_mailbox_id.strip()
+        if mailbox_id:
+            await db.set_setting("email_mailbox_id", mailbox_id)
+        else:
+            await db.delete_setting("email_mailbox_id")
     if body.email_signature is not None:
         await db.set_setting("email_signature", body.email_signature.strip())
     return await _snapshot(request)
@@ -729,78 +731,67 @@ async def list_openrouter_providers(request: Request, account_id: str | None = N
     return {"ok": True, "providers": providers}
 
 
-@router.get("/settings/email/inboxes")
-async def list_email_inboxes(request: Request) -> dict:
-    """List inboxes reachable by the configured Zurchin API key."""
+@router.post("/settings/email/test")
+async def test_email(request: Request, body: EmailTestBody | None = None) -> dict:
+    """Test the configured OpenEmail credential and cache its mailbox details.
+
+    Accepts unsaved ``api_key`` / ``mailbox_id`` values so the UI can test a
+    credential before saving it. A successful test persists the values.
+    """
     db = db_of(request)
-    api_key = await db.get_setting("email_api_key", "")
+    api_key = (
+        body.api_key.strip() if body and body.api_key and body.api_key.strip() else ""
+    ) or await db.get_setting("email_api_key", "")
+    mailbox_id = (
+        body.mailbox_id.strip() if body and body.mailbox_id and body.mailbox_id.strip() else ""
+    ) or await db.get_setting("email_mailbox_id", "")
     if not api_key:
         return JSONResponse(
-            {"ok": False, "error": "No Zurchin API key configured."}, status_code=400
-        )
-    client = ZurchinClient(api_key, "")
-    try:
-        inboxes = await client.list_inboxes()
-    except ZurchinError as exc:
-        return JSONResponse(
-            {"ok": False, "error": f"Could not list inboxes: {exc}"}, status_code=400
-        )
-    finally:
-        await client.close()
-    return {
-        "ok": True,
-        "inboxes": [
-            {
-                "id": i.id,
-                "address": i.address,
-                "kind": i.kind,
-                "access": i.access,
-                "domain": i.domain,
-                "display_name": i.display_name,
-                "hold_suspicious": i.hold_suspicious,
-                "status": i.status,
-            }
-            for i in inboxes
-        ],
-    }
-
-
-@router.post("/settings/email/test")
-async def test_email(request: Request) -> dict:
-    """Test the configured Zurchin inbox by fetching it."""
-    db = db_of(request)
-    api_key = await db.get_setting("email_api_key", "")
-    inbox_id = await db.get_setting("email_inbox_id", "")
-    if not api_key or not inbox_id:
-        return JSONResponse(
-            {"ok": False, "error": "Email API key and inbox id are required."},
+            {"ok": False, "error": "An OpenEmail app password is required."},
             status_code=400,
         )
-    client = ZurchinClient(api_key, inbox_id)
+    client = OpenEmailClient(api_key, mailbox_id)
     try:
-        inbox = await client.get_inbox()
-    except ZurchinError as exc:
+        who = await client.whoami()
+        target = who.mailbox_id or mailbox_id
+        if not target:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": "This is an account API key. Enter the mailbox id to use.",
+                },
+                status_code=400,
+            )
+        mailbox = await client.get_mailbox(target)
+    except OpenEmailError as exc:
         return JSONResponse(
-            {"ok": False, "error": f"Could not reach inbox: {exc}"}, status_code=400
+            {"ok": False, "error": f"Could not reach the mailbox: {exc}"}, status_code=400
         )
     finally:
         await client.close()
 
-    await db.set_setting("email_provider", "zurchin")
-    await db.set_setting("email_address", inbox.address)
+    await db.set_setting("email_provider", "openemail")
+    await db.set_setting("email_api_key", api_key)
+    await db.set_setting("email_mailbox_id", mailbox.id)
+    await db.set_setting("email_address", mailbox.address)
+
+    detail = (
+        f"Reached {mailbox.address} ({who.scope or 'account'} access, "
+        f"{mailbox.message_count} messages)."
+    )
+    if who.permitted_recipients is not None:
+        detail += " Sending is limited to this credential's permitted recipients."
+    if who.scope in {"read", "write"}:
+        detail += " This credential cannot send replies; mint one with send access."
 
     return {
         "ok": True,
-        "provider": "zurchin",
-        "inbox_id": inbox.id,
-        "address": inbox.address,
-        "kind": inbox.kind,
-        "access": inbox.access,
-        "hold_suspicious": inbox.hold_suspicious,
-        "detail": (
-            f"Reached inbox {inbox.address} ({inbox.kind}, {inbox.access} access). "
-            f"{'Suspicious mail is held.' if inbox.hold_suspicious else ''}"
-        ),
+        "provider": "openemail",
+        "mailbox_id": mailbox.id,
+        "address": mailbox.address,
+        "scope": who.scope,
+        "message_count": mailbox.message_count,
+        "detail": detail,
     }
 
 

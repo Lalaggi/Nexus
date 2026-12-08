@@ -24,11 +24,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - Mid-conversation model switching: `POST /chats/{id}/regenerate` and `POST /messages` accept `model`/`provider` override; the picker keys models by `provider:model_id` so NIM and OpenRouter copies of the same model are separate entries; per-message model/provider is persisted and shown in message captions; quota failures (`code: "quota"`) are classified on the SSE `error` event.
 - `POST /chats/{id}/messages/{message_id}/continue` — continue a reply that hit the provider's output token limit.
 - Output-token-limit continuation: when a provider stops at `finish_reason: "length"`, the partial answer is kept, truncated tool calls are dropped, and an opencode-style continuation message is injected (up to `output_limit_continuations`, default 2); `done` carries `truncated`, `continuations`, `finish_reason`; truncated messages show a badge and Continue button.
-
-### Added
 - System prompt now guides the model to use KaTeX (`$…$` for inline maths, `$$…$$` for display), never wrap maths in backtick code blocks, and write literal pricing as `\$` outside math spans so dollars render as plain `$` instead of being swallowed into equations.
 
 ### Changed
+- **Email moved from Zurchin to OpenEmail.** `src/nexus/integrations/openemail.py` uses OpenEmail's REST API: conversation threads, server-parsed message bodies, junk and SPF/DKIM/DMARC verdicts, per-recipient delivery results, and server-derived thread replies with `X-Delivery-Id` idempotency. Settings now take an OpenEmail mailbox app password (`oemp_…`); the mailbox id is optional and discovered by **Test connection**. `email_read` gained an optional `folder` so threads in spam or trash can be read.
+- **Email replies send immediately.** The draft/approval workflow and `email_reply_mode` setting are gone; `email_reply` drops the `message_id` parameter and always answers the newest inbound message in a thread. The reply-only containment boundary is unchanged: OpenEmail derives the recipient, and Nexus still refuses threads with no inbound message and messages flagged as junk.
 - Long conversations open on the newest 24 messages. Older messages load as you scroll up, and the chat renders only the messages near the viewport.
 - `providers.py` is now a declarative provider registry with named accounts instead of two global key settings. Provider/model resolution can never pair a model with the wrong provider or silently swap API keys; requests use the model's bound account or the provider default.
 - `resolve_provider` now takes an explicit provider + API model id; the hardcoded Nemotron registry (`CuratedModel`/`MODELS`) is removed.
@@ -53,6 +53,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ### Removed
 - Hardcoded curated model registry in `providers.py`.
 - Duplicate topbar search and new-chat buttons, the topbar message-count subtitle, and the composer "Enter to send" hint.
+- Zurchin email client (`src/nexus/integrations/zurchin.py`), the `email_reply_mode` setting, the `GET /api/settings/email/inboxes` endpoint, and the approval UI for email drafts.
 
 ## [0.1.0] — 2026-11-20
 

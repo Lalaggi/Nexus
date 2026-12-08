@@ -249,7 +249,7 @@ The agent's sandbox already has the configured GitLab/GitHub token injected into
 - Mobile composer: Return inserts a newline instead of sending. `Composer` takes an `enterSends` prop; `App` sets it false for the native app and touch-only pointers (`(pointer: coarse)` without `(any-pointer: fine)`), and the textarea uses `enterKeyHint="enter"`. Desktop keeps Enter-to-send / Shift+Enter-newline.
 
 ### Mobile settings parity (TODO #10)
-- Added the Integrations card (Zurchin email + GitHub/GitLab PATs) to the mobile bottom-sheet settings, matching the desktop two-column layout. Mobile users can now configure email API key, inbox ID, reply mode, signature, and GitHub/GitLab tokens from the bottom sheet.
+- Added the Integrations card (email + GitHub/GitLab PATs) to the mobile bottom-sheet settings, matching the desktop two-column layout. Mobile users can now configure the email credential, mailbox, signature, and GitHub/GitLab tokens from the bottom sheet.
 
 ### Sidebar swipe animation fix (TODO #11)
 - `CLOSED_OFFSET` computed dynamically from `--sidebar-width` so the JS closed offset matches the CSS closed transform on both desktop (-298px) and mobile (-304px), eliminating the 6px sliver on mobile.
@@ -271,16 +271,21 @@ The agent's sandbox already has the configured GitLab/GitHub token injected into
 - Tasks panel, file panel, and version switcher menu already had open/close animations.
 
 ### Integrations — Email ✅
-- `src/nexus/integrations/zurchin.py` — async client for Zurchin's v1 email API.
-- `tools/email.py` — `email_list`, `email_read`, `email_reply` (read + reply only; no outbound origination).
-- Encrypted settings: `email_provider`, `email_api_key`, `email_inbox_id`, `email_address`,
-  `email_reply_mode` (`approve` default), `email_signature`.
-- `routes/settings.py` — email fields, `POST /api/settings/email/test`, `GET /api/settings/email/inboxes`.
+- `src/nexus/integrations/openemail.py` — async client for OpenEmail's v1 REST API
+  (`whoami`, mailbox, thread list/get, message content, thread reply).
+- `tools/email.py` — `email_list`, `email_read`, `email_reply` (read + reply only; no outbound
+  origination). Replies send immediately; the recipient is derived server-side from the thread.
+- Encrypted settings: `email_provider`, `email_api_key`, `email_mailbox_id`, `email_address`,
+  `email_signature`. A mailbox app password (`oemp_…`) is enough; the mailbox id is discovered by
+  **Test connection**.
+- `routes/settings.py` — email fields and `POST /api/settings/email/test` (whoami + mailbox fetch).
 - Frontend: Integrations category with Email card and Test connection button.
 - System prompt: email section (untrusted-data guidance) when configured.
 - `integration_events` audit table + `db.add_integration_event` / `list_integration_events`.
 - Tests: `tests/test_email_tool.py`, `tests/test_email_settings.py`.
 - Docs: `docs/tools.md`, `docs/configuration.md`, `docs/security.md`.
+- **Migration (2026-12):** replaced the retired Zurchin client with OpenEmail and removed the
+  draft/approval workflow (`email_reply_mode`, approval UI, `GET /api/settings/email/inboxes`).
 
 ### Chat auto-scrolling ✅
 - `web/src/useStickToBottom.ts` pins the thread to new output only while the reader is within 48px of the bottom. It reads the position synchronously on scroll (and on upward wheel/touch gestures) so a streamed delta cannot snap the view back after the user scrolls up, and a `ResizeObserver` follows late-loading images, maths, and viewport/composer resizes.

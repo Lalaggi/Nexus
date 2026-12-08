@@ -6,6 +6,12 @@ GitLab), with credentials that never reach git, chat-isolated activity, and
 policy compliance for public contributions.
 **First milestone:** email.
 
+> **Historical note (2026-12):** the email portions below describe the original
+> Zurchin plan. Zurchin is shutting down and Nexus now uses OpenEmail; see
+> `docs/tools.md`, `docs/configuration.md`, and
+> `src/nexus/integrations/openemail.py` for the current design. The
+> containment goal (read and reply only) is unchanged.
+
 This plan supersedes the design sketched in the Nexus chat that produced the
 initial email/GitHub/GitLab proposal. The goals are unchanged; two technical
 choices are different:

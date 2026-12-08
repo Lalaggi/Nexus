@@ -4,125 +4,148 @@ from types import SimpleNamespace
 
 import pytest
 
+from nexus.integrations.openemail import (
+    EmailAddress,
+    EmailContent,
+    EmailMessage,
+    EmailRecipient,
+    EmailReplyResult,
+    EmailThread,
+    OpenEmailClient,
+    OpenEmailError,
+    ReplyContext,
+    _content_from_payload,
+    _thread_from_payload,
+)
 from nexus.tools import email as email_tools
 
 
 class FakeSetting:
     def __init__(self, values: dict[str, str]) -> None:
         self.values = values
+        self.events: list[dict] = []
 
     async def get_setting(self, key: str, default: str = "") -> str:
         return self.values.get(key, default)
 
     async def add_integration_event(self, **kwargs: object) -> None:
-        return None
+        self.events.append(dict(kwargs))
 
 
-class FakeZurchinClient:
-    def __init__(self, api_key: str, inbox_id: str, mode: str = "ok") -> None:
+def inbound_message(*, junk: bool = False, message_id: str = "msg-in") -> EmailMessage:
+    return EmailMessage(
+        id=message_id,
+        thread_id="thread-1",
+        direction="in",
+        from_address="ellie@example.com",
+        from_name="Ellie",
+        to=["nexus@example.com"],
+        cc=[],
+        subject="Hello Nexus",
+        snippet="Can you help me?",
+        received_at=1796751818,
+        sent_at=None,
+        labels=["INBOX"],
+        flags=[],
+        auth={"junk": junk, "spf": "pass", "dkim": "pass", "dmarc": "pass"},
+        has_attachment=False,
+    )
+
+
+def make_thread(*, inbound: bool = True, junk: bool = False) -> EmailThread:
+    message = inbound_message(junk=junk)
+    return EmailThread(
+        id="thread-1",
+        subject="Hello Nexus",
+        message_count=1,
+        unread_count=1,
+        last_message_at=1796751818,
+        participants=[EmailAddress(address="ellie@example.com", name="Ellie")],
+        labels=["INBOX"],
+        messages=[message],
+        reply_context=ReplyContext(
+            to="ellie@example.com",
+            from_address="nexus@example.com",
+            subject="Re: Hello Nexus",
+            in_reply_to="<message@example.com>",
+            references=["<message@example.com>"],
+            inbound_source_id="msg-in" if inbound else None,
+        ),
+    )
+
+
+class FakeOpenEmailClient:
+    def __init__(self, api_key: str, mailbox_id: str = "") -> None:
         self.api_key = api_key
-        self.inbox_id = inbox_id
-        self.mode = mode
+        self.mailbox_id = mailbox_id
         self.calls: list[dict] = []
-
-    async def list_inboxes(self):
-        return []
-
-    async def get_inbox(self):
-        from nexus.integrations.zurchin import ZurchinInbox
-
-        return ZurchinInbox(
-            id=self.inbox_id,
-            address="nexusassistant@email.lalaggi.xyz",
-            kind="agent",
-            access="agent",
-            domain="email.lalaggi.xyz",
-            display_name="Nexus assistant",
-            hold_suspicious=True,
-            status="active",
-            created_at="2026-11-26T00:00:00Z",
+        self.thread = make_thread()
+        self.content = EmailContent(text="Can you help me?", html=None)
+        self.content_error: OpenEmailError | None = None
+        self.reply_result = EmailReplyResult(
+            delivery_id="delivery-1",
+            recipients=[EmailRecipient(address="ellie@example.com", status="delivered")],
+            sent_copy="saved",
+            sent_thread_id="thread-1",
         )
+        self.reply_error: OpenEmailError | None = None
 
-    async def list_threads(self, folder="inbox", unread_only=False, limit=20):
-        self.calls.append({"op": "list_threads", "folder": folder, "unread_only": unread_only})
-        from nexus.integrations.zurchin import ZurchinThread
-
+    async def list_threads(self, folder: str = "inbox", unread_only: bool = False, limit: int = 20):
+        self.calls.append(
+            {"op": "list_threads", "folder": folder, "unread_only": unread_only, "limit": limit}
+        )
         return [
-            ZurchinThread(
+            EmailThread(
                 id="thread-1",
                 subject="Hello",
-                folder="inbox",
-                starred=False,
-                status="open",
-                owner_type="agent",
-                message_count=1,
+                message_count=2,
                 unread_count=1,
-                last_message_at="2026-11-26T10:00:00Z",
-                created_at="2026-11-26T10:00:00Z",
-                messages=[],
+                last_message_at=1796751818,
+                participants=[EmailAddress(address="ellie@example.com", name="Ellie")],
+                labels=["INBOX"],
             )
         ]
 
-    async def get_thread(self, thread_id, message_limit=20):
-        self.calls.append({"op": "get_thread", "thread_id": thread_id})
-        from nexus.integrations.zurchin import ZurchinMessage, ZurchinThread
-
-        inbound = ZurchinMessage(
-            id="msg-in",
-            thread_id=thread_id,
-            inbox_id=self.inbox_id,
-            direction="in",
-            status="received",
-            is_held=False,
-            from_address="ellie@email.lalaggi.xyz",
-            from_name="Ellie Wells",
-            to=["nexusassistant@email.lalaggi.xyz"],
-            cc=[],
-            subject="Hello Nexus",
-            text="Can you help me?",
-            html=None,
-            spam=False,
-            seen=False,
-            firewall={"verdict": "clean", "signals": []},
-            attachments=[],
-            created_at="2026-11-26T10:00:00Z",
-            sent_at=None,
-        )
-        return ZurchinThread(
-            id=thread_id,
-            subject="Hello Nexus",
-            folder="inbox",
-            starred=False,
-            status="open",
-            owner_type="agent",
-            message_count=1,
-            unread_count=1,
-            last_message_at="2026-11-26T10:00:00Z",
-            created_at="2026-11-26T10:00:00Z",
-            messages=[inbound],
-        )
-
-    async def create_draft(self, to, subject, text, reply_to=None):
+    async def get_thread(
+        self, thread_id: str, message_limit: int = 20, folder: str | None = None
+    ) -> EmailThread:
         self.calls.append(
-            {"op": "create_draft", "to": to, "subject": subject, "reply_to": reply_to}
+            {
+                "op": "get_thread",
+                "thread_id": thread_id,
+                "message_limit": message_limit,
+                "folder": folder,
+            }
         )
-        from nexus.integrations.zurchin import DraftResult
+        return self.thread
 
-        return DraftResult(draft_id="draft-1", status="held")
+    async def get_message_content(self, message_id: str) -> EmailContent:
+        self.calls.append({"op": "get_message_content", "message_id": message_id})
+        if self.content_error is not None:
+            raise self.content_error
+        return self.content
 
-    async def send_reply(self, to, subject, text, reply_to=None, idempotency_key=None):
-        self.calls.append({"op": "send_reply", "to": to, "subject": subject, "reply_to": reply_to})
-        from nexus.integrations.zurchin import SendResult
-
-        return SendResult(message_id="msg-out", thread_id="thread-1", status="sent")
+    async def reply(
+        self, thread_id: str, text: str, idempotency_key: str | None = None, save: bool = True
+    ) -> EmailReplyResult:
+        self.calls.append(
+            {
+                "op": "reply",
+                "thread_id": thread_id,
+                "text": text,
+                "idempotency_key": idempotency_key,
+                "save": save,
+            }
+        )
+        if self.reply_error is not None:
+            raise self.reply_error
+        return self.reply_result
 
     async def close(self) -> None:
         return None
 
 
-def make_ctx(values: dict[str, str], client: FakeZurchinClient) -> SimpleNamespace:
-    monkeypatch_client = client
-
+def make_ctx(values: dict[str, str]) -> SimpleNamespace:
     class Ctx:
         chat_id = "chat-1"
         db = FakeSetting(values)
@@ -132,16 +155,16 @@ def make_ctx(values: dict[str, str], client: FakeZurchinClient) -> SimpleNamespa
 
 @pytest.fixture
 def configured_ctx(monkeypatch):
-    client = FakeZurchinClient("pgn_test_key", "inbox-1")
-    monkeypatch.setattr(email_tools, "ZurchinClient", lambda api_key, inbox_id: client)
+    client = FakeOpenEmailClient("oemp_test", "mailbox-1")
+    monkeypatch.setattr(
+        email_tools, "OpenEmailClient", lambda api_key, mailbox_id="": client
+    )
     ctx = make_ctx(
         {
-            "email_api_key": "pgn_test_key",
-            "email_inbox_id": "inbox-1",
-            "email_reply_mode": "approve",
+            "email_api_key": "oemp_test",
+            "email_mailbox_id": "mailbox-1",
             "email_signature": "\n\n— Nexus",
-        },
-        client,
+        }
     )
     return ctx, client
 
@@ -149,466 +172,228 @@ def configured_ctx(monkeypatch):
 @pytest.mark.asyncio
 async def test_email_list(configured_ctx):
     ctx, client = configured_ctx
-    result = await email_tools.email_list(ctx, {})
+    result = await email_tools.email_list(ctx, {"folder": "inbox", "unread_only": True})
     assert result.ok is True
     assert len(result.data["threads"]) == 1
     assert result.data["threads"][0]["id"] == "thread-1"
-    assert client.calls and client.calls[0]["op"] == "list_threads"
+    assert "Hello" in result.content
+    call = client.calls[0]
+    assert call == {
+        "op": "list_threads",
+        "folder": "inbox",
+        "unread_only": True,
+        "limit": 20,
+    }
 
 
 @pytest.mark.asyncio
 async def test_email_read(configured_ctx):
     ctx, client = configured_ctx
-    result = await email_tools.email_read(ctx, {"thread_id": "thread-1"})
+    result = await email_tools.email_read(
+        ctx, {"thread_id": "thread-1", "folder": "spam"}
+    )
     assert result.ok is True
     assert result.data["thread"]["id"] == "thread-1"
     assert len(result.data["messages"]) == 1
-    msg = result.data["messages"][0]
-    assert msg["from_address"] == "ellie@email.lalaggi.xyz"
-    assert msg["text"] == "Can you help me?"
-    assert msg["firewall_verdict"] == "clean"
+    message = result.data["messages"][0]
+    assert message["from_address"] == "ellie@example.com"
+    assert message["text"] == "Can you help me?"
+    assert message["junk"] is False
+    assert "Can you help me?" in result.content
+    assert client.calls[0]["folder"] == "spam"
+    assert client.calls[1]["op"] == "get_message_content"
 
 
 @pytest.mark.asyncio
-async def test_email_reply_approve_mode(configured_ctx):
+async def test_email_read_tolerates_body_failure(configured_ctx):
     ctx, client = configured_ctx
-    result = await email_tools.email_reply(
-        ctx, {"thread_id": "thread-1", "text": "Sure, I can help."}
-    )
+    client.content_error = OpenEmailError(422, "unparseable_message", "bad MIME")
+    result = await email_tools.email_read(ctx, {"thread_id": "thread-1"})
     assert result.ok is True
-    assert result.data["status"] == "held"
-    assert result.data["to"] == "ellie@email.lalaggi.xyz"
-    # A draft was created and approval requested.
-    assert any(c["op"] == "create_draft" for c in client.calls)
-    assert not any(c["op"] == "send_reply" for c in client.calls)
+    message = result.data["messages"][0]
+    assert message["text"] is None
+    assert "bad MIME" in message["body_error"]
+    assert "body unavailable" in result.content
 
 
 @pytest.mark.asyncio
-async def test_email_reply_send_mode(configured_ctx, monkeypatch):
-    client = FakeZurchinClient("pgn_key", "inbox-1")
-    monkeypatch.setattr(email_tools, "ZurchinClient", lambda api_key, inbox_id: client)
-    ctx = make_ctx(
-        {
-            "email_api_key": "pgn_key",
-            "email_inbox_id": "inbox-1",
-            "email_reply_mode": "send",
-            "email_signature": "",
-        },
-        client,
-    )
+async def test_email_reply_sends_directly(configured_ctx):
+    ctx, client = configured_ctx
     result = await email_tools.email_reply(
         ctx, {"thread_id": "thread-1", "text": "Sure, I can help."}
     )
     assert result.ok is True
     assert result.data["status"] == "sent"
-    assert any(c["op"] == "send_reply" for c in client.calls)
+    assert result.data["recipients"][0]["address"] == "ellie@example.com"
+    reply = next(call for call in client.calls if call["op"] == "reply")
+    assert reply["thread_id"] == "thread-1"
+    assert "Sure, I can help." in reply["text"]
+    assert "— Nexus" in reply["text"]
+    assert reply["idempotency_key"].startswith("nexus:chat-1:msg-in:")
+    assert ctx.db.events[0]["action"] == "email.send"
+    assert ctx.db.events[0]["target"] == "msg-in"
 
 
 @pytest.mark.asyncio
-async def test_email_reply_derives_recipient(configured_ctx):
+async def test_email_reply_refuses_when_newest_message_is_outbound(configured_ctx):
     ctx, client = configured_ctx
-    await email_tools.email_reply(ctx, {"thread_id": "thread-1", "text": "Hi"})
-    call = next(c for c in client.calls if c["op"] == "create_draft")
-    assert call["to"] == ["ellie@email.lalaggi.xyz"]
-    assert call["subject"] == "Re: Hello Nexus"
-    assert call["reply_to"] == "msg-in"
-
-
-@pytest.mark.asyncio
-async def test_email_reply_no_inbound_message(configured_ctx):
-    ctx, client = configured_ctx
-    # Thread with only outbound messages.
-    client.mode = "outbound_only"
-    from nexus.integrations.zurchin import ZurchinMessage, ZurchinThread
-
-    outbound = ZurchinMessage(
-        id="msg-out",
-        thread_id="thread-1",
-        inbox_id="inbox-1",
-        direction="out",
-        status="sent",
-        is_held=False,
-        from_address="nexusassistant@email.lalaggi.xyz",
-        from_name="Nexus",
-        to=["ellie@email.lalaggi.xyz"],
-        cc=[],
-        subject="Hi",
-        text="Hi",
-        html=None,
-        spam=False,
-        seen=True,
-        firewall=None,
-        attachments=[],
-        created_at="2026-11-26T10:00:00Z",
-        sent_at="2026-11-26T10:00:00Z",
-    )
-
-    async def fake_get_thread(thread_id, message_limit=20):
-        return ZurchinThread(
-            id=thread_id,
-            subject="Hi",
-            folder="inbox",
-            starred=False,
-            status="open",
-            owner_type="agent",
-            message_count=1,
-            unread_count=0,
-            last_message_at="2026-11-26T10:00:00Z",
-            created_at="2026-11-26T10:00:00Z",
-            messages=[outbound],
-        )
-
-    client.get_thread = fake_get_thread
+    client.thread = make_thread(inbound=False)
     result = await email_tools.email_reply(ctx, {"thread_id": "thread-1", "text": "Hi"})
     assert result.ok is False
-    assert "no inbound message" in result.content.lower()
+    assert "no unanswered inbound" in result.content.lower()
+    assert not any(call["op"] == "reply" for call in client.calls)
+
+
+@pytest.mark.asyncio
+async def test_email_reply_refuses_junk(configured_ctx):
+    ctx, client = configured_ctx
+    client.thread = make_thread(junk=True)
+    result = await email_tools.email_reply(ctx, {"thread_id": "thread-1", "text": "Hi"})
+    assert result.ok is False
+    assert "junk" in result.content.lower()
+    assert not any(call["op"] == "reply" for call in client.calls)
+
+
+@pytest.mark.asyncio
+async def test_email_reply_reports_recipient_not_verified(configured_ctx):
+    ctx, client = configured_ctx
+    client.reply_result = EmailReplyResult(
+        delivery_id="delivery-1",
+        recipients=[
+            EmailRecipient(
+                address="ellie@example.com",
+                status="failed",
+                error="recipient_not_verified",
+                source="verified_recipients",
+            )
+        ],
+    )
+    result = await email_tools.email_reply(ctx, {"thread_id": "thread-1", "text": "Hi"})
+    assert result.ok is False
+    assert "production access" in result.content
+    assert "recipient_not_verified" in result.content
+    # The attempt is still recorded for the audit trail.
+    assert ctx.db.events[0]["action"] == "email.send"
 
 
 @pytest.mark.asyncio
 async def test_email_not_configured():
-    ctx = SimpleNamespace(chat_id="chat-1", db=FakeSetting({}))
+    ctx = make_ctx({})
     result = await email_tools.email_reply(ctx, {"thread_id": "t", "text": "Hi"})
     assert result.ok is False
     assert "not configured" in result.content.lower()
 
 
-@pytest.mark.asyncio
-async def test_email_reply_refuses_suspicious_in_send_mode(configured_ctx, monkeypatch):
-    client = FakeZurchinClient("pgn_key", "inbox-1")
-    monkeypatch.setattr(email_tools, "ZurchinClient", lambda api_key, inbox_id: client)
-    ctx = make_ctx(
-        {
-            "email_api_key": "pgn_key",
-            "email_inbox_id": "inbox-1",
-            "email_reply_mode": "send",
-            "email_signature": "",
-        },
-        client,
-    )
-    # Make the inbound message suspicious.
-    from nexus.integrations.zurchin import ZurchinMessage, ZurchinThread
-
-    inbound = ZurchinMessage(
-        id="msg-in",
-        thread_id="thread-1",
-        inbox_id="inbox-1",
-        direction="in",
-        status="received",
-        is_held=False,
-        from_address="ellie@email.lalaggi.xyz",
-        from_name="Ellie",
-        to=["nexusassistant@email.lalaggi.xyz"],
-        cc=[],
-        subject="Hi",
-        text="Hi",
-        html=None,
-        spam=False,
-        seen=False,
-        firewall={"verdict": "suspicious", "signals": [{"kind": "assistant_directive"}]},
-        attachments=[],
-        created_at="2026-11-26T10:00:00Z",
-        sent_at=None,
-    )
-
-    async def fake_get_thread(thread_id, message_limit=20):
-        return ZurchinThread(
-            id=thread_id,
-            subject="Hi",
-            folder="inbox",
-            starred=False,
-            status="open",
-            owner_type="agent",
-            message_count=1,
-            unread_count=1,
-            last_message_at="2026-11-26T10:00:00Z",
-            created_at="2026-11-26T10:00:00Z",
-            messages=[inbound],
-        )
-
-    client.get_thread = fake_get_thread
-    result = await email_tools.email_reply(ctx, {"thread_id": "thread-1", "text": "Hi"})
-    assert result.ok is False
-    assert "suspicious" in result.content.lower()
-    assert not any(c["op"] == "send_reply" for c in client.calls)
+def test_reply_parameters_have_no_arbitrary_recipient():
+    properties = email_tools.PARAMETERS_REPLY["properties"]
+    assert "to" not in properties
+    assert "message_id" not in properties
+    assert set(email_tools.PARAMETERS_REPLY["required"]) == {"thread_id", "text"}
 
 
-def test_thread_from_payload_parses_messages_at_top_level():
-    """_thread_from_payload must parse messages supplied separately from the
-    conversation row (as Zurchin returns them next to "data"), not only inside it."""
-    from nexus.integrations.zurchin import ZurchinClient, ZurchinMessage
-
+def test_thread_payload_parses_directions_and_reply_context():
     row = {
-        "id": "thread-1",
-        "subject": "Hello Nexus",
-        "folder": "inbox",
-        "message_count": 1,
-        "unread_count": 1,
-    }
-    raw_messages = [
-        {
-            "id": "msg-in",
-            "thread_id": "thread-1",
-            "inbox_id": "inbox-1",
-            "direction": "in",
-            "status": "received",
-            "is_held": False,
-            "from": {"address": "ellie@example.com", "name": "Ellie"},
-            "to": ["nexus@example.com"],
-            "cc": [],
-            "subject": "Hello Nexus",
-            "text": "Can you help me?",
-            "html": None,
-            "spam": False,
-            "seen": False,
-            "firewall": {"verdict": "clean", "signals": []},
-            "attachments": [],
-            "created_at": "2026-11-26T10:00:00Z",
-        }
-    ]
-    thread = ZurchinClient._thread_from_payload(
-        row, include_messages=True, raw_messages=raw_messages
-    )
-    assert thread.id == "thread-1"
-    assert len(thread.messages) == 1
-    msg = thread.messages[0]
-    assert msg.text == "Can you help me?"
-    assert msg.from_address == "ellie@example.com"
-    assert msg.direction == "in"
-
-
-def test_thread_from_payload_bare_row_still_works():
-    """A bare conversation row with messages embedded must still parse."""
-    from nexus.integrations.zurchin import ZurchinClient
-
-    row = {
-        "id": "thread-1",
-        "subject": "Hello Nexus",
-        "folder": "inbox",
+        "threadId": "thread-1",
+        "messageCount": 2,
         "messages": [
             {
                 "id": "msg-in",
-                "thread_id": "thread-1",
-                "direction": "in",
-                "from": {"address": "ellie@example.com"},
-                "text": "Can you help me?",
-            }
+                "threadId": "thread-1",
+                "from": [{"email": "ellie@example.com", "name": "Ellie"}],
+                "to": [{"email": "nexus@example.com"}],
+                "subject": "Hello Nexus",
+                "snippet": "Can you help me?",
+                "receivedAt": 1796751818,
+                "sentAt": None,
+                "labels": [{"name": "INBOX"}],
+                "flags": [],
+                "auth": {"junk": False, "spf": "pass"},
+                "hasAttachment": False,
+            },
+            {
+                "id": "msg-out",
+                "threadId": "thread-1",
+                "from": [{"email": "nexus@example.com", "name": "Nexus"}],
+                "to": [{"email": "ellie@example.com"}],
+                "subject": "Re: Hello Nexus",
+                "snippet": "Sure",
+                "receivedAt": 1796751900,
+                "sentAt": 1796751900,
+                "labels": [{"name": "Sent"}],
+                "flags": ["seen"],
+                "auth": None,
+                "hasAttachment": False,
+            },
         ],
-    }
-    thread = ZurchinClient._thread_from_payload(row, include_messages=True)
-    assert len(thread.messages) == 1
-    assert thread.messages[0].text == "Can you help me?"
-
-
-def test_thread_from_payload_messages_dict_with_data():
-    """Zurchin returns messages as {"data": [...], "has_more": ..., "next_cursor": ...},
-    not a bare list. _thread_from_payload must extract from the wrapper."""
-    from nexus.integrations.zurchin import ZurchinClient
-
-    row = {
-        "id": "thread-1",
-        "subject": "Hello Nexus",
-        "folder": "inbox",
-        "messages": {
-            "data": [
-                {
-                    "id": "msg-in",
-                    "thread_id": "thread-1",
-                    "direction": "in",
-                    "from": {"address": "ellie@example.com"},
-                    "text": "Can you help me?",
-                }
-            ],
-            "has_more": False,
-            "next_cursor": None,
+        "replyContext": {
+            "to": "ellie@example.com",
+            "from": "nexus@example.com",
+            "subject": "Re: Hello Nexus",
+            "inReplyTo": "<message@example.com>",
+            "references": ["<message@example.com>"],
+            "inboundSourceId": None,
         },
     }
-    thread = ZurchinClient._thread_from_payload(row, include_messages=True)
-    assert len(thread.messages) == 1
-    assert thread.messages[0].text == "Can you help me?"
-
-
-@pytest.mark.asyncio
-async def test_get_thread_wrapped_response_parses_messages(monkeypatch):
-    """get_thread must extract messages from Zurchin's real response shape: the
-    conversation is the top-level object and messages is {"data": [...]}."""
-    from nexus.integrations.zurchin import ZurchinClient
-
-    client = ZurchinClient("pgn_test_key", "inbox-1")
-    wrapped = {
-        "id": "thread-1",
-        "subject": "Hello Nexus",
-        "folder": "inbox",
-        "message_count": 1,
-        "unread_count": 1,
-        "last_message_at": "2026-11-26T10:00:00Z",
-        "created_at": "2026-11-26T10:00:00Z",
-        "messages": {
-            "data": [
-                {
-                    "id": "msg-in",
-                    "thread_id": "thread-1",
-                    "inbox_id": "inbox-1",
-                    "direction": "in",
-                    "status": "received",
-                    "is_held": False,
-                    "from": {"address": "ellie@example.com", "name": "Ellie"},
-                    "to": ["nexus@example.com"],
-                    "cc": [],
-                    "subject": "Hello Nexus",
-                    "text": "Can you help me?",
-                    "html": None,
-                    "spam": False,
-                    "seen": False,
-                    "firewall": {"verdict": "clean", "signals": []},
-                    "attachments": [],
-                    "created_at": "2026-11-26T10:00:00Z",
-                    "sent_at": None,
-                },
-            ],
-            "has_more": False,
-            "next_cursor": None,
-        },
-    }
-
-    async def fake_request(method, path, json=None, params=None, headers=None):
-        return wrapped
-
-    monkeypatch.setattr(client, "_request", fake_request)
-    thread = await client.get_thread("thread-1", message_limit=20)
+    thread = _thread_from_payload(row, own_address="nexus@example.com")
     assert thread.id == "thread-1"
-    assert len(thread.messages) == 1
-    assert thread.messages[0].text == "Can you help me?"
-    assert thread.messages[0].from_address == "ellie@example.com"
-    assert thread.message_count == 1
+    assert [message.direction for message in thread.messages] == ["in", "out"]
+    assert thread.messages[0].is_junk is False
+    assert thread.reply_context is not None
+    assert thread.reply_context.inbound_source_id is None
     assert thread.unread_count == 1
 
 
-@pytest.mark.asyncio
-async def test_email_read_wrapped_api_response(configured_ctx, monkeypatch):
-    """email_read must surface message bodies when Zurchin wraps messages next to
-    data — this is the reported bug (metadata only, no body)."""
-    ctx, _ = configured_ctx
-    from nexus.integrations.zurchin import ZurchinClient
-
-    client = ZurchinClient("pgn_test_key", "inbox-1")
-    wrapped = {
-        "id": "thread-1",
-        "subject": "Hello Nexus",
-        "folder": "inbox",
-        "message_count": 1,
-        "unread_count": 1,
-        "last_message_at": "2026-11-26T10:00:00Z",
-        "created_at": "2026-11-26T10:00:00Z",
-        "messages": {
-            "data": [
+def test_content_payload_handles_body_objects():
+    content = _content_from_payload(
+        {
+            "text": {
+                "section": "1",
+                "content": "Hello there",
+                "size": 11,
+                "truncated": True,
+                "charset": "utf-8",
+            },
+            "html": None,
+            "headers": {"subject": "Hi"},
+            "attachments": [
                 {
-                    "id": "msg-in",
-                    "thread_id": "thread-1",
-                    "inbox_id": "inbox-1",
-                    "direction": "in",
-                    "status": "received",
-                    "is_held": False,
-                    "from": {"address": "ellie@email.lalaggi.xyz", "name": "Ellie Wells"},
-                    "to": ["nexusassistant@email.lalaggi.xyz"],
-                    "cc": [],
-                    "subject": "Hello Nexus",
-                    "text": "Can you help me?",
-                    "html": None,
-                    "spam": False,
-                    "seen": False,
-                    "firewall": {"verdict": "clean", "signals": []},
-                    "attachments": [],
-                    "created_at": "2026-11-26T10:00:00Z",
-                    "sent_at": None,
-                },
+                    "filename": "report.pdf",
+                    "contentType": "application/pdf",
+                    "size": 1024,
+                    "inline": False,
+                }
             ],
-            "has_more": False,
-            "next_cursor": None,
-        },
-    }
-
-    async def fake_request(method, path, json=None, params=None, headers=None):
-        return wrapped
-
-    monkeypatch.setattr(client, "_request", fake_request)
-    monkeypatch.setattr(email_tools, "ZurchinClient", lambda api_key, inbox_id: client)
-
-    result = await email_tools.email_read(ctx, {"thread_id": "thread-1"})
-    assert result.ok is True
-    assert len(result.data["messages"]) == 1
-    msg = result.data["messages"][0]
-    assert msg["text"] == "Can you help me?"
-    assert msg["from_address"] == "ellie@email.lalaggi.xyz"
-    assert msg["firewall_verdict"] == "clean"
-    assert "Can you help me?" in result.content
-
-
-@pytest.mark.asyncio
-async def test_email_reply_wrapped_api_response(configured_ctx, monkeypatch):
-    """email_reply must find an inbound message when Zurchin returns messages as
-    {"data": [...]} — the reported "no inbound message to reply to" bug."""
-    ctx, _ = configured_ctx
-    from nexus.integrations.zurchin import ZurchinClient
-
-    client = ZurchinClient("pgn_test_key", "inbox-1")
-    wrapped = {
-        "id": "thread-1",
-        "subject": "Hello Nexus",
-        "folder": "inbox",
-        "message_count": 1,
-        "unread_count": 1,
-        "last_message_at": "2026-11-26T10:00:00Z",
-        "created_at": "2026-11-26T10:00:00Z",
-        "messages": {
-            "data": [
-                {
-                    "id": "msg-in",
-                    "thread_id": "thread-1",
-                    "inbox_id": "inbox-1",
-                    "direction": "in",
-                    "status": "received",
-                    "is_held": False,
-                    "from": {"address": "ellie@email.lalaggi.xyz", "name": "Ellie Wells"},
-                    "to": ["nexusassistant@email.lalaggi.xyz"],
-                    "cc": [],
-                    "subject": "Hello Nexus",
-                    "text": "Can you help me?",
-                    "html": None,
-                    "spam": False,
-                    "seen": False,
-                    "firewall": {"verdict": "clean", "signals": []},
-                    "attachments": [],
-                    "created_at": "2026-11-26T10:00:00Z",
-                    "sent_at": None,
-                },
-            ],
-            "has_more": False,
-            "next_cursor": None,
-        },
-    }
-
-    calls: list[tuple[str, str, dict | None]] = []
-
-    async def fake_request(method, path, json=None, params=None, headers=None):
-        calls.append((method, path, json))
-        if path.endswith("/threads/thread-1"):
-            return wrapped
-        if path.endswith("/drafts"):
-            return {"id": "draft-1", "status": "draft"}
-        if path.endswith("/approval"):
-            return {"status": "held"}
-        return {}
-
-    monkeypatch.setattr(client, "_request", fake_request)
-    monkeypatch.setattr(email_tools, "ZurchinClient", lambda api_key, inbox_id: client)
-
-    result = await email_tools.email_reply(
-        ctx, {"thread_id": "thread-1", "text": "Sure, I can help."}
+        }
     )
-    assert result.ok is True
-    assert result.data["status"] == "held"
-    assert result.data["to"] == "ellie@email.lalaggi.xyz"
-    draft_calls = [c for c in calls if c[1].endswith("/drafts")]
-    assert len(draft_calls) == 1
-    assert draft_calls[0][2]["reply_to"] == "msg-in"
-    assert not any(c[1].endswith("/messages") for c in calls)
+    assert content.text == "Hello there"
+    assert content.text_truncated is True
+    assert content.html is None
+    assert content.attachments[0].filename == "report.pdf"
+
+
+@pytest.mark.asyncio
+async def test_client_reply_posts_to_thread_with_idempotency(monkeypatch):
+    client = OpenEmailClient("oemp_test", "mailbox-1")
+    calls: list[tuple] = []
+
+    async def fake_request(method, path, json=None, params=None, headers=None):
+        calls.append((method, path, json, params, headers))
+        return {
+            "deliveryId": "delivery-1",
+            "recipients": [
+                {"address": "ellie@example.com", "status": "delivered", "deliveryId": "d1"}
+            ],
+            "sentCopy": "saved",
+            "sentThreadId": "thread-1",
+        }
+
+    monkeypatch.setattr(client, "_request", fake_request)
+    result = await client.reply("thread-1", "Hello", idempotency_key="nexus:chat:msg:digest")
+    assert result.delivery_id == "delivery-1"
+    assert result.recipients[0].status == "delivered"
+    method, path, body, params, headers = calls[0]
+    assert method == "POST"
+    assert path == "/mailboxes/mailbox-1/threads/thread-1/reply"
+    assert body == {"text": "Hello"}
+    assert params == {"save": "true"}
+    assert headers == {"X-Delivery-Id": "nexus:chat:msg:digest"}

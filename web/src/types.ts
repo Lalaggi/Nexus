@@ -237,9 +237,8 @@ export interface SettingsSnapshot {
   email: {
     configured: boolean;
     provider: string;
-    inbox_id: string;
+    mailbox_id: string;
     address: string;
-    reply_mode: string;
     key_hint: string;
     signature: string;
   };

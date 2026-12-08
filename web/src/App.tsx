@@ -1690,9 +1690,13 @@ export default function App() {
     });
   };
 
-  const testEmail = async (): Promise<TestResult> => {
+  const testEmail = async (apiKey?: string, mailboxId?: string): Promise<TestResult> => {
+    const body: Record<string, string> = {};
+    if (apiKey) body.api_key = apiKey;
+    if (mailboxId) body.mailbox_id = mailboxId;
     return api<TestResult>('/api/settings/email/test', {
       method: 'POST',
+      body: JSON.stringify(body),
     });
   };
 

@@ -1,25 +1,35 @@
-"""Zurchin email integration package."""
+"""Email integration package."""
 
-from .zurchin import (
+from .openemail import (
     BASE_URL,
-    DraftResult,
-    SendResult,
-    ZurchinClient,
-    ZurchinError,
-    ZurchinInbox,
-    ZurchinMessage,
-    ZurchinThread,
+    EmailAddress,
+    EmailAttachment,
+    EmailContent,
+    EmailMessage,
+    EmailRecipient,
+    EmailReplyResult,
+    EmailThread,
+    Mailbox,
+    OpenEmailClient,
+    OpenEmailError,
+    ReplyContext,
+    Whoami,
     make_idempotency_key,
 )
 
 __all__ = [
     "BASE_URL",
-    "DraftResult",
-    "SendResult",
-    "ZurchinClient",
-    "ZurchinError",
-    "ZurchinInbox",
-    "ZurchinMessage",
-    "ZurchinThread",
+    "EmailAddress",
+    "EmailAttachment",
+    "EmailContent",
+    "EmailMessage",
+    "EmailRecipient",
+    "EmailReplyResult",
+    "EmailThread",
+    "Mailbox",
+    "OpenEmailClient",
+    "OpenEmailError",
+    "ReplyContext",
+    "Whoami",
     "make_idempotency_key",
 ]
