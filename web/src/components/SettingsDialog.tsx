@@ -254,9 +254,9 @@ export default function SettingsDialog({
     setClearGitHub(false);
     setClearGitLab(false);
     setEmailKey('');
-    setEmailMailboxId(settings.email.mailbox_id);
+    setEmailMailboxId(settings.email.mailbox_id || '');
     setClearEmail(false);
-    setEmailSignature(settings.email.signature);
+    setEmailSignature(settings.email.signature || '');
     setEmailTest(null);
     setTest(null);
     setCategory('provider');

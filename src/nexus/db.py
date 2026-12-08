@@ -245,6 +245,7 @@ class Database:
         await self._migrate_interrupted_runs()
         await self._encrypt_plaintext()
         await self._migrate_provider_accounts()
+        await self._migrate_email_settings()
         await self._seed_model_catalog()
 
     async def _migrate_schema(self, conn: aiosqlite.Connection) -> None:
@@ -479,6 +480,23 @@ class Database:
             # reappearing as a synthetic account after a user deletes it.
             await self.conn.execute("DELETE FROM settings WHERE key = ?", (setting_key,))
         await self.conn.commit()
+
+    async def _migrate_email_settings(self) -> None:
+        """Drop legacy Zurchin-only settings now that email uses OpenEmail.
+
+        ``email_api_key`` is shared (it is now the OpenEmail app password) and
+        ``email_address``/``email_signature`` are still used, so they are left
+        untouched. Only Zurchin-specific fields are removed, and a stale
+        ``email_provider = zurchin`` is dropped since the snapshot hardcodes
+        ``openemail``.
+        """
+        for key in ("email_inbox_id", "email_reply_mode"):
+            await self.delete_setting(key)
+        row = await self._fetchone(
+            "SELECT value FROM settings WHERE key = ?", ("email_provider",)
+        )
+        if row and self._decrypt(row["value"]) == "zurchin":
+            await self.delete_setting("email_provider")
 
     async def _migrate_message_versions(self) -> None:
         """Give every pre-versioning message a first version and reply links.
