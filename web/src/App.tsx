@@ -19,7 +19,7 @@ import { AlertCircle, FolderOpen, ListTodo, Loader2, Plus, Sparkles, X } from 'l
 import { App as NativeApp } from '@capacitor/app';
 import { Browser } from '@capacitor/browser';
 import { StatusBar, Style } from '@capacitor/status-bar';
-import { ApiError, api, streamRequest, uploadFile, type FileTarget } from './api';
+import { ApiError, api, stopChatRun, streamRequest, uploadFile, type FileTarget } from './api';
 import {
   IS_NATIVE,
   forgetServerUrl,
@@ -1106,7 +1106,7 @@ export default function App() {
     if (run.stopping) {
       // The stop request may have been sent while the socket was frozen; send
       // it again so the server definitely cancels the turn.
-      void fetch(`/api/chats/${run.chatId}/stop`, { method: 'POST' }).catch(() => {});
+      void stopChatRun(run.chatId).catch(() => {});
     }
     try {
       const page = await fetchChatPage(run.chatId);
@@ -1192,7 +1192,7 @@ export default function App() {
       abortRef.current = null;
     }
     const id = activeIdRef.current;
-    if (id) void fetch(`/api/chats/${id}/stop`, { method: 'POST' }).catch(() => {});
+    if (id) void stopChatRun(id).catch(() => {});
     setStreaming(false);
     setReconnecting(false);
     streamingIdRef.current = null;
@@ -1506,7 +1506,7 @@ export default function App() {
       // version switch and write to a stale target message. The server run is
       // stopped explicitly; no reconnect is scheduled.
       const id = activeIdRef.current;
-      if (id) void fetch(`/api/chats/${id}/stop`, { method: 'POST' }).catch(() => {});
+      if (id) void stopChatRun(id).catch(() => {});
       const run = streamRunRef.current;
       if (run) run.finished = true;
       streamRunRef.current = null;
@@ -1555,12 +1555,25 @@ export default function App() {
   const stopStream = () => {
     const run = streamRunRef.current;
     const id = run?.chatId ?? activeIdRef.current;
-    if (id) void fetch(`/api/chats/${id}/stop`, { method: 'POST' }).catch(() => {});
     if (!run) {
+      if (id) void stopChatRun(id).catch(() => {});
       setStreaming(false);
       return;
     }
     run.stopping = true;
+    // The backend owns the run, so aborting our reader only detaches this
+    // client. The stop request is what actually cancels the turn, and it must
+    // go through api() so native builds reach the configured server instead of
+    // the WebView's localhost origin.
+    if (id) {
+      void stopChatRun(id).catch((error) => {
+        if (streamRunRef.current !== run || run.finished) return;
+        // The run is still alive on the server. Let the reconnect below resume
+        // it instead of leaving the UI pretending the turn was cancelled.
+        run.stopping = false;
+        notify(error instanceof Error ? error.message : 'Could not stop the response.');
+      });
+    }
     // Abort only our reader. The backend keeps the run long enough to finish
     // with a cancelled `done` event, which the reconnect below collects.
     run.controller?.abort();

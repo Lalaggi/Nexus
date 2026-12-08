@@ -105,6 +105,15 @@ export async function streamRequest(
   }
 }
 
+/** Ask the backend to cancel the active run for a chat. */
+export async function stopChatRun(chatId: string): Promise<boolean> {
+  const data = await api<{ stopped?: boolean }>(
+    `/api/chats/${encodeURIComponent(chatId)}/stop`,
+    { method: 'POST' }
+  );
+  return Boolean(data?.stopped);
+}
+
 export async function uploadFile(file: File): Promise<Attachment> {
   const form = new FormData();
   form.append('file', file);

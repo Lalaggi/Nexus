@@ -266,6 +266,46 @@ async def test_run_replay_streams_events_after_the_cursor(ctx):
     assert missing.status_code == 404
 
 
+async def test_stop_route_cancels_the_active_run(ctx):
+    chat = await _make_chat(ctx, "Stop")
+    assistant = await ctx.db.add_message(chat["id"], "assistant", "", status="streaming")
+    registry = ctx.app.state.runs
+    run = await registry.create(ctx.db, chat["id"], assistant["id"])
+    started = asyncio.Event()
+
+    async def runner():
+        started.set()
+        await run.cancel.wait()
+        await ctx.db.update_message(assistant["id"], "_Stopped._", status="complete")
+        await run.emit(
+            {
+                "type": "done",
+                "message_id": assistant["id"],
+                "content": "_Stopped._",
+                "reasoning": "",
+                "tool_events": [],
+                "duration_ms": 5,
+                "cancelled": True,
+                "status": "complete",
+            }
+        )
+
+    registry.start(run, runner)
+    await asyncio.wait_for(started.wait(), timeout=1)
+
+    response = await ctx.http.post(f"/api/chats/{chat['id']}/stop")
+    assert response.status_code == 200
+    assert response.json() == {"stopped": True}
+    assert run.task is not None
+    await asyncio.wait_for(run.task, timeout=1)
+    assert run.cancel.is_set()
+    assert registry.active_for_chat(chat["id"]) is None
+
+    # A second stop finds nothing left to cancel.
+    again = await ctx.http.post(f"/api/chats/{chat['id']}/stop")
+    assert again.json() == {"stopped": False}
+
+
 async def test_closing_a_stream_does_not_cancel_the_run(ctx):
     class FakeRequest:
         async def is_disconnected(self) -> bool:

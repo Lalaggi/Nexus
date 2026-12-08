@@ -167,6 +167,52 @@ class _FakeClient:
         yield {"choices": [{"delta": {}, "finish_reason": "stop"}]}
 
 
+async def test_run_turn_stops_emitting_after_the_run_is_cancelled(db, monkeypatch):
+    chat = await db.create_chat("Stop")
+    await db.add_message(chat["id"], "user", "Keep going")
+    assistant = await db.add_message(chat["id"], "assistant", "")
+    run = Run(chat_id=chat["id"], message_id=assistant["id"])
+
+    class FakeClient:
+        async def stream(self, *args, **kwargs):
+            yield {"choices": [{"delta": {"content": "one "}, "finish_reason": None}]}
+            # The stop endpoint sets this between provider chunks.
+            run.cancel.set()
+            yield {"choices": [{"delta": {"content": "two"}, "finish_reason": None}]}
+            yield {"choices": [{"delta": {}, "finish_reason": "stop"}]}
+
+    resolved = SimpleNamespace(
+        provider=SimpleNamespace(id="nim", label="NVIDIA NIM"),
+        name="Fake model",
+        model_id="fake/model",
+        key="test",
+        supports_tools=True,
+        supports_vision=False,
+        account_label="Test key",
+        account_id="acc_1",
+    )
+
+    async def fake_resolve(*args, **kwargs):
+        return resolved
+
+    monkeypatch.setattr(agent, "resolve_provider", fake_resolve)
+    monkeypatch.setattr(agent, "StreamClient", lambda *args, **kwargs: FakeClient())
+
+    events: list[dict] = []
+
+    async def emit(event):
+        events.append(event)
+
+    await run_turn(db, chat["id"], assistant["id"], emit, run)
+
+    done = next(event for event in events if event["type"] == "done")
+    assert done["cancelled"] is True
+    assert done["content"] == "one"
+    assert not any(
+        event["type"] == "delta" and event.get("text") == "two" for event in events
+    )
+
+
 async def test_run_turn_persists_tool_output_for_the_next_turn(db, monkeypatch):
     from nexus.tools.base import load_builtin_tools
 

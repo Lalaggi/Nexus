@@ -492,8 +492,8 @@ export default function SettingsDialog({
         setNewModelId('');
         setCustomModels((prev) => [...prev, result]);
       }
-    } catch {
-      /* error shown by API or could add toast */
+    } catch (error) {
+      onNotify(error instanceof Error ? error.message : 'Could not add custom model.');
     } finally {
       setAddingModel(false);
     }
@@ -503,8 +503,8 @@ export default function SettingsDialog({
     try {
       await deleteCustomModel(modelId);
       setCustomModels((prev) => prev.filter((m) => m.model_id !== modelId));
-    } catch {
-      /* ignore */
+    } catch (error) {
+      onNotify(error instanceof Error ? error.message : 'Could not remove custom model.');
     }
   };
 
