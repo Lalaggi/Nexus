@@ -79,6 +79,108 @@ def test_resolve_public_rejects_mixed_public_and_private_answers(monkeypatch):
         webfetch._resolve_public("example.com", 80)
 
 
+LONG_PAGE = (
+    "# Alpha\n\n"
+    + ("alpha body text. " * 200)
+    + "\n\n## Installation\n\n"
+    + ("install steps here. " * 200)
+    + "\n\n## Troubleshooting\n\n"
+    + ("fix the thing. " * 200)
+)
+
+
+def _stub_fetch(monkeypatch, text: str = LONG_PAGE):
+    """Replace the network fetch with a fixed extracted page."""
+    monkeypatch.setattr(webfetch, "_prepare_request", _fake_prepare)
+    monkeypatch.setattr(webfetch, "_extract_html", lambda raw, url: ("Long Page", text))
+
+
+async def _fake_prepare(url: str):
+    return (url, {}, {})
+
+
+class _FakeResponse:
+    status_code = 200
+    headers = {"content-type": "text/html"}
+
+    def raise_for_status(self):
+        return None
+
+    async def aiter_bytes(self):
+        yield b"<html><body>stub</body></html>"
+
+
+class _FakeStreamCtx:
+    async def __aenter__(self):
+        return _FakeResponse()
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _FakeClient:
+    def __init__(self, *a, **k):
+        pass
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    def stream(self, *a, **k):
+        return _FakeStreamCtx()
+
+
+async def _fetch(monkeypatch, args: dict):
+    _stub_fetch(monkeypatch)
+    monkeypatch.setattr(webfetch.httpx, "AsyncClient", _FakeClient)
+    return await webfetch.webfetch(None, {"url": "https://example.com/long", **args})
+
+
+async def test_start_char_reads_second_window(monkeypatch):
+    first = await _fetch(monkeypatch, {"max_chars": 1000})
+    assert first.ok and first.data["truncated"] is True
+    assert first.data["start_char"] == 0 and first.data["end_char"] == 1000
+    assert "start_char=1000" in first.content
+
+    second = await _fetch(monkeypatch, {"max_chars": 1000, "start_char": 1000})
+    assert second.ok and second.data["start_char"] == 1000
+    assert "Installation" not in second.content or second.data["end_char"] > 1000
+
+
+async def test_section_jumps_to_heading(monkeypatch):
+    result = await _fetch(monkeypatch, {"section": "installation", "max_chars": 1000})
+    assert result.ok
+    assert result.data["start_char"] > 0
+    assert "## Installation" in result.content
+    assert "alpha body text" not in result.content
+
+
+async def test_query_jumps_to_phrase_with_context(monkeypatch):
+    result = await _fetch(monkeypatch, {"query": "fix the thing", "max_chars": 1000})
+    assert result.ok
+    assert "fix the thing" in result.content
+    assert result.data["start_char"] > 0
+
+
+async def test_section_not_found_lists_outline(monkeypatch):
+    result = await _fetch(monkeypatch, {"section": "nonexistent heading"})
+    assert not result.ok
+    assert "Installation" in result.content  # outline offered as recovery
+
+
+async def test_start_char_past_end_is_an_error(monkeypatch):
+    result = await _fetch(monkeypatch, {"start_char": 10**9})
+    assert not result.ok
+    assert "past the end" in result.content
+
+
+async def test_section_and_query_are_mutually_exclusive(monkeypatch):
+    result = await _fetch(monkeypatch, {"section": "Installation", "query": "install"})
+    assert not result.ok
+
+
 def test_resolve_public_prefers_ipv4(monkeypatch):
     monkeypatch.setattr(
         webfetch.socket,

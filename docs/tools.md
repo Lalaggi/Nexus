@@ -29,6 +29,9 @@ Read a public page and extract its readable text as Markdown.
 |-----------|------|----------|-------------|
 | `url` | string | yes | Absolute http(s) URL |
 | `max_chars` | integer | no | Max extracted characters (1000–60000, default 20000) |
+| `start_char` | integer | no | Character offset into the extracted text to start reading from (default 0). When a fetch is truncated, call again with `start_char` set to the reported end offset to read the next section. |
+| `section` | string | no | Jump to a section by heading text (case-insensitive substring of a Markdown heading, e.g. `Installation`), or any phrase on the page. Takes precedence over `start_char`. Do not combine with `query`. |
+| `query` | string | no | Jump to the first case-insensitive match of this phrase in the page; the returned window starts a little before the match for context. Do not combine with `section`. |
 
 **Behavior**
 
@@ -37,6 +40,9 @@ Read a public page and extract its readable text as Markdown.
 - Follows up to 6 redirects. Caps the body at 3 MB.
 - HTML is extracted with trafilatura (with a regex fallback); PDFs are parsed with pypdf; JSON and plain text pass through.
 - Returns the title, final URL, and extracted text.
+- The full extracted text is sliced in memory (no extra fetch per section), so offsets are stable for a given page version. Precedence: `section` > `query` > `start_char` > 0. `section` and `query` are mutually exclusive and are rejected before any fetch.
+- Truncated results report the window (`Showing characters X–Y of Z. Call web_fetch again with start_char=Y to continue.`) and carry `start_char`/`end_char`/`total_chars`/`truncated` in `data`; those offsets are preserved in compacted conversation history so later turns can resume mid-page.
+- If `section`/`query` does not match, the error returns the page's heading outline with character offsets so the model can pick a valid target in one more call. A `start_char` at or past the end of the page is an error.
 
 ## Write file — `write_file`
 
