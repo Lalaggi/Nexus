@@ -91,6 +91,24 @@ export interface MessageVersion {
   truncated?: boolean;
 }
 
+/** One branch rival of a message node (same parent), preview-only payload. */
+export interface SiblingEntry {
+  /** Tree node id (a message_versions id). */
+  id: string;
+  /** 1-based position among siblings, oldest first. */
+  index: number;
+  version?: number;
+  content: string;
+  preview: string;
+  source?: VersionSource;
+  status?: VersionStatus;
+  created_at?: string;
+  model?: string;
+  provider?: string;
+  model_label?: string;
+  parent_version_id?: string;
+}
+
 export interface Message {
   id: string;
   chat_id?: string;
@@ -107,6 +125,12 @@ export interface Message {
   retry?: RetryStatus;
   versions?: MessageVersion[];
   active_version_id?: string;
+  /** Tree node id of this exact version (same value as active_version_id). */
+  node_id?: string;
+  parent_version_id?: string;
+  sibling_index?: number;
+  sibling_count?: number;
+  siblings?: SiblingEntry[];
   version?: number;
   model?: string;
   provider?: string;
@@ -268,4 +292,5 @@ export interface ChatPage {
   tasks: TaskItem[];
   next_before?: string | null;
   active_run?: ActiveRun | null;
+  leaf_node_id?: string;
 }

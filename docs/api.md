@@ -82,23 +82,22 @@ Continue an interrupted or truncated assistant reply, appending to its existing 
 
 ### `POST /api/chats/{chat_id}/regenerate`
 
-Regenerate the assistant's response to the last user message, appending a new version instead of duplicating the message.
+Regenerate the leaf assistant reply of the active branch, appending a sibling branch node instead of duplicating the message. **Body:** `{ model?, provider? }` — the composer-selected model wins; the chat's stored model is not overwritten. Returns the SSE stream.
 
-### `PATCH /messages/{message_id}`
+### `POST /api/chats/{chat_id}/nodes/{node_id}/edit-resend`
 
-Edit a message, creating a new version. Requires `content`.
+Edit a user message on the active branch and regenerate from there: creates a sibling user node plus a fresh assistant sibling, moves the branch leaf, and streams the reply. Assistant nodes and off-branch nodes are rejected (`400`/`409`), as is unchanged text. **Body:** `{ content, attachment_ids?, model?, provider? }`. Returns the SSE stream, starting with an `edit_message` event carrying the edited user entry.
 
-**Body:** `{ content }`
+### `POST /api/chats/{chat_id}/switch-branch`
+
+Jump the visible branch to a sibling subtree (the target must share a parent with the current path node for that slot) and return the new path page. **Body:** `{ node_id, limit? }`. Returns `{ messages, next_before, leaf_node_id }`. Rejected with `409` while a run is active.
+
+Chat reads return the active root→leaf path only; paging cursors are `"<depth>:<node_id>"` tokens over that path. Each message carries `node_id`, `parent_version_id`, `sibling_index`/`sibling_count`, and preview-only `siblings` entries for the branch switcher.
 
 ### Message versions
 
-- `GET /api/chats/{chat_id}/messages/{message_id}/versions` — list versions
-- `POST /api/chats/{chat_id}/messages/{message_id}/versions` — create an edited version (`{ content }`)
-- `POST /messages/{message_id}/versions/{version_id}/activate` — switch the active version (switches the linked side of an edited turn too)
-
-### `DELETE /messages/{message_id}/after`
-
-Delete all messages after the given message in a chat (used when editing mid-conversation).
+- `GET /api/chats/{chat_id}/messages/{message_id}/versions` — list a slot's versions (legacy/debug)
+- `POST /messages/{message_id}/versions/{version_id}/activate` — compatibility shim over branch switching (prefer `switch-branch`)
 
 ### `POST /chats/{chat_id}/stop`
 

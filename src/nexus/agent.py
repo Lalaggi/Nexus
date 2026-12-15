@@ -34,6 +34,10 @@ from .providers import (
     ProviderError,
     StreamClient,
     extract_delta,
+    is_deepseek_model,
+    lower_reasoning_fields,
+    merge_reasoning_details,
+    reasoning_detail_text,
     resolve_provider,
 )
 from .runs import Run
@@ -140,7 +144,7 @@ async def _generate_title(
             # the user's completed answer hostage.
             max_attempts=1,
         ):
-            text, _reasoning, _deltas, _finish, _usage = extract_delta(chunk)
+            text = extract_delta(chunk).text
             if text:
                 chunks.append(text)
     except Exception:
@@ -306,24 +310,142 @@ def _assistant_tool_history(row: dict) -> list[dict]:
     return messages
 
 
-async def build_context(db: Database, chat_id: str, skip_ids: set[str] | None = None) -> list[dict]:
+def _native_replayable(row: dict, target_provider: str, target_model_id: str) -> bool:
+    """Whether stored native reasoning may be replayed to this target.
+
+    OpenCode gates native replay on the producing provider + model (and
+    credential, where known): encrypted reasoning and signatures belong to
+    the model/account that produced them, and other endpoints drop or reject
+    them. Nexus records provider/model per version, so require both to match
+    exactly; unknown provenance never replays natively.
+    """
+    origin_provider = (row.get("provider") or "").strip().lower()
+    origin_model = (row.get("model") or "").strip()
+    target_provider = (target_provider or "").strip().lower()
+    target_model_id = (target_model_id or "").strip()
+    return bool(
+        origin_provider
+        and origin_model
+        and target_provider == origin_provider
+        and target_model_id == origin_model
+    )
+
+
+def _assistant_legacy_history(row: dict) -> list[dict]:
+    """Pre-steps replay: flattened tool history plus labelled reasoning text."""
+    messages = _assistant_tool_history(row)
+    text = _assistant_history_text(row.get("content") or "", row.get("reasoning") or "")
+    if text:
+        messages.append({"role": "assistant", "content": text})
+    return messages
+
+
+def _assistant_history_messages(
+    row: dict, target_provider: str = "", target_model_id: str = ""
+) -> list[dict]:
+    """Replay one stored assistant turn for ``target_provider``/``target_model_id``.
+
+    Rows recorded with per-step reasoning are rebuilt faithfully — each
+    step's reasoning fields on the same assistant message as its tool calls,
+    original call ids, tool results in between — instead of flattening the
+    whole turn. Native fields are included only when the target is the
+    model/provider that produced them; a DeepSeek target reconstructs
+    ``reasoning_content`` from the readable text (LibreChat's DeepSeek
+    replay); any other target gets the legacy labelled-text digest on the
+    final answer and no reasoning fields. Rows whose steps cannot be matched
+    to their tool events fall back to the legacy replay wholesale.
+    """
+    steps = [step for step in (row.get("reasoning_steps") or []) if isinstance(step, dict)]
+    if not steps:
+        return _assistant_legacy_history(row)
+    events = [event for event in (row.get("tool_events") or []) if isinstance(event, dict)]
+    by_id = {str(event.get("id")): event for event in events if event.get("id")}
+    step_ids: list[str] = []
+    for step in steps:
+        step_ids.extend(str(call_id) for call_id in (step.get("tool_call_ids") or []))
+    if set(step_ids) != set(by_id):
+        return _assistant_legacy_history(row)
+
+    native = _native_replayable(row, target_provider, target_model_id)
+    deepseek = is_deepseek_model(target_model_id)
+    messages: list[dict] = []
+    final_step: dict | None = None
+    for step in steps:
+        ids = [str(call_id) for call_id in (step.get("tool_call_ids") or [])]
+        if not ids:
+            final_step = step
+            continue
+        calls: list[dict[str, Any]] = [
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {
+                    "name": str(by_id[call_id].get("name") or ""),
+                    "arguments": _history_arguments(by_id[call_id].get("args")),
+                },
+            }
+            for call_id in ids
+        ]
+        message: dict[str, Any] = {
+            "role": "assistant",
+            "content": (step.get("text") or "").strip() or None,
+            "tool_calls": calls,
+        }
+        message.update(lower_reasoning_fields(step, native=native, deepseek_plain=deepseek))
+        messages.append(message)
+        for call in calls:
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call["id"],
+                    "name": call["function"]["name"],
+                    "content": _tool_output_from_event(by_id[call["id"]]),
+                }
+            )
+
+    content = (row.get("content") or "").strip()
+    if native or deepseek:
+        fields = lower_reasoning_fields(final_step, native=native, deepseek_plain=deepseek)
+        if content or fields:
+            messages.append({"role": "assistant", "content": content, **fields})
+    elif content or not messages:
+        text = _assistant_history_text(content, row.get("reasoning") or "")
+        if text:
+            messages.append({"role": "assistant", "content": text})
+    return messages
+
+
+async def build_context(
+    db: Database,
+    chat_id: str,
+    skip_ids: set[str] | None = None,
+    target_provider: str = "",
+    target_model_id: str = "",
+) -> list[dict]:
     skip_ids = skip_ids or set()
-    rows = await db.list_messages(chat_id)
+    # Only the active branch (root→leaf) is context. Superseded branches are
+    # never sent, so an edited prompt cannot leak its old wording (or the
+    # replies it produced) into later turns.
+    rows = await db.path_nodes(chat_id)
     messages: list[dict] = []
     images_left = 6
 
     for row in rows:
-        if row["id"] in skip_ids or row["role"] not in {"user", "assistant"}:
+        if (
+            row["id"] in skip_ids
+            or row.get("message_id") in skip_ids
+            or row["role"] not in {"user", "assistant"}
+        ):
             continue
         if row["role"] == "assistant":
             # Restore the tool calls and results before the final answer, so
             # the model can see what it already did. Dropping these made the
             # next turn look like a blank slate: it re-ran the same searches
             # and commands after a tool-budget handoff or a manual continue.
-            messages.extend(_assistant_tool_history(row))
-            text = _assistant_history_text(row.get("content") or "", row.get("reasoning") or "")
-            if text:
-                messages.append({"role": "assistant", "content": text})
+            # Per-step reasoning rides on the messages that produced it when
+            # the target model can replay it natively; see
+            # _assistant_history_messages for the gating rules.
+            messages.extend(_assistant_history_messages(row, target_provider, target_model_id))
             continue
 
         text = row["content"].strip()
@@ -383,6 +505,18 @@ async def build_context(db: Database, chat_id: str, skip_ids: set[str] | None = 
     chars = 0
     for message in reversed(messages):
         size = len(_text_of(message.get("content")))
+        # Native reasoning fields ride along invisibly; count them so a large
+        # encrypted blob cannot slip past the window budget uncounted.
+        for field in ("reasoning_content", "reasoning", "reasoning_text"):
+            value = message.get(field)
+            if isinstance(value, str):
+                size += len(value)
+        details = message.get("reasoning_details")
+        if details:
+            try:
+                size += len(json.dumps(details))
+            except (TypeError, ValueError):
+                pass
         if len(selected) >= 70 or (chars + size > 350_000 and len(selected) >= 6):
             break
         selected.append(message)
@@ -519,6 +653,11 @@ async def run_turn(
 ) -> None:
     all_content: list[str] = []
     all_reasoning: list[str] = []
+    # Per-step reasoning records, persisted verbatim for native replay on
+    # later turns (see providers.lower_reasoning_fields). The live Run holds
+    # the same list object so progress saves persist in-progress steps.
+    reasoning_steps: list[dict] = []
+    state.reasoning_steps = reasoning_steps
     tool_events: list[dict] = []
     tool_outputs: list[dict] = []
     messages: list[dict] = []
@@ -546,7 +685,13 @@ async def run_turn(
         resolved = await resolve_provider(
             db, selected_provider, model_id or chat.get("model") or DEFAULT_MODEL
         )
-        history = await build_context(db, chat_id, {assistant_message_id})
+        history = await build_context(
+            db,
+            chat_id,
+            {assistant_message_id},
+            target_provider=resolved.provider.id,
+            target_model_id=resolved.model_id,
+        )
         continued_message = (
             await db.get_message(assistant_message_id) or {} if continuation else {}
         )
@@ -557,6 +702,17 @@ async def run_turn(
             prefix = (continued_message.get("content") or "").strip()
             if prefix and prefix not in {"_Stopped._", "_Interrupted._"}:
                 all_content.append(prefix)
+            # A continuation appends to the same reply, so its earlier steps
+            # (and readable reasoning) are part of this turn's record too —
+            # otherwise the final save would erase its native replay state.
+            prior_steps = continued_message.get("reasoning_steps") or []
+            if isinstance(prior_steps, list):
+                reasoning_steps.extend(
+                    dict(step) for step in prior_steps if isinstance(step, dict)
+                )
+            prior_reasoning = (continued_message.get("reasoning") or "").strip()
+            if prior_reasoning and prefix not in {"_Stopped._", "_Interrupted._"}:
+                all_reasoning.append(prior_reasoning)
         user_notes = await db.list_notes()
         custom_instructions = await db.get_setting("custom_instructions", "")
         email_api_key = await db.get_setting("email_api_key", "")
@@ -584,10 +740,11 @@ async def run_turn(
             # tool work and stopped text so "continue where you stopped" has
             # something concrete to go on.
             continued = await db.get_message(assistant_message_id) or {}
-            messages.extend(_assistant_tool_history(continued))
-            partial = (continued.get("content") or "").strip()
-            if partial:
-                messages.append({"role": "assistant", "content": partial})
+            messages.extend(
+                _assistant_history_messages(
+                    continued, resolved.provider.id, resolved.model_id
+                )
+            )
             messages.append({"role": "user", "content": CONTINUE_MANUALLY})
         tools = schemas() if resolved.supports_tools else []
         client = StreamClient(resolved.provider, resolved.key)
@@ -599,14 +756,12 @@ async def run_turn(
         )
 
         active_message = await db.get_message(assistant_message_id) or {}
-        active_version_id = active_message.get("active_version_id", "")
-        active_version = next(
-            (
-                version
-                for version in active_message.get("versions", [])
-                if version.get("id") == active_version_id
-            ),
-            {},
+        active_version_id = (
+            getattr(state, "node_id", "") or active_message.get("active_version_id", "")
+        )
+        active_version = (await db.get_message_version(active_version_id)) or {}
+        siblings = (
+            await db.sibling_entries(active_version) if active_version.get("id") else []
         )
         await emit(
             {
@@ -619,10 +774,13 @@ async def run_turn(
                 "model": resolved.name,
                 "model_id": resolved.model_id,
                 "version_id": active_version_id,
+                "node_id": active_version_id,
+                "parent_version_id": active_version.get("parent_version_id", ""),
                 "version": active_version.get("version", 1),
                 "version_source": active_version.get("source", "original"),
                 "reply_to_version_id": active_version.get("reply_to_version_id", ""),
-                "versions": _strip_version_outputs(active_message.get("versions", [])),
+                "siblings": siblings,
+                "versions": siblings,
                 "tool_count": len(tool_events),
                 "model": resolved.name,
                 "provider": resolved.provider.label,
@@ -636,6 +794,26 @@ async def run_turn(
                 all_content[-1] += text
             else:
                 all_content.append(text)
+
+        def record_step(
+            text: str,
+            reasoning_text: str,
+            reasoning_field: str | None,
+            reasoning_details: list[dict],
+            tool_call_ids: list[str],
+        ) -> dict | None:
+            """Persist one streamed step's reasoning for verbatim replay."""
+            if not (text or reasoning_text or reasoning_details or tool_call_ids):
+                return None
+            record = {
+                "text": text,
+                "reasoning": reasoning_text,
+                "reasoning_field": reasoning_field,
+                "reasoning_details": reasoning_details,
+                "tool_call_ids": list(tool_call_ids),
+            }
+            reasoning_steps.append(record)
+            return record
 
         step = 0
         tool_steps = 0
@@ -651,6 +829,8 @@ async def run_turn(
 
             step_text: list[str] = []
             step_reasoning: list[str] = []
+            step_details: list[dict] = []
+            step_reasoning_field: str | None = None
             step_visuals: list[dict[str, Any]] = []
             calls: dict[int, dict] = {}
             step_finish: str | None = None
@@ -665,7 +845,21 @@ async def run_turn(
                 if state.cancel.is_set():
                     cancelled = True
                     break
-                text, reasoning, deltas, chunk_finish, chunk_usage = extract_delta(chunk)
+                decoded = extract_delta(chunk)
+                text = decoded.text
+                reasoning = decoded.reasoning
+                if decoded.reasoning_details:
+                    step_details = merge_reasoning_details(
+                        step_details, decoded.reasoning_details
+                    )
+                    if not reasoning:
+                        # Encrypted/signed-only reasoning has no scalar text;
+                        # surface any readable detail text for the UI instead.
+                        reasoning = reasoning_detail_text(decoded.reasoning_details)
+                if decoded.reasoning_field and step_reasoning_field is None:
+                    step_reasoning_field = decoded.reasoning_field
+                chunk_finish = decoded.finish_reason
+                chunk_usage = decoded.usage
                 if chunk_finish:
                     step_finish = chunk_finish
                 if chunk_usage:
@@ -676,7 +870,7 @@ async def run_turn(
                 if reasoning:
                     step_reasoning.append(reasoning)
                     await emit({"type": "reasoning", "text": reasoning})
-                for delta in deltas:
+                for delta in decoded.tool_calls:
                     index = int(delta.get("index", 0))
                     entry = calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
                     if delta.get("id"):
@@ -703,8 +897,14 @@ async def run_turn(
                 truncated = True
                 finish_reason = "length"
                 partial = "".join(step_text)
-                if partial:
-                    messages.append({"role": "assistant", "content": partial})
+                record = record_step(
+                    partial, "".join(step_reasoning), step_reasoning_field, step_details, []
+                )
+                reasoning_fields = lower_reasoning_fields(record, native=True)
+                if partial or reasoning_fields:
+                    messages.append(
+                        {"role": "assistant", "content": partial, **reasoning_fields}
+                    )
                 if continuations >= max_continuations:
                     break
                 continuations += 1
@@ -723,6 +923,13 @@ async def run_turn(
                 finish_reason = step_finish
 
             if not calls:
+                record_step(
+                    "".join(step_text),
+                    "".join(step_reasoning),
+                    step_reasoning_field,
+                    step_details,
+                    [],
+                )
                 break
 
             tool_steps += 1
@@ -741,11 +948,23 @@ async def run_turn(
                         },
                     }
                 )
+            # The reasoning that produced these calls rides back on the same
+            # assistant message, verbatim: DeepSeek thinking+tools requires
+            # reasoning_content here, Claude/OpenRouter require the signed /
+            # encrypted reasoning_details block alongside its tool calls.
+            record = record_step(
+                "".join(step_text),
+                "".join(step_reasoning),
+                step_reasoning_field,
+                step_details,
+                [str(call["id"]) for call in assistant_calls],
+            )
             messages.append(
                 {
                     "role": "assistant",
                     "content": "".join(step_text) or None,
                     "tool_calls": assistant_calls,
+                    **lower_reasoning_fields(record, native=True),
                 }
             )
 
@@ -857,6 +1076,10 @@ async def run_turn(
                     ),
                 }
             )
+            handoff_text: list[str] = []
+            handoff_reasoning: list[str] = []
+            handoff_details: list[dict] = []
+            handoff_field: str | None = None
             async for chunk in client.stream(
                 messages,
                 None,
@@ -867,18 +1090,38 @@ async def run_turn(
                 if state.cancel.is_set():
                     cancelled = True
                     break
-                text, reasoning, _deltas, final_finish, chunk_usage = extract_delta(chunk)
+                decoded = extract_delta(chunk)
+                text = decoded.text
+                reasoning = decoded.reasoning
+                if decoded.reasoning_details:
+                    handoff_details = merge_reasoning_details(
+                        handoff_details, decoded.reasoning_details
+                    )
+                    if not reasoning:
+                        reasoning = reasoning_detail_text(decoded.reasoning_details)
+                if decoded.reasoning_field and handoff_field is None:
+                    handoff_field = decoded.reasoning_field
+                chunk_usage = decoded.usage
                 if chunk_usage:
                     usage = chunk_usage
-                if final_finish:
-                    finish_reason = final_finish
-                    truncated = truncated or final_finish == "length"
+                if decoded.finish_reason:
+                    finish_reason = decoded.finish_reason
+                    truncated = truncated or decoded.finish_reason == "length"
                 if text:
                     await emit({"type": "delta", "text": text})
                     step_add_text(text)
+                    handoff_text.append(text)
                 if reasoning:
                     await emit({"type": "reasoning", "text": reasoning})
                     all_reasoning.append(reasoning)
+                    handoff_reasoning.append(reasoning)
+            record_step(
+                "".join(handoff_text),
+                "".join(handoff_reasoning),
+                handoff_field,
+                handoff_details,
+                [],
+            )
 
     except ProviderError as exc:
         error_message = str(exc)
@@ -937,6 +1180,8 @@ async def run_turn(
                 finish_reason=finish_reason or "",
                 truncated=truncated,
                 status=status,
+                version_id=getattr(state, "node_id", "") or None,
+                reasoning_steps=reasoning_steps,
             )
             await db.touch_chat(chat_id)
         except Exception as exc:
@@ -946,7 +1191,7 @@ async def run_turn(
         try:
             chat = await db.get_chat(chat_id)
             if not cancelled and chat and chat.get("title") in {"", "New chat"}:
-                messages = await db.list_messages(chat_id)
+                messages = await db.path_nodes(chat_id)
                 assistant_count = sum(1 for m in messages if m["role"] == "assistant")
                 print(f"[title] chat title={chat.get('title')!r} assistant_count={assistant_count}")
                 if assistant_count == 1:
@@ -969,17 +1214,11 @@ async def run_turn(
             print(f"[title] error: {exc}")
 
         try:
-            final_message = await db.get_message(assistant_message_id) or {}
-            versions = final_message.get("versions", [])
-            final_version_id = final_message.get("active_version_id", "")
-            final_version = next(
-                (
-                    version.get("version", 1)
-                    for version in versions
-                    if version.get("id") == final_version_id
-                ),
-                1,
+            final_version_id = getattr(state, "node_id", "") or (
+                (await db.get_message(assistant_message_id) or {}).get("active_version_id", "")
             )
+            final_node = (await db.get_message_version(final_version_id)) or {}
+            siblings = await db.sibling_entries(final_node) if final_node.get("id") else []
             await emit(
                 {
                     "type": "done",
@@ -997,8 +1236,11 @@ async def run_turn(
                     "model_label": resolved.name if resolved else "",
                     "provider": resolved.provider.id if resolved else "",
                     "version_id": final_version_id,
-                    "version": final_version,
-                    "versions": _strip_version_outputs(versions),
+                    "node_id": final_version_id,
+                    "parent_version_id": final_node.get("parent_version_id", ""),
+                    "version": final_node.get("version", 1),
+                    "siblings": siblings,
+                    "versions": siblings,
                     "status": status,
                 }
             )

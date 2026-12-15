@@ -23,11 +23,20 @@ def system_prompt(
 You have a Linux code sandbox for computation and file work. It includes Python, git, curl,
 Node, a compiler, and common command-line tools, with internet access for public resources.
 
-- Your working directory is /workspace. It persists for this conversation; install extra
-  Python packages in a venv there, and use /tmp for throwaway files.
+- Your working directory is /workspace. It persists for this conversation, so start there
+  (relative paths are fine; no `cd` needed) and install extra Python packages in a venv there.
+- **Do not use `/tmp` for anything you may need again — do not `cd /tmp`, and do not save
+  downloads or intermediate files there.** Each sandbox call runs in a fresh disposable
+  container whose working directory, shell state, and `/tmp` are wiped when the call ends,
+  so a file written to `/tmp` in one call is gone in the next (`No such file or directory`)
+  and has to be downloaded or rebuilt from scratch. `$HOME` (`~`) points inside `/tmp`, so
+  it does not persist either. Put every download and intermediate file under `/workspace`
+  (e.g. `/workspace/work/`) so later calls can reuse it; only for a one-off file, download
+  and process it inside a single sandbox call.
 - Uploaded files are read-only at /mnt/useruploads. Write anything the user should see to
   /mnt/outputs, then link it as [name](file:///mnt/outputs/name).
-- Only /workspace and /mnt/outputs persist. Changes elsewhere in the sandbox are temporary.
+- Only /workspace and /mnt/outputs persist. Changes elsewhere in the sandbox are temporary
+  and lost between calls.
 - There is no root access. Use the sandbox responsibly: keep downloads and outputs modest,
   avoid destructive commands, and ask before doing anything large.
 - Matplotlib uses the Agg backend. Save charts as PNG or SVG in /mnt/outputs.

@@ -121,7 +121,9 @@ async def test_chat_history_pages_preserve_order_and_versions(ctx):
     assert "next_before" not in full
 
 
-async def test_chat_history_cursor_handles_duplicate_sequence_numbers(ctx):
+async def test_chat_history_cursor_walks_the_branch_path(ctx):
+    # Path paging follows parent pointers, so legacy duplicate ``seq``
+    # values no longer affect ordering: the branch order is creation order.
     chat_id = (await _make_chat(ctx))["id"]
     first = await ctx.db.add_message(chat_id, "user", "First")
     second = await ctx.db.add_message(chat_id, "user", "Second")
@@ -130,10 +132,9 @@ async def test_chat_history_cursor_handles_duplicate_sequence_numbers(ctx):
 
     path = f"/api/chats/{chat_id}"
     latest = (await ctx.http.get(path, params={"limit": 1})).json()
+    assert latest["messages"][0]["id"] == second["id"]
     older = (await ctx.http.get(path, params={"limit": 1, "before": latest["next_before"]})).json()
-    assert [older["messages"][0]["id"], latest["messages"][0]["id"]] == sorted(
-        [first["id"], second["id"]]
-    )
+    assert older["messages"][0]["id"] == first["id"]
     assert older["next_before"] is None
     assert (await ctx.http.get(path, params={"before": "bad-cursor"})).status_code == 422
     assert (await ctx.http.get(path, params={"limit": 101})).status_code == 422
@@ -197,29 +198,28 @@ async def test_message_version_routes(ctx):
     assert len(versions) == 1
     assert versions[0]["version"] == 1
 
-    # Create an edited version.
-    response = await ctx.http.post(
-        f"/api/chats/{chat_id}/messages/{message_id}/versions",
-        json={"content": "edited"},
-    )
-    assert response.status_code == 200
-    versions = response.json()["message"]["versions"]
+    # Edited versions are created by the edit-resend flow (see
+    # test_tree_branching.py); the DB-level append still backs seeding.
+    await ctx.db.create_message_version(message_id, content="edited", source="edit")
+    versions = (await ctx.http.get(
+        f"/api/chats/{chat_id}/messages/{message_id}/versions"
+    )).json()["versions"]
     assert [v["version"] for v in versions] == [1, 2]
 
-    # Activate version 1.
+    # Activate version 1 (compatibility shim over branch switching).
     v1_id = versions[0]["id"]
     response = await ctx.http.post(
         f"/api/messages/{message_id}/versions/{v1_id}/activate"
     )
     assert response.status_code == 200
-    assert len(response.json()["messages"]) >= 1
+    assert response.json()["messages"][0]["content"] == "original"
+    assert response.json()["messages"][0]["active_version_id"] == v1_id
 
-    # Patch message content.
+    # The old in-place PATCH edit is retired: editing always resubmits.
     response = await ctx.http.patch(
         f"/api/messages/{message_id}", json={"content": "patched"}
     )
-    assert response.status_code == 200
-    assert response.json()["message"]["content"] == "patched"
+    assert response.status_code == 404
 
 
 async def test_get_chat_exposes_an_active_run(ctx):

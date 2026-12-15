@@ -63,8 +63,11 @@ def _public_message(message: dict) -> dict:
     ``tool_events[*].output`` exists so later turns can rebuild what a tool
     returned. The UI only needs the summary/data already shown in the timeline,
     so trim it from API responses to keep chat loads small.
+    ``reasoning_steps`` (verbatim provider reasoning details, incl. opaque
+    encrypted blobs) is likewise server-only replay state, never UI data.
     """
     public = dict(message)
+    public.pop("reasoning_steps", None)
     events = public.get("tool_events")
     if events:
         public["tool_events"] = [
@@ -103,18 +106,22 @@ class RegenerateBody(BaseModel):
     provider: str | None = None
 
 
+class EditResendBody(BaseModel):
+    content: str = ""
+    attachment_ids: list[str] = Field(default_factory=list)
+    model: str | None = None
+    provider: str | None = None
+
+
+class SwitchBranchBody(BaseModel):
+    node_id: str
+    limit: int | None = Field(default=None, ge=1, le=100)
+
+
 class TaskPatch(BaseModel):
     status: str | None = None
     title: str | None = None
     detail: str | None = None
-
-
-class MessagePatch(BaseModel):
-    content: str | None = None
-
-
-class MessageVersionCreate(BaseModel):
-    content: str
 
 
 @router.get("/chats")
@@ -161,14 +168,12 @@ async def get_chat(
         "active_run": _active_run_payload(runs_of(request), chat_id),
     }
     if limit is None and before is None:
-        messages = await db.list_messages(chat_id)
+        messages = await db.get_path_messages(chat_id)
     else:
-        cursor = None
-        if before is not None:
-            seq, message_id = before.split(":", 1)
-            cursor = (int(seq), message_id)
-        messages, has_older = await db.list_message_page(chat_id, limit or 24, cursor)
-        result["next_before"] = f"{messages[0]['seq']}:{messages[0]['id']}" if has_older else None
+        # Cursor tokens are "<depth>:<node_id>" over the active branch path.
+        cursor = before.split(":", 1)[1] if before is not None else None
+        messages, _has_older, token = await db.list_path_page(chat_id, limit or 24, cursor)
+        result["next_before"] = token
     result["messages"] = [_public_message(message) for message in messages]
     return result
 
@@ -284,6 +289,7 @@ async def _begin_run(
     continuation: bool = False,
     first_event: dict | None = None,
     initial_content: str = "",
+    node_id: str = "",
 ) -> Run:
     db = db_of(request)
     registry = runs_of(request)
@@ -294,6 +300,7 @@ async def _begin_run(
             message_id,
             first_event=first_event,
             initial_content=initial_content,
+            node_id=node_id,
         )
     except RunConflict as exc:
         raise HTTPException(409, str(exc)) from exc
@@ -391,6 +398,7 @@ async def send_message(request: Request, chat_id: str, body: SendMessage):
     except ProviderError as exc:
         raise HTTPException(400, str(exc)) from exc
 
+    previous_leaf_id = chat.get("active_leaf_version_id") or ""
     user_message = await db.add_message(
         chat_id, "user", body.content.strip(), attachments=attachments
     )
@@ -404,9 +412,10 @@ async def send_message(request: Request, chat_id: str, body: SendMessage):
         provider=resolved.provider.id,
         model_label=resolved.name,
     )
+    user_entry = await db.get_node_message(user_message.get("active_version_id", ""))
     first_event = {
         "type": "user_message",
-        "message": user_message,
+        "message": _public_message(user_entry) if user_entry else user_message,
         "chat": chat,
         "provider": resolved.provider.id,
         "provider_label": resolved.provider.label,
@@ -422,12 +431,15 @@ async def send_message(request: Request, chat_id: str, body: SendMessage):
             nexus["id"],
             model_id=selected_model,
             first_event=first_event,
+            node_id=nexus.get("active_version_id", ""),
         )
     except HTTPException:
         # The optimistic rows would otherwise linger as an empty streaming
-        # reply if another request won the race for this chat.
+        # reply if another request won the race for this chat. The branch
+        # pointer moved with them, so put it back where it was.
         await db.delete_message(nexus["id"])
         await db.delete_message(user_message["id"])
+        await db.set_active_leaf(chat_id, previous_leaf_id)
         raise
     # ``first_event`` is already sent as the prefix; replay from just after it
     # rather than from the run's current seq, which could skip early meta or
@@ -441,6 +453,33 @@ async def send_message(request: Request, chat_id: str, body: SendMessage):
     )
 
 
+async def _resolve_generation(
+    db: Database, chat: dict, model: str | None, provider: str | None
+) -> tuple[str, str, object]:
+    """Resolve the model for a regenerate/edit-resend run.
+
+    The composer selection sent by the client always wins; the chat's stored
+    model is only a fallback for a client that sent none, and it is never
+    overwritten here (the stored model purely re-seeds the composer when a
+    chat is reopened, and sends are what update it). The pair is resolved
+    together so a stale or partial selection can't pair a model with a
+    provider that doesn't serve it.
+    """
+    override_model = (model or "").strip() or None
+    override_provider = (provider or "").strip() or None
+    selected_provider, selected_model = await resolve_selection(
+        db,
+        override_provider or chat.get("provider"),
+        override_model or chat.get("model"),
+        prefer_model=bool(override_model) and not override_provider,
+    )
+    try:
+        resolved = await resolve_provider(db, selected_provider, selected_model)
+    except ProviderError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return selected_provider, selected_model, resolved
+
+
 @router.post("/chats/{chat_id}/regenerate")
 async def regenerate(request: Request, chat_id: str, body: RegenerateBody | None = None):
     db = db_of(request)
@@ -449,95 +488,139 @@ async def regenerate(request: Request, chat_id: str, body: RegenerateBody | None
         raise HTTPException(404, "Chat not found")
     if runs_of(request).active_for_chat(chat_id) is not None:
         raise HTTPException(409, "This conversation is already generating a response.")
-    messages = await db.list_messages(chat_id)
-    if not messages:
+    leaf = await db.get_leaf_node(chat_id)
+    if leaf is None:
         raise HTTPException(400, "Nothing to regenerate.")
 
-    last_user_index = None
-    for index in range(len(messages) - 1, -1, -1):
-        if messages[index]["role"] == "user":
-            last_user_index = index
-            break
-    if last_user_index is None:
-        raise HTTPException(400, "No user message to regenerate from.")
-    user_message = messages[last_user_index]
-    reply_to_version_id = user_message.get("active_version_id", "")
-
-    # An explicit model/provider on regenerate lets "retry this reply with
-    # another model" become a new version of the same message rather than a
-    # chat-wide switch.
-    override_model = (body.model if body else None) or None
-    override_provider = (body.provider if body else None) or None
-
-    selected_model_hint = override_model or chat.get("model")
-    selected_provider_hint = override_provider or chat.get("provider")
-    selected_provider, selected_model = await resolve_selection(
-        db,
-        selected_provider_hint,
-        selected_model_hint,
-        prefer_model=bool(override_model) and not override_provider,
+    _provider, selected_model, resolved = await _resolve_generation(
+        db, chat, body.model if body else None, body.provider if body else None
     )
-    try:
-        resolved = await resolve_provider(db, selected_provider, selected_model)
-    except ProviderError as exc:
-        raise HTTPException(400, str(exc)) from exc
-    if override_model or override_provider:
-        await db.update_chat(chat_id, model=selected_model, provider=selected_provider)
 
-    # Regeneration appends a new version to the existing assistant message
-    # instead of creating a duplicate sibling. Previous versions are kept so
-    # each user version can carry its own chain of responses (alternate
-    # timelines) that the user can switch between.
-    assistant = None
-    for message in messages[last_user_index + 1 :]:
-        if message["role"] == "assistant":
-            assistant = message
-            break
-
-    if assistant is not None:
-        previous_version_id = assistant.get("active_version_id", "")
-        assistant_message = await db.create_message_version(
-            assistant["id"],
-            content="",
-            source="regenerate",
-            reply_to_version_id=reply_to_version_id,
-            status="streaming",
-            model=resolved.model_id,
-            provider=resolved.provider.id,
-            model_label=resolved.name,
-        )
-        if assistant_message is None:
-            raise HTTPException(404, "Assistant message not found")
-    else:
-        previous_version_id = ""
-        assistant_message = await db.add_message(
-            chat_id,
-            "assistant",
-            "",
-            source="regenerate",
-            reply_to_version_id=reply_to_version_id,
-            status="streaming",
-            model=resolved.model_id,
-            provider=resolved.provider.id,
-            model_label=resolved.name,
-        )
-
+    # Regeneration is leaf-only by design: it appends a sibling reply at the
+    # tip of the active branch. Retrying an older reply would rewind the
+    # visible path, which the edit flow already covers via the prompt.
+    node = await db.create_regenerate_node(
+        chat_id,
+        model=resolved.model_id,  # type: ignore[attr-defined]
+        provider=resolved.provider.id,  # type: ignore[attr-defined]
+        model_label=resolved.name,  # type: ignore[attr-defined]
+    )
+    if node is None:
+        raise HTTPException(400, "Nothing to regenerate.")
     try:
         run = await _begin_run(
             request,
             chat_id,
-            assistant_message["id"],
+            node.get("message_id") or "",
             model_id=selected_model,
+            node_id=node.get("id") or "",
         )
     except HTTPException:
-        # Another request won the race for this chat. Restore the previous
-        # timeline instead of leaving an empty interrupted version.
-        if assistant is not None and previous_version_id:
-            await db.activate_message_version(assistant["id"], previous_version_id)
-        elif assistant is None:
-            await db.delete_message(assistant_message["id"])
+        # Another request won the race for this chat. Keep the new branch
+        # node (marked error) rather than deleting history or silently
+        # rewinding the user's branch pointer.
+        await db.set_node_status(node.get("id") or "", "error")
         raise
     return _sse_response(request, run)
+
+
+@router.post("/chats/{chat_id}/nodes/{node_id}/edit-resend")
+async def edit_resend(
+    request: Request, chat_id: str, node_id: str, body: EditResendBody
+):
+    """Edit a user message on the active path and regenerate from there.
+
+    Creates a sibling user node plus a fresh assistant sibling, moves the
+    branch leaf to the new reply, and streams the reply. The original node
+    and everything after it stay intact on their branch. Tool side effects
+    from the rewound span are not rolled back (they are real-world actions);
+    the client warns about them before submitting.
+    """
+    db = db_of(request)
+    chat = await db.get_chat(chat_id)
+    if chat is None:
+        raise HTTPException(404, "Chat not found")
+    if runs_of(request).active_for_chat(chat_id) is not None:
+        raise HTTPException(409, "This conversation is already generating a response.")
+    node = await db.get_node_message(node_id)
+    if node is None or node.get("chat_id") != chat_id:
+        raise HTTPException(404, "Message not found")
+    if node.get("role") != "user":
+        raise HTTPException(400, "Only user messages can be edited.")
+    if not await db.node_on_path(chat_id, node_id):
+        raise HTTPException(409, "That message is not on the current branch.")
+
+    attachments = await _prepare_attachments(db, body.attachment_ids, chat_id)
+    content = body.content.strip()
+    if not content and not attachments:
+        raise HTTPException(400, "Message is empty.")
+    existing_ids = {str(a.get("id")) for a in (node.get("attachments") or [])}
+    new_ids = {str(a.get("id")) for a in attachments}
+    if content == (node.get("content") or "").strip() and new_ids == existing_ids:
+        raise HTTPException(400, "Message is unchanged.")
+
+    _provider, selected_model, resolved = await _resolve_generation(
+        db, chat, body.model, body.provider
+    )
+    user_node, assistant_node = await db.create_edit_resend(
+        chat_id,
+        node_id,
+        content,
+        attachments,
+        model=resolved.model_id,  # type: ignore[attr-defined]
+        provider=resolved.provider.id,  # type: ignore[attr-defined]
+        model_label=resolved.name,  # type: ignore[attr-defined]
+    )
+    user_entry = await db.get_node_message(user_node.get("id") or "")
+    first_event = {
+        "type": "edit_message",
+        "message": _public_message(user_entry) if user_entry else None,
+        "assistant_message_id": assistant_node.get("message_id") or "",
+        "node_id": assistant_node.get("id") or "",
+        "chat_id": chat_id,
+    }
+    try:
+        run = await _begin_run(
+            request,
+            chat_id,
+            assistant_node.get("message_id") or "",
+            model_id=selected_model,
+            first_event=first_event,
+            node_id=assistant_node.get("id") or "",
+        )
+    except HTTPException:
+        await db.set_node_status(assistant_node.get("id") or "", "error")
+        raise
+    after = int((run.first_event or {}).get("seq") or 0)
+    return _sse_response(
+        request,
+        run,
+        after=after,
+        prefix=[run.first_event] if run.first_event is not None else [first_event],
+    )
+
+
+@router.post("/chats/{chat_id}/switch-branch")
+async def switch_branch(request: Request, chat_id: str, body: SwitchBranchBody):
+    """Jump the visible branch to a sibling subtree and return the new path page."""
+    db = db_of(request)
+    chat = await db.get_chat(chat_id)
+    if chat is None:
+        raise HTTPException(404, "Chat not found")
+    if runs_of(request).active_for_chat(chat_id) is not None:
+        raise HTTPException(409, "This conversation is already generating a response.")
+    try:
+        new_leaf = await db.switch_branch(chat_id, body.node_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if new_leaf is None:
+        raise HTTPException(404, "Version not found")
+    messages, _has_older, token = await db.list_path_page(chat_id, body.limit or 24)
+    return {
+        "messages": [_public_message(message) for message in messages],
+        "next_before": token,
+        "leaf_node_id": new_leaf,
+    }
 
 
 @router.post("/chats/{chat_id}/messages/{message_id}/continue")
@@ -571,6 +654,7 @@ async def continue_message(
             model_id=body.get("model_id"),
             continuation=True,
             initial_content=prefix,
+            node_id=message.get("active_version_id", ""),
         )
     except HTTPException:
         await db.set_message_status(message_id, previous_status)
@@ -592,25 +676,6 @@ async def resume_run(
     return _sse_response(request, run, after=after)
 
 
-@router.patch("/messages/{message_id}")
-async def patch_message(message_id: str, body: MessagePatch, request: Request):
-    db = db_of(request)
-    message = await db.get_message(message_id)
-    if message is None:
-        raise HTTPException(404, "Message not found")
-    if body.content is None:
-        raise HTTPException(400, "Content is required.")
-    content = body.content.strip()
-    if not content and not message.get("attachments"):
-        raise HTTPException(400, "Message is empty.")
-    if content == (message.get("content") or ""):
-        return {"ok": True, "message": _public_message(message)}
-    updated = await db.create_message_version(message_id, content=content, source="edit")
-    if updated is None:
-        raise HTTPException(404, "Message not found")
-    return {"ok": True, "message": _public_message(updated)}
-
-
 @router.get("/chats/{chat_id}/messages/{message_id}/versions")
 async def list_message_versions(chat_id: str, message_id: str, request: Request) -> dict:
     db = db_of(request)
@@ -624,76 +689,32 @@ async def list_message_versions(chat_id: str, message_id: str, request: Request)
     }
 
 
-@router.post("/chats/{chat_id}/messages/{message_id}/versions")
-async def create_message_version(
-    chat_id: str, message_id: str, body: MessageVersionCreate, request: Request
-) -> dict:
-    db = db_of(request)
-    message = await db.get_message(message_id)
-    if message is None or message["chat_id"] != chat_id:
-        raise HTTPException(404, "Message not found")
-    content = body.content.strip()
-    if not content and not message.get("attachments"):
-        raise HTTPException(400, "Message is empty.")
-    if content == (message.get("content") or ""):
-        return {"ok": True, "message": _public_message(message)}
-    updated = await db.create_message_version(message_id, content=content, source="edit")
-    if updated is None:
-        raise HTTPException(404, "Message not found")
-    return {"ok": True, "message": _public_message(updated)}
-
-
 @router.post("/messages/{message_id}/versions/{version_id}/activate")
 async def activate_message_version(message_id: str, version_id: str, request: Request) -> dict:
+    """Compatibility shim: tree branch switching by version id.
+
+    The frontend uses ``POST /chats/{id}/switch-branch``; this route is kept
+    for older callers/tests and now moves the chat's branch leaf instead of
+    flipping per-slot active pointers.
+    """
     db = db_of(request)
     message = await db.get_message(message_id)
     version = await db.get_message_version(version_id)
     if message is None or version is None or version["message_id"] != message_id:
         raise HTTPException(404, "Version not found")
-
-    updated_messages: list[dict] = []
-    activated = await db.activate_message_version(message_id, version_id)
-    if activated is not None:
-        updated_messages.append(activated)
-
-    # Switching one side of an edited turn should switch the other side too, so
-    # an edited user message and the reply it produced move together.
-    if message["role"] == "assistant":
-        linked_id = version.get("reply_to_version_id") or ""
-        if linked_id:
-            linked_version = await db.get_message_version(linked_id)
-            if linked_version and linked_version["message_id"] != message_id:
-                linked_message = await db.get_message(linked_version["message_id"])
-                if linked_message and linked_message["role"] == "user":
-                    linked_updated = await db.activate_message_version(
-                        linked_message["id"], linked_version["id"]
-                    )
-                    if linked_updated is not None:
-                        updated_messages.append(linked_updated)
-    elif message["role"] == "user":
-        following = await db.next_message(message["chat_id"], int(message["seq"]))
-        if following and following["role"] == "assistant":
-            candidate = await db.latest_version_for_reply(following["id"], version_id)
-            if candidate is not None:
-                following_updated = await db.activate_message_version(
-                    following["id"], candidate["id"]
-                )
-                if following_updated is not None:
-                    updated_messages.append(following_updated)
-
-    await db.touch_chat(message["chat_id"])
-    return {"messages": [_public_message(updated) for updated in updated_messages]}
-
-
-@router.delete("/messages/{message_id}/after")
-async def delete_messages_after(message_id: str, request: Request):
-    db = db_of(request)
-    message = await db.get_message(message_id)
-    if message is None:
-        raise HTTPException(404, "Message not found")
-    await db.delete_messages_after(message["chat_id"], message["seq"])
-    await db.touch_chat(message["chat_id"])
-    return {"ok": True, "message_id": message_id}
+    chat_id = message["chat_id"]
+    if runs_of(request).active_for_chat(chat_id) is not None:
+        raise HTTPException(409, "This conversation is already generating a response.")
+    try:
+        new_leaf = await db.switch_branch(chat_id, version_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if new_leaf is None:
+        raise HTTPException(404, "Version not found")
+    entry = await db.get_node_message(version_id)
+    if entry is None:
+        raise HTTPException(404, "Version not found")
+    return {"messages": [_public_message(entry)]}
 
 
 @router.post("/chats/{chat_id}/stop")

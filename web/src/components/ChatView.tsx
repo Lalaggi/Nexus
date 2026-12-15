@@ -34,11 +34,11 @@ export default function ChatView({
   historyStatus,
   onLoadOlder,
   onRegenerate,
-  onEdit,
+  onEditResend,
   onOpenFile,
-  onActivateVersion,
+  onSwitchBranch,
   onContinue,
-  onCloseVersionSwitchers,
+  onCloseBranchSwitchers,
 }: {
   messages: Message[];
   streaming: boolean;
@@ -48,12 +48,12 @@ export default function ChatView({
   historyStatus: HistoryStatus;
   onLoadOlder: () => void;
   onRegenerate: () => void;
-  onEdit: (message: Message) => void;
+  onEditResend: (message: Message, content: string, attachments: Message['attachments']) => void;
   onOpenFile: (file: FileTarget) => void;
-  /** Called with the flip direction ('next' | 'prev') and the version id to activate. */
-  onActivateVersion: (direction: 'next' | 'prev', messageId: string, versionId: string) => void;
+  /** Called with the flip direction and the sibling node id to jump to. */
+  onSwitchBranch: (direction: 'next' | 'prev', nodeId: string) => void;
   onContinue?: (messageId: string) => void;
-  onCloseVersionSwitchers?: (close: () => void) => () => void;
+  onCloseBranchSwitchers?: (close: () => void) => () => void;
 }) {
   const viewportRef = useRef<HTMLDivElement>(null);
   const followingRef = useRef(true);
@@ -131,32 +131,32 @@ export default function ChatView({
   const [versionFlip, setVersionFlip] = useState<'next' | 'prev' | null>(null);
   const flipTimer = useRef<number | undefined>(undefined);
 
-  // Compute timeline context over the loaded history, not just mounted rows.
-  const { controllingVersions, lastUserId } = useMemo(() => {
-    let userVersion: string | undefined;
+  // The loaded transcript is always exactly one active branch path, so no
+  // per-message filtering is needed. Track only the last user message (for
+  // the scroll-to-new-turn effect) and whether later messages ran tools
+  // (for the rewind warning in the editor).
+  const { lastUserId, suffixHasTools } = useMemo(() => {
     let lastUserId: string | undefined;
-    const controllingVersions = messages.map((message) => {
-      if (message.role === 'user') {
-        lastUserId = message.id;
-        userVersion = message.active_version_id;
-      } else if (lastUserId === undefined) {
-        // A page can start with a reply whose prompt is in an older page.
-        return message.versions?.find((version) => version.id === message.active_version_id)
-          ?.reply_to_version_id;
-      }
-      return userVersion;
-    });
-    return { controllingVersions, lastUserId };
+    for (const message of messages) {
+      if (message.role === 'user') lastUserId = message.id;
+    }
+    const suffixHasTools = new Array<boolean>(messages.length).fill(false);
+    let seenTools = false;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      suffixHasTools[i] = seenTools;
+      if ((messages[i].tool_events?.length ?? 0) > 0) seenTools = true;
+    }
+    return { lastUserId, suffixHasTools };
   }, [messages]);
 
-  const handleActivateVersion = useCallback(
-    (direction: 'next' | 'prev', messageId: string, versionId: string) => {
+  const handleSwitchBranch = useCallback(
+    (direction: 'next' | 'prev', nodeId: string) => {
       setVersionFlip(direction);
       window.clearTimeout(flipTimer.current);
       flipTimer.current = window.setTimeout(() => setVersionFlip(null), 260);
-      onActivateVersion(direction, messageId, versionId);
+      onSwitchBranch(direction, nodeId);
     },
-    [onActivateVersion]
+    [onSwitchBranch]
   );
   useEffect(() => () => window.clearTimeout(flipTimer.current), []);
 
@@ -200,7 +200,6 @@ export default function ChatView({
           {virtualizer.getVirtualItems().map(({ index, key }) => {
             const message = messages[index];
             const isLast = index === messages.length - 1;
-            const isLastUser = message.id === lastUserId;
             return (
               <div
                 key={key}
@@ -214,18 +213,19 @@ export default function ChatView({
                   streaming={streaming && message.id === streamingMessageId}
                   reconnecting={reconnecting && message.id === streamingMessageId}
                   isLast={isLast}
-                  isLastUser={isLastUser}
-                  controllingUserVersionId={controllingVersions[index]}
+                  busy={streaming}
+                  rewindCount={messages.length - 1 - index}
+                  rewindHasTools={suffixHasTools[index]}
                   onRegenerate={isLast ? onRegenerate : undefined}
-                  onEdit={isLastUser ? onEdit : undefined}
+                  onEditResend={message.role === 'user' ? onEditResend : undefined}
                   onOpenFile={onOpenFile}
-                  onActivateVersion={handleActivateVersion}
+                  onSwitchBranch={handleSwitchBranch}
                   onContinue={
                     message.truncated || message.status === 'interrupted'
                       ? onContinue
                       : undefined
                   }
-                  onCloseVersionSwitchers={onCloseVersionSwitchers}
+                  onCloseBranchSwitchers={onCloseBranchSwitchers}
                 />
               </div>
             );

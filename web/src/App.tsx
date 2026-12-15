@@ -209,7 +209,6 @@ export default function App() {
   const [goal, setGoal] = useState('');
   const [draft, setDraft] = useState('');
   const [draftAttachments, setDraftAttachments] = useState<Attachment[]>([]);
-  const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [streaming, setStreaming] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
@@ -227,11 +226,6 @@ export default function App() {
   // of unmounting the instant the message clears.
   const [toastRendered, setToastRendered] = useState(false);
   const [toastClosing, setToastClosing] = useState(false);
-  const [versionEdit, setVersionEdit] = useState<{
-    messageId: string;
-    versionId: string;
-  } | null>(null);
-
   const abortRef = useRef<AbortController | null>(null);
   const activeIdRef = useRef<string | null>(null);
   const streamingIdRef = useRef<string | null>(null);
@@ -241,10 +235,10 @@ export default function App() {
   const reconnectTimerRef = useRef<number | null>(null);
   const reconnectInFlightRef = useRef(false);
   const chatLoadRef = useRef(0);
-  const versionSwitcherCloseFnsRef = useRef(new Set<() => void>());
+  const branchSwitcherCloseFnsRef = useRef(new Set<() => void>());
 
-  const registerVersionSwitcherClose = useCallback((closeFn: () => void) => {
-    const closeFns = versionSwitcherCloseFnsRef.current;
+  const registerBranchSwitcherClose = useCallback((closeFn: () => void) => {
+    const closeFns = branchSwitcherCloseFnsRef.current;
     closeFns.add(closeFn);
     return () => {
       closeFns.delete(closeFn);
@@ -397,8 +391,8 @@ export default function App() {
       setPanel(null);
       return;
     }
-    if (versionSwitcherCloseFnsRef.current.size > 0) {
-      versionSwitcherCloseFnsRef.current.forEach((close) => close());
+    if (branchSwitcherCloseFnsRef.current.size > 0) {
+      branchSwitcherCloseFnsRef.current.forEach((close) => close());
       return;
     }
     if (isMobile && sidebarOpen) {
@@ -800,11 +794,23 @@ export default function App() {
           }
           break;
         }
+        case 'edit_message': {
+          // Server confirmation of an edit-resend: the edited user node is
+          // now on the active branch. The optimistic rewrite already
+          // truncated the path; merge the authoritative entry in place.
+          const edited = event.message as Message | undefined;
+          if (edited?.id) {
+            setMessages((previous) =>
+              previous.map((item) => (item.id === edited.id ? { ...item, ...edited } : item))
+            );
+          }
+          break;
+        }
         case 'meta': {
           const targetId = run.targetId;
           const messageId = String(event.message_id ?? targetId);
-          const versionId = String(event.version_id ?? '');
-          const versions = event.versions as Message['versions'];
+          const versionId = String(event.node_id ?? event.version_id ?? '');
+          const siblings = (event.siblings ?? event.versions) as Message['siblings'];
           const clearContent = !options?.preserveOnMeta;
           setMessages((previous) =>
             previous.map((message) =>
@@ -814,8 +820,13 @@ export default function App() {
                     id: messageId,
                     status: 'streaming',
                     ...(clearContent ? { content: '', reasoning: '', tool_events: [] } : {}),
-                    ...(versionId ? { active_version_id: versionId } : {}),
-                    ...(versions ? { versions } : {}),
+                    ...(versionId
+                      ? { active_version_id: versionId, node_id: versionId }
+                      : {}),
+                    ...(event.parent_version_id
+                      ? { parent_version_id: String(event.parent_version_id) }
+                      : {}),
+                    ...(siblings ? { siblings } : {}),
                   }
                 : message
             )
@@ -832,8 +843,8 @@ export default function App() {
           const reasoning = String(event.reasoning ?? '');
           const toolEvents = (event.tool_events as Message['tool_events']) ?? [];
           const status = messageStatus(event.status, 'streaming');
-          const versionId = String(event.version_id ?? '');
-          const versions = event.versions as Message['versions'];
+          const versionId = String(event.node_id ?? event.version_id ?? '');
+          const siblings = (event.siblings ?? event.versions) as Message['siblings'];
           setMessages((previous) => {
             let found = false;
             const next = previous.map((message) => {
@@ -847,8 +858,13 @@ export default function App() {
                 tool_events: toolEvents,
                 duration_ms: Number(event.duration_ms ?? message.duration_ms ?? 0) || undefined,
                 status,
-                ...(versionId ? { active_version_id: versionId } : {}),
-                ...(versions ? { versions } : {}),
+                ...(versionId
+                  ? { active_version_id: versionId, node_id: versionId }
+                  : {}),
+                ...(event.parent_version_id
+                  ? { parent_version_id: String(event.parent_version_id) }
+                  : {}),
+                ...(siblings ? { siblings } : {}),
               };
             });
             if (!found) {
@@ -863,7 +879,11 @@ export default function App() {
                 duration_ms: Number(event.duration_ms ?? 0) || undefined,
                 status,
                 active_version_id: versionId || undefined,
-                versions,
+                node_id: versionId || undefined,
+                parent_version_id: event.parent_version_id
+                  ? String(event.parent_version_id)
+                  : undefined,
+                siblings,
               });
             }
             return next;
@@ -994,8 +1014,8 @@ export default function App() {
           const status = messageStatus(event.status, 'complete');
           const targetId = run.targetId;
           const serverId = run.serverId;
-          const versionId = String(event.version_id ?? '');
-          const versions = event.versions as Message['versions'];
+          const versionId = String(event.node_id ?? event.version_id ?? '');
+          const siblings = (event.siblings ?? event.versions) as Message['siblings'];
           setMessages((previous) =>
             previous.map((message) =>
               message.id === targetId
@@ -1012,8 +1032,13 @@ export default function App() {
                     status,
                     error: status === 'error' ? message.error : undefined,
                     retry: undefined,
-                    ...(versions ? { versions } : {}),
-                    ...(versionId ? { active_version_id: versionId } : {}),
+                    ...(siblings ? { siblings } : {}),
+                    ...(event.parent_version_id
+                      ? { parent_version_id: String(event.parent_version_id) }
+                      : {}),
+                    ...(versionId
+                      ? { active_version_id: versionId, node_id: versionId }
+                      : {}),
                   }
                 : message
             )
@@ -1203,7 +1228,6 @@ export default function App() {
     setGoal('');
     setDraft('');
     setDraftAttachments([]);
-    setEditingMessageId(null);
     setSelectedModel(toSelectedModel(defaultUsable));
     setPanel(null);
     setPreview(null);
@@ -1238,7 +1262,6 @@ export default function App() {
         setStaleModelNotice(evaluateStaleModelNotice(data.chat, settings));
         setPreview(null);
         setFiles([]);
-        setEditingMessageId(null);
         window.history.pushState({}, '', `?c=${data.chat.id}`);
         if (window.innerWidth < 900) setSidebarOpen(false);
         // Reopen the stream for a turn that is still running on the backend
@@ -1358,44 +1381,24 @@ export default function App() {
     run.connectPost(path, method, body);
   };
 
+  // Every generation (send, regenerate, edit-resend) uses the model
+  // currently selected in the composer. The chat's stored model only
+  // re-seeds that selection when a chat is opened; sends persist the
+  // selection back to the chat, regenerates/edits do not.
+  const composerModelBody = () => {
+    const selectedModelId = selectedModel?.id;
+    const selected =
+      selectedModel ||
+      settings?.models.find((m) => `${m.provider}:${m.model_id}` === selectedModelId);
+    return {
+      model: selected?.model_id ?? selectedModel?.model_id ?? defaultUsable?.model_id ?? '',
+      provider: selected?.provider ?? selectedModel?.provider ?? settings?.provider ?? 'auto',
+    };
+  };
+
   const send = async () => {
     const content = draft.trim();
     if ((!content && draftAttachments.length === 0) || streaming || uploading) return;
-
-    if (editingMessageId && activeChat) {
-      const editId = editingMessageId;
-      let updated: { ok?: boolean; message?: Message } | undefined;
-      try {
-        updated = await api<{ ok?: boolean; message?: Message }>(`/api/messages/${editId}`, {
-          method: 'PATCH',
-          body: JSON.stringify({ content }),
-        });
-      } catch {
-        notify('Failed to save edited message.');
-        return;
-      }
-      setEditingMessageId(null);
-      setDraft('');
-      setDraftAttachments([]);
-      const message = updated?.message;
-      if (message) {
-        setMessages((previous) =>
-          previous.map((m) =>
-            m.id === editId
-              ? {
-                  ...m,
-                  ...message,
-                  versions: message.versions ?? m.versions,
-                  active_version_id: message.active_version_id ?? m.active_version_id,
-                }
-              : m
-          )
-        );
-      }
-      // Start a new response on the edited (alternate) timeline.
-      void regenerate();
-      return;
-    }
     let chat = activeChat;
     if (!chat) {
       try {
@@ -1431,10 +1434,6 @@ export default function App() {
     setMessages((previous) => [...previous, optimistic]);
     setDraft('');
     setDraftAttachments([]);
-    const selectedModelId = selectedModel?.id;
-    const selected =
-      selectedModel ||
-      settings?.models.find((m) => `${m.provider}:${m.model_id}` === selectedModelId);
     startStream(
       chat.id,
       `/api/chats/${chat.id}/messages`,
@@ -1442,8 +1441,7 @@ export default function App() {
       {
         content,
         attachment_ids: attachments.map((attachment) => attachment.id),
-        model: selected?.model_id ?? selectedModel?.model_id ?? '',
-        provider: selected?.provider ?? selectedModel?.provider ?? settings?.provider ?? 'auto',
+        ...composerModelBody(),
       },
       localUserId
     );
@@ -1451,35 +1449,71 @@ export default function App() {
 
   const regenerate = () => {
     if (!activeChat || streaming) return;
-    // Find the assistant message after the last user message so we can append a
-    // new version to it (preserving previous versions as alternate timelines).
-    let targetId: string | undefined;
-    let lastUser = messages.length - 1;
-    while (lastUser >= 0 && messages[lastUser].role !== 'user') lastUser -= 1;
-    if (lastUser < 0) return;
-    for (let i = messages.length - 1; i > lastUser; i -= 1) {
-      if (messages[i].role === 'assistant') {
-        targetId = messages[i].id;
-        break;
-      }
-    }
+    // Leaf only: the last message on the active path. If it is an assistant
+    // reply, stream the new sibling into that row; if it is a user message
+    // with no reply yet, a placeholder is appended instead.
+    const last = messages[messages.length - 1];
+    if (!last) return;
     setStreaming(true);
-    // Honor the model the user picked in the composer, falling back to the
-    // chat's stored model / default like a fresh send would.
-    const selectedModelId = selectedModel?.id;
-    const selected =
-      selectedModel ||
-      settings?.models.find((m) => `${m.provider}:${m.model_id}` === selectedModelId);
     startStream(
       activeChat.id,
       `/api/chats/${activeChat.id}/regenerate`,
       'POST',
+      composerModelBody(),
+      undefined,
+      last.role === 'assistant' ? last.id : undefined
+    );
+  };
+
+  const editResend = (message: Message, content: string, attachments: Attachment[]) => {
+    if (!activeChat || streaming) return;
+    const trimmed = content.trim();
+    if (!trimmed && attachments.length === 0) return;
+    const nodeId = message.node_id || message.active_version_id;
+    if (!nodeId) {
+      notify('This message has not been saved yet.');
+      return;
+    }
+    const index = messages.findIndex((m) => m.id === message.id);
+    if (index < 0) return;
+    const following = messages[index + 1];
+    const followingAssistant =
+      following?.role === 'assistant' ? following : undefined;
+    // Optimistic rewind: replace the prompt, drop everything after it, and
+    // either clear the following reply row in place (the server reuses that
+    // slot for the new branch reply) or let startStream append a placeholder.
+    setMessages((previous) => {
+      const i = previous.findIndex((m) => m.id === message.id);
+      if (i < 0) return previous;
+      const editedUser: Message = { ...previous[i], content: trimmed, attachments };
+      if (followingAssistant) {
+        return [
+          ...previous.slice(0, i),
+          editedUser,
+          {
+            ...followingAssistant,
+            content: '',
+            reasoning: '',
+            tool_events: [],
+            status: 'streaming',
+            error: undefined,
+            retry: undefined,
+          },
+        ];
+      }
+      return [...previous.slice(0, i), editedUser];
+    });
+    startStream(
+      activeChat.id,
+      `/api/chats/${activeChat.id}/nodes/${nodeId}/edit-resend`,
+      'POST',
       {
-        model: selected?.model_id ?? selectedModel?.model_id ?? '',
-        provider: selected?.provider ?? selectedModel?.provider ?? settings?.provider ?? 'auto',
+        content: trimmed,
+        attachment_ids: attachments.map((attachment) => attachment.id),
+        ...composerModelBody(),
       },
       undefined,
-      targetId
+      followingAssistant?.id
     );
   };
 
@@ -1500,57 +1534,32 @@ export default function App() {
     );
   };
 
-  const handleActivateVersion = useCallback(
-    async (_direction: 'next' | 'prev', messageId: string, versionId: string) => {
-      // Abandon any in-flight stream so its `done` event can't race with the
-      // version switch and write to a stale target message. The server run is
-      // stopped explicitly; no reconnect is scheduled.
-      const id = activeIdRef.current;
-      if (id) void stopChatRun(id).catch(() => {});
-      const run = streamRunRef.current;
-      if (run) run.finished = true;
-      streamRunRef.current = null;
-      clearReconnectTimer();
-      abortRef.current?.abort();
-      abortRef.current = null;
-      setReconnecting(false);
-      setStreaming(false);
-      streamingIdRef.current = null;
-      try {
-        const data = await api<{ messages: Message[] }>(
-          `/api/messages/${messageId}/versions/${versionId}/activate`,
-          { method: 'POST' }
-        );
-        // Keep unchanged rows' references stable across a version switch.
-        const updated = (data.messages ?? []).find((m) => m.id === messageId);
-        if (!updated) return;
-        setMessages((previous) => {
-          const current = previous.find((m) => m.id === messageId);
-          if (current && current.active_version_id === updated.active_version_id) return previous;
-          return previous.map((m) =>
-            m.id === messageId
-              ? {
-                  ...updated,
-                  versions: updated.versions ?? current?.versions ?? [],
-                  active_version_id: updated.active_version_id ?? undefined,
-                }
-              : m
-          );
-        });
-        console.log('[version] switched', { messageId, versionId });
-      } catch (error) {
-        notify(error instanceof Error ? error.message : 'Could not switch versions.');
-      }
-    },
-    [clearReconnectTimer, notify, setMessages]
-  );
-
-  const editMessage = useCallback((message: Message) => {
-    setDraft(message.content || '');
-    setDraftAttachments(message.attachments || []);
-    setEditingMessageId(message.id);
-    window.setTimeout(() => inputRef.current?.focus(), 50);
-  }, []);
+  const handleSwitchBranch = async (_direction: 'next' | 'prev', nodeId: string) => {
+    // Branch switching is disabled while a run is active (the switcher is
+    // disabled too), so the returned path can simply replace the loaded one.
+    if (!activeChat || streaming) return;
+    try {
+      const data = await api<{
+        messages: Message[];
+        next_before?: string | null;
+        leaf_node_id?: string;
+      }>(`/api/chats/${activeChat.id}/switch-branch`, {
+        method: 'POST',
+        body: JSON.stringify({
+          node_id: nodeId,
+          limit: Math.min(100, Math.max(24, messages.length)),
+        }),
+      });
+      resetHistory({
+        chat: activeChat,
+        tasks,
+        messages: data.messages ?? [],
+        next_before: data.next_before ?? null,
+      });
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'Could not switch branches.');
+    }
+  };
 
   const stopStream = () => {
     const run = streamRunRef.current;
@@ -1873,11 +1882,11 @@ export default function App() {
               historyStatus={historyStatus}
               onLoadOlder={loadOlder}
               onRegenerate={regenerate}
-              onEdit={editMessage}
+              onEditResend={editResend}
               onOpenFile={setPreview}
-              onActivateVersion={handleActivateVersion}
+              onSwitchBranch={handleSwitchBranch}
               onContinue={continueMessage}
-              onCloseVersionSwitchers={registerVersionSwitcherClose}
+              onCloseBranchSwitchers={registerBranchSwitcherClose}
             />
             <div className="composer-dock">
               {staleModelNotice && (
@@ -1909,12 +1918,6 @@ export default function App() {
                 }
                 onOpenSettings={() => setSettingsOpen(true)}
                 inputRef={inputRef}
-                editing={editingMessageId !== null}
-                onCancelEdit={() => {
-                  setEditingMessageId(null);
-                  setDraft('');
-                  setDraftAttachments([]);
-                }}
                 enterSends={ENTER_SENDS}
               />
             </div>

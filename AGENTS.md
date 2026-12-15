@@ -95,21 +95,31 @@ React + TypeScript + Vite, packaged with Capacitor for Android
 | `useGesture.ts` | Drag-follow touch gesture hook |
 | `types.ts` | TypeScript interfaces (Chat, Message, ToolEvent, SettingsSnapshot, …) |
 | `styles.css` | Global styles |
-| `components/` | `ChatView`, `MessageView`, `Composer`, `Sidebar`, `SettingsDialog`, `TasksPanel`, `ToolTimeline`, `VersionSwitcher`, `FilePreview`, `Markdown`, `Connect`, `Login`, `Welcome`, `Brandmark` |
+| `components/` | `ChatView`, `MessageView`, `Composer`, `Sidebar`, `SettingsDialog`, `TasksPanel`, `ToolTimeline`, `BranchSwitcher`, `FilePreview`, `Markdown`, `Connect`, `Login`, `Welcome`, `Brandmark` |
 
 `ChatView` renders a measured window of messages and requests older pages as the user approaches the top of the loaded transcript. The chat detail endpoint still returns the full transcript for callers that omit paging parameters.
 
 ### One chat turn (data flow)
 
 1. Frontend `POST /api/chats/{chat_id}/messages` with content + attachments.
-2. Backend creates a user message and assistant message (version 1, status `streaming`), registers a backend-owned run, and returns an SSE stream.
+2. Backend creates user and assistant branch nodes (`status` `streaming`; each
+   node's parent is the previous leaf / the new user node), moves the chat's
+   active leaf to the assistant node, registers a backend-owned run targeting
+   that node, and returns an SSE stream.
 3. `agent.run_turn` builds context from the DB (recent window, ≤350k chars,
    ≤70 messages, ≤6 images), replaying earlier reasoning, tool calls, and tool
    results, and adds the system prompt (with user notes, custom instructions,
-   and the live goal/task list), then streams from the provider.
+   and the live goal/task list), then streams from the provider. Reasoning is
+   replayed provider-natively where possible: each step's scalar reasoning
+   field and verbatim `reasoning_details` (Claude signatures, encrypted blobs)
+   ride on the same assistant message as their tool calls, stored in the
+   encrypted-at-rest `reasoning_steps` column — but only to the
+   provider/model that produced them. DeepSeek targets reconstruct
+   `reasoning_content` from readable text; other model switches fall back to
+   a labelled plaintext digest. Legacy rows without steps keep the old replay.
 4. On tool calls, the backend executes the tool, emits `tool_call`/`tool_result` SSE events, appends tool messages, and continues the loop (up to `max_tool_steps`).
-5. Progress is persisted every ~2 seconds and at tool boundaries. On completion, `update_message` writes the active version with `complete`, `error`, or `interrupted`, a title is generated on the first turn, and a `done` event is emitted with version info.
-6. Frontend renders deltas, reasoning, tool events, and the version switcher. A dropped socket reattaches via `GET /api/chats/{chat_id}/runs/{message_id}/stream?after=<seq>`; a disconnect never cancels the run.
+5. Progress is persisted every ~2 seconds and at tool boundaries. On completion, `update_message` writes the run's branch node with `complete`, `error`, or `interrupted`, a title is generated on the first turn, and a `done` event is emitted with version info.
+6. Frontend renders deltas, reasoning, tool events, and the branch switcher. A dropped socket reattaches via `GET /api/chats/{chat_id}/runs/{message_id}/stream?after=<seq>`; a disconnect never cancels the run.
 
 ### Database & storage
 
@@ -118,10 +128,16 @@ React + TypeScript + Vite, packaged with Capacitor for Android
   `custom_models`, `model_catalog`, `provider_accounts`, `integration_events`.
   Sensitive columns are encrypted at rest with Fernet. `model_catalog.account_id`
   pins a model to a named provider key; empty uses the provider default.
-- Messages are versioned (`messages.active_version_id` → `message_versions`).
-  Edits/regenerates append versions; `reply_to_version_id` links an assistant
-  reply to the user version it answered, so switching either side of an edited
-  turn moves both together.
+- Conversations are trees of version nodes (`message_versions`): each node has
+  `parent_version_id` + `depth`, siblings share a parent, and
+  `chats.active_leaf_version_id` marks the visible tip. The transcript and
+  model context are exactly the root→leaf path. Editing a user node
+  (edit-resend) creates a sibling user node + fresh reply and rewinds the
+  leaf; regenerating is leaf-only; switching branches follows
+  `last_active_child_id` links so each subtree remembers where you left it.
+  `messages` slots/`seq`/`active_version_id` remain as a legacy mirror.
+  Assistant messages cannot be edited. Tool side effects (tasks, files,
+  sandbox, email) are not rolled back by rewinding — the editor warns.
 - Config layout: `data/nexus.db`, `data/home/useruploads/`,
   `data/home/outputs/`, `data/home/.workspaces/`,
   `~/.config/nexus/secret.key` (encryption key, if not using

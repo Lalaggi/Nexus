@@ -1010,35 +1010,6 @@ a {
   white-space: nowrap;
 }
 
-.composer-edit-banner {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  margin-bottom: 10px;
-  padding: 9px 14px;
-  border: 1px solid var(--secondary-container);
-  border-radius: var(--shape-full);
-  background: rgba(var(--secondary-rgb, 129, 139, 159), 0.14);
-  color: var(--on-secondary-container);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.composer-edit-banner button {
-  background: none;
-  border: none;
-  cursor: pointer;
-  color: var(--on-secondary-container);
-  opacity: 0.8;
-  padding: 0;
-  line-height: 1;
-}
-
-.composer-edit-banner button:hover {
-  opacity: 1;
-}
-
 .composer-attachments {
   display: flex;
   flex-wrap: wrap;
@@ -1188,6 +1159,92 @@ a {
   font-size: 14.5px;
   line-height: 1.55;
   color: var(--on-surface);
+}
+
+.inline-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(78%, 560px);
+  padding: 12px;
+  border: 1px solid var(--outline-variant);
+  border-radius: 22px 22px 6px 22px;
+  background: var(--surface-container-high);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.18);
+}
+
+.inline-edit-input {
+  width: 100%;
+  resize: vertical;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--on-surface);
+  font: inherit;
+  font-size: 14.5px;
+  line-height: 1.55;
+}
+
+.inline-edit-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.inline-edit-warning {
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: var(--surface-container-highest);
+  color: var(--on-surface-variant);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.inline-edit-footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.inline-edit-add,
+.inline-edit-cancel {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border: 1px solid var(--outline-variant);
+  border-radius: var(--shape-full);
+  background: transparent;
+  color: var(--on-surface-variant);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.inline-edit-add:disabled,
+.inline-edit-cancel:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.inline-edit-spacer {
+  flex: 1;
+}
+
+.inline-edit-send {
+  padding: 6px 14px;
+  border: none;
+  border-radius: var(--shape-full);
+  background: var(--primary);
+  color: var(--on-primary);
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.inline-edit-send:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 .nexus-message {

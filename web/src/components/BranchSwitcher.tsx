@@ -16,7 +16,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { Check, ChevronLeft, ChevronRight } from 'lucide-react';
-import type { MessageVersion } from '../types';
+import type { SiblingEntry } from '../types';
 import { relativeTime } from '../api';
 
 const SOURCE_LABELS: Record<string, string> = {
@@ -26,31 +26,27 @@ const SOURCE_LABELS: Record<string, string> = {
   draft: 'Draft',
 };
 
-function preview(version: MessageVersion): string {
-  const content = (version.content || '').replace(/\s+/g, ' ').trim();
-  if (content) return content;
-  const reasoning = (version.reasoning || '').replace(/\s+/g, ' ').trim();
-  if (reasoning) return reasoning;
-  const tools = (version.tool_events || []).map((event) => event.name).filter(Boolean);
-  if (tools.length) return `Used ${tools.join(', ')}`;
-  return 'Empty version';
-}
-
-export default function VersionSwitcher({
-  versions,
-  activeVersionId,
+/**
+ * Branch switcher shown under a message that has sibling branches.
+ * Renders nothing for single-version messages (the consumer-app pattern):
+ * arrows plus a counter, with a preview menu on the counter for choosing
+ * between branches without flipping blindly.
+ */
+export default function BranchSwitcher({
+  siblings,
+  activeNodeId,
   disabled,
   align = 'left',
-  onActivate,
+  onSwitch,
   requestClose,
 }: {
-  versions?: MessageVersion[];
-  activeVersionId?: string;
+  siblings?: SiblingEntry[];
+  activeNodeId?: string;
   disabled?: boolean;
   align?: 'left' | 'right';
-  /** Called with the flip direction ('next' | 'prev') and the version id to activate. */
-  onActivate: (direction: 'next' | 'prev', versionId: string) => void;
-  /** External request to close the version menu (e.g. system back button). */
+  /** Called with the flip direction and the sibling node id to jump to. */
+  onSwitch: (direction: 'next' | 'prev', nodeId: string) => void;
+  /** External request to close the branch menu (e.g. system back button). */
   requestClose?: (closeFn: () => void) => () => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -59,7 +55,7 @@ export default function VersionSwitcher({
   const [rendered, setRendered] = useState(open);
   const [closing, setClosing] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
-  const canBrowse = (versions?.length ?? 0) > 1;
+  const canBrowse = (siblings?.length ?? 0) > 1;
 
   useEffect(() => {
     if (!open || !canBrowse) return;
@@ -94,19 +90,19 @@ export default function VersionSwitcher({
     return () => window.clearTimeout(timer);
   }, [open, rendered]);
 
-  if (!versions || versions.length < 2) return null;
+  if (!siblings || siblings.length < 2) return null;
 
-  const ordered = [...versions].sort((a, b) => a.version - b.version);
-  const index = Math.max(
-    0,
-    ordered.findIndex((version) => version.id === activeVersionId)
-  );
+  const ordered = [...siblings].sort((a, b) => a.index - b.index);
+  const index = ordered.findIndex((sibling) => sibling.id === activeNodeId);
+  // The active node is always among its own siblings; if payloads ever
+  // disagree, render nothing rather than a misleading counter.
+  if (index < 0) return null;
   const canGoBack = !disabled && index > 0;
   const canGoForward = !disabled && index < ordered.length - 1;
 
   const go = (delta: number) => {
     const next = ordered[index + delta];
-    if (next) onActivate(delta > 0 ? 'next' : 'prev', next.id);
+    if (next) onSwitch(delta > 0 ? 'next' : 'prev', next.id);
   };
 
   return (
@@ -116,8 +112,8 @@ export default function VersionSwitcher({
         className="version-arrow"
         onClick={() => go(-1)}
         disabled={!canGoBack}
-        aria-label="Previous version"
-        title="Previous version"
+        aria-label="Previous branch"
+        title="Previous branch"
       >
         <ChevronLeft size={14} />
       </button>
@@ -128,7 +124,7 @@ export default function VersionSwitcher({
         disabled={disabled}
         aria-haspopup="menu"
         aria-expanded={open}
-        title={`Version ${index + 1} of ${ordered.length} — browse versions`}
+        title={`Branch ${index + 1} of ${ordered.length} — browse branches`}
       >
         {index + 1} / {ordered.length}
       </button>
@@ -137,37 +133,44 @@ export default function VersionSwitcher({
         className="version-arrow"
         onClick={() => go(1)}
         disabled={!canGoForward}
-        aria-label="Next version"
-        title="Next version"
+        aria-label="Next branch"
+        title="Next branch"
       >
         <ChevronRight size={14} />
       </button>
 
       {rendered && (
         <div className={`version-menu${closing ? ' is-closing' : ''}`} role="menu">
-          <div className="version-menu-title">Message versions</div>
-          {ordered.map((version) => {
-            const isActive = version.id === activeVersionId;
+          <div className="version-menu-title">Branches of this message</div>
+          {ordered.map((sibling) => {
+            const isActive = sibling.id === activeNodeId;
+            const label = SOURCE_LABELS[sibling.source || 'original'] || 'Branch';
             return (
               <button
-                key={version.id}
+                key={sibling.id}
                 type="button"
                 role="menuitem"
                 className={`version-item ${isActive ? 'is-active' : ''}`}
                 onClick={() => {
-                  const targetIndex = ordered.findIndex((v) => v.id === version.id);
+                  const targetIndex = ordered.findIndex((s) => s.id === sibling.id);
                   const direction = targetIndex > index ? 'next' : 'prev';
-                  onActivate(direction, version.id);
+                  onSwitch(direction, sibling.id);
                   setOpen(false);
                 }}
               >
-                <span className="version-item-num">v{version.version}</span>
+                <span className="version-item-num">{sibling.index}</span>
                 <span className="version-item-body">
                   <span className="version-item-meta">
-                    <span>{SOURCE_LABELS[version.source || 'original'] || 'Version'}</span>
-                    {version.created_at && <span>· {relativeTime(version.created_at)}</span>}
+                    <span>{label}</span>
+                    {sibling.model_label && (
+                      <span>
+                        · {sibling.model_label}
+                        {sibling.provider ? ` (${sibling.provider})` : ''}
+                      </span>
+                    )}
+                    {sibling.created_at && <span>· {relativeTime(sibling.created_at)}</span>}
                   </span>
-                  <span className="version-item-preview">{preview(version)}</span>
+                  <span className="version-item-preview">{sibling.preview || 'Empty branch'}</span>
                 </span>
                 {isActive && <Check size={14} className="version-check" />}
               </button>

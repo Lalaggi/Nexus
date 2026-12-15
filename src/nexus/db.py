@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS chats (
     goal TEXT NOT NULL DEFAULT '',
     model TEXT NOT NULL DEFAULT 'nemotron-3.5-super-vl',
     provider TEXT NOT NULL DEFAULT 'auto',
+    active_leaf_version_id TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -48,6 +49,7 @@ CREATE TABLE IF NOT EXISTS messages (
     role TEXT NOT NULL,
     content TEXT NOT NULL DEFAULT '',
     reasoning TEXT NOT NULL DEFAULT '',
+    reasoning_steps TEXT NOT NULL DEFAULT '',
     tool_events TEXT NOT NULL DEFAULT '[]',
     attachments TEXT NOT NULL DEFAULT '[]',
     duration_ms INTEGER NOT NULL DEFAULT 0,
@@ -68,6 +70,7 @@ CREATE TABLE IF NOT EXISTS message_versions (
     version INTEGER NOT NULL,
     content TEXT NOT NULL DEFAULT '',
     reasoning TEXT NOT NULL DEFAULT '',
+    reasoning_steps TEXT NOT NULL DEFAULT '',
     tool_events TEXT NOT NULL DEFAULT '[]',
     attachments TEXT NOT NULL DEFAULT '[]',
     duration_ms INTEGER NOT NULL DEFAULT 0,
@@ -79,12 +82,18 @@ CREATE TABLE IF NOT EXISTS message_versions (
     status TEXT NOT NULL DEFAULT 'complete',
     source TEXT NOT NULL DEFAULT 'original',
     reply_to_version_id TEXT NOT NULL DEFAULT '',
+    parent_version_id TEXT NOT NULL DEFAULT '',
+    last_active_child_id TEXT NOT NULL DEFAULT '',
+    depth INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_message_versions_number
     ON message_versions(message_id, version);
 CREATE INDEX IF NOT EXISTS idx_message_versions_message
     ON message_versions(message_id);
+-- idx_message_versions_parent / _slot_parent are created in _migrate_schema
+-- after the columns exist: this script also runs against legacy databases
+-- whose message_versions table predates parent_version_id.
 
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY,
@@ -241,6 +250,7 @@ class Database:
         await conn.commit()
         self._conn = conn
         await self._migrate_message_versions()
+        await self._backfill_tree_pointers()
         await self._migrate_message_provenance()
         await self._migrate_interrupted_runs()
         await self._encrypt_plaintext()
@@ -258,12 +268,23 @@ class Database:
         """
         await self._ensure_columns(
             conn,
+            "chats",
+            {
+                # The tip of the currently visible branch (a message_versions id).
+                "active_leaf_version_id": "TEXT NOT NULL DEFAULT ''",
+            },
+        )
+        await self._ensure_columns(
+            conn,
             "messages",
             {
                 # How long a turn took on the timeline.
                 "duration_ms": "INTEGER NOT NULL DEFAULT 0",
                 # Which version of an edited message is active.
                 "active_version_id": "TEXT NOT NULL DEFAULT ''",
+                # Per-step reasoning records (scalar field + verbatim provider
+                # reasoning_details), encrypted like the other sensitive fields.
+                "reasoning_steps": "TEXT NOT NULL DEFAULT ''",
                 # Which model/provider produced the reply, and whether it was
                 # cut off by the provider's output limit.
                 "model": "TEXT NOT NULL DEFAULT ''",
@@ -277,12 +298,26 @@ class Database:
             conn,
             "message_versions",
             {
+                "reasoning_steps": "TEXT NOT NULL DEFAULT ''",
                 "model": "TEXT NOT NULL DEFAULT ''",
                 "provider": "TEXT NOT NULL DEFAULT ''",
                 "model_label": "TEXT NOT NULL DEFAULT ''",
                 "finish_reason": "TEXT NOT NULL DEFAULT ''",
                 "truncated": "INTEGER NOT NULL DEFAULT 0",
+                # Tree edges: the version this one follows, and the child
+                # branch the user last visited below this version.
+                "parent_version_id": "TEXT NOT NULL DEFAULT ''",
+                "last_active_child_id": "TEXT NOT NULL DEFAULT ''",
+                "depth": "INTEGER NOT NULL DEFAULT 0",
             },
+        )
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_message_versions_parent "
+            "ON message_versions(parent_version_id, created_at)"
+        )
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_message_versions_slot_parent "
+            "ON message_versions(message_id, parent_version_id)"
         )
         await self._ensure_columns(
             conn,
@@ -513,15 +548,16 @@ class Database:
             version_id = new_id("v")
             await self.conn.execute(
                 """INSERT INTO message_versions
-                   (id,message_id,version,content,reasoning,tool_events,attachments,
+                   (id,message_id,version,content,reasoning,reasoning_steps,tool_events,attachments,
                     duration_ms,status,source,reply_to_version_id,created_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     version_id,
                     row["id"],
                     1,
                     row.get("content") or "",
                     row.get("reasoning") or "",
+                    row.get("reasoning_steps") or "",
                     row.get("tool_events") or "[]",
                     row.get("attachments") or "[]",
                     row.get("duration_ms") or 0,
@@ -559,6 +595,149 @@ class Database:
             )
         await self.conn.commit()
 
+    async def _backfill_tree_pointers(self) -> None:
+        """Populate parent/depth/leaf pointers from the linear transcript.
+
+        Runs once (guarded by a setting). The *spine* of each chat is the set
+        of versions its slots currently point at, in ``seq`` order; spine
+        parents chain slot-to-slot. Inactive versions attach as siblings of
+        the spine node in their slot: assistant versions keep their recorded
+        ``reply_to_version_id`` parent, user versions take the preceding
+        slot's assistant version that most plausibly preceded them. Inactive
+        branches therefore keep sharing the spine downstream, exactly as the
+        old linear model behaved; branches created after this migration get
+        exact parents.
+        """
+        # Presence of the row is enough (its value is encrypted); reading it
+        # through get_setting() would make a wrong-key connect fail here
+        # instead of at the first real decrypt, as before.
+        flag = await self._fetchone(
+            "SELECT value FROM settings WHERE key = 'tree_backfill_v1'"
+        )
+        if flag is not None:
+            return
+        slots = await self._fetchall(
+            "SELECT id, chat_id, role, seq, active_version_id FROM messages"
+            " ORDER BY chat_id ASC, seq ASC, id ASC"
+        )
+        if slots:
+            version_rows = await self._fetchall(
+                "SELECT id, message_id, version, reply_to_version_id, created_at"
+                " FROM message_versions"
+            )
+        else:
+            version_rows = []
+        versions_by_slot: dict[str, list[dict]] = {}
+        version_by_id: dict[str, dict] = {}
+        for row in version_rows:
+            versions_by_slot.setdefault(row["message_id"], []).append(row)
+            version_by_id[row["id"]] = row
+        slots_by_chat: dict[str, list[dict]] = {}
+        for slot in slots:
+            slots_by_chat.setdefault(slot["chat_id"], []).append(slot)
+
+        parent_of: dict[str, str] = {}
+        for chat_id, chat_slots in slots_by_chat.items():
+            spine: list[dict] = []
+            for slot in chat_slots:
+                slot_versions = sorted(
+                    versions_by_slot.get(slot["id"], []),
+                    key=lambda v: (v["created_at"] or "", v["version"] or 0),
+                )
+                if not slot_versions:
+                    continue
+                active = next(
+                    (v for v in slot_versions if v["id"] == (slot.get("active_version_id") or "")),
+                    slot_versions[-1],
+                )
+                spine.append(active)
+            spine_ids = {node["id"] for node in spine}
+            for index, node in enumerate(spine):
+                parent_of[node["id"]] = spine[index - 1]["id"] if index else ""
+            for slot_index, slot in enumerate(chat_slots):
+                slot_versions = versions_by_slot.get(slot["id"], [])
+                for node in slot_versions:
+                    if node["id"] in spine_ids:
+                        continue
+                    if slot["role"] == "assistant":
+                        reply_to = node.get("reply_to_version_id") or ""
+                        if reply_to in version_by_id:
+                            parent_of[node["id"]] = reply_to
+                        elif slot_index:
+                            prev_spine = spine[slot_index - 1] if slot_index - 1 < len(spine) else None
+                            parent_of[node["id"]] = prev_spine["id"] if prev_spine else ""
+                        else:
+                            parent_of[node["id"]] = ""
+                    elif slot_index == 0:
+                        parent_of[node["id"]] = ""
+                    else:
+                        prev_slot = chat_slots[slot_index - 1]
+                        candidates = sorted(
+                            versions_by_slot.get(prev_slot["id"], []),
+                            key=lambda v: (v["created_at"] or "", v["version"] or 0),
+                        )
+                        chosen = None
+                        for candidate in candidates:
+                            if (candidate["created_at"] or "") <= (node["created_at"] or ""):
+                                chosen = candidate
+                        if chosen is None and candidates:
+                            chosen = candidates[-1]
+                        parent_of[node["id"]] = chosen["id"] if chosen else ""
+
+        depth_cache: dict[str, int] = {}
+
+        def depth_of(node_id: str, seen: frozenset[str] = frozenset()) -> int:
+            if node_id in depth_cache:
+                return depth_cache[node_id]
+            if node_id in seen or node_id not in parent_of:
+                return 0
+            parent = parent_of.get(node_id, "")
+            depth = depth_of(parent, seen | {node_id}) + 1 if parent else 0
+            depth_cache[node_id] = depth
+            return depth
+
+        for node_id, parent in parent_of.items():
+            await self.conn.execute(
+                "UPDATE message_versions SET parent_version_id = ?, depth = ? WHERE id = ?",
+                (parent, depth_of(node_id), node_id),
+            )
+        for chat_id, chat_slots in slots_by_chat.items():
+            slot_versions_all = [
+                v for slot in chat_slots for v in versions_by_slot.get(slot["id"], [])
+            ]
+            if not slot_versions_all:
+                continue
+            spine_leaf = None
+            for slot in reversed(chat_slots):
+                active_id = slot.get("active_version_id") or ""
+                if active_id in version_by_id:
+                    spine_leaf = active_id
+                    break
+            if spine_leaf is None:
+                spine_leaf = max(
+                    slot_versions_all,
+                    key=lambda v: (v["created_at"] or "", v["version"] or 0),
+                )["id"]
+            await self.conn.execute(
+                "UPDATE chats SET active_leaf_version_id = ? WHERE id = ?",
+                (spine_leaf, chat_id),
+            )
+            # Seed last-active-child along the spine so branch switching has
+            # somewhere to land at every level from the start.
+            chain: list[str] = []
+            cursor = spine_leaf
+            seen_chain: set[str] = set()
+            while cursor and cursor not in seen_chain:
+                seen_chain.add(cursor)
+                chain.append(cursor)
+                cursor = parent_of.get(cursor, "")
+            for index in range(len(chain) - 1, 0, -1):
+                await self.conn.execute(
+                    "UPDATE message_versions SET last_active_child_id = ? WHERE id = ?",
+                    (chain[index - 1], chain[index]),
+                )
+        await self.set_setting("tree_backfill_v1", "done")
+
     async def _encrypt_plaintext(self) -> None:
         """Encrypt values written by versions that predate at-rest encryption.
 
@@ -567,8 +746,14 @@ class Database:
         """
         targets = {
             "chats": ("title", "goal"),
-            "messages": ("content", "reasoning", "tool_events", "attachments"),
-            "message_versions": ("content", "reasoning", "tool_events", "attachments"),
+            "messages": ("content", "reasoning", "reasoning_steps", "tool_events", "attachments"),
+            "message_versions": (
+                "content",
+                "reasoning",
+                "reasoning_steps",
+                "tool_events",
+                "attachments",
+            ),
             "tasks": ("title", "detail"),
             "uploads": ("filename", "text_excerpt"),
             "settings": ("value",),
@@ -638,21 +823,27 @@ class Database:
             ORDER BY c.updated_at DESC
             """
         )
-        latest_rows = await self._fetchall(
-            """
-            SELECT m.chat_id, m.content
-            FROM messages m
-            JOIN (
-                SELECT chat_id, MAX(seq) AS seq
-                FROM messages
-                WHERE role = 'user'
-                GROUP BY chat_id
-            ) newest ON newest.chat_id = m.chat_id AND newest.seq = m.seq
-            """
+        # Sidebar previews follow the active branch: walk each chat's leaf
+        # pointer up to its newest user node on that path.
+        node_rows = await self._fetchall(
+            "SELECT v.id, v.parent_version_id, v.content, m.chat_id, m.role"
+            " FROM message_versions v JOIN messages m ON m.id = v.message_id"
         )
-        previews = {row["chat_id"]: self._decrypt(row["content"]) for row in latest_rows}
+        nodes_by_id = {row["id"]: row for row in node_rows}
         for row in rows:
-            preview = previews.get(row["id"], "")
+            preview = ""
+            path_len = 0
+            cursor = row.get("active_leaf_version_id") or ""
+            seen: set[str] = set()
+            while cursor and cursor in nodes_by_id and cursor not in seen:
+                seen.add(cursor)
+                path_len += 1
+                node = nodes_by_id[cursor]
+                if node["role"] == "user" and not preview:
+                    preview = self._decrypt(node.get("content"))
+                cursor = node.get("parent_version_id") or ""
+            if path_len:
+                row["message_count"] = path_len
             row["preview"] = preview.strip().replace("\n", " ")[:120]
             row["title"] = self._decrypt(row.get("title"))
             row["goal"] = self._decrypt(row.get("goal"))
@@ -715,6 +906,8 @@ class Database:
         if row is not None:
             row["content"] = self._decrypt(row.get("content"))
             row["reasoning"] = self._decrypt(row.get("reasoning"))
+            if "reasoning_steps" in row:
+                row["reasoning_steps"] = _loads(self._decrypt(row.get("reasoning_steps")), [])
             row["tool_events"] = _loads(self._decrypt(row.get("tool_events")), [])
             row["attachments"] = _loads(self._decrypt(row.get("attachments")), [])
             row["truncated"] = bool(row.get("truncated") or 0)
@@ -726,6 +919,8 @@ class Database:
         if row is not None:
             row["content"] = self._decrypt(row.get("content"))
             row["reasoning"] = self._decrypt(row.get("reasoning"))
+            if "reasoning_steps" in row:
+                row["reasoning_steps"] = _loads(self._decrypt(row.get("reasoning_steps")), [])
             row["tool_events"] = _loads(self._decrypt(row.get("tool_events")), [])
             row["attachments"] = _loads(self._decrypt(row.get("attachments")), [])
             row["truncated"] = bool(row.get("truncated") or 0)
@@ -803,6 +998,7 @@ class Database:
         role: str,
         content: str = "",
         reasoning: str = "",
+        reasoning_steps: list[dict] | None = None,
         tool_events: list[dict] | None = None,
         attachments: list[dict] | None = None,
         source: str = "original",
@@ -811,7 +1007,25 @@ class Database:
         model: str = "",
         provider: str = "",
         model_label: str = "",
+        parent_version_id: str | None = None,
     ) -> dict:
+        # Tree parent: explicit > the user version this replies to > the
+        # chat's current leaf > root. New nodes become the leaf (callers add
+        # turns in order; branch creation uses the dedicated helpers below).
+        if parent_version_id is None:
+            if reply_to_version_id:
+                parent_version_id = reply_to_version_id
+            else:
+                chat_row = await self._fetchone(
+                    "SELECT active_leaf_version_id FROM chats WHERE id = ?", (chat_id,)
+                )
+                parent_version_id = (chat_row or {}).get("active_leaf_version_id") or ""
+        depth = 0
+        if parent_version_id:
+            parent_row = await self._fetchone(
+                "SELECT depth FROM message_versions WHERE id = ?", (parent_version_id,)
+            )
+            depth = int((parent_row or {}).get("depth") or 0) + 1
         row = await self._fetchone(
             "SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM messages WHERE chat_id = ?", (chat_id,)
         )
@@ -825,15 +1039,16 @@ class Database:
             status = "complete"
         await self.conn.execute(
             """INSERT INTO messages
-               (id,chat_id,role,content,reasoning,tool_events,attachments,
+               (id,chat_id,role,content,reasoning,reasoning_steps,tool_events,attachments,
                 duration_ms,model,provider,model_label,seq,created_at,active_version_id)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 message_id,
                 chat_id,
                 role,
                 self._encrypt(content),
                 self._encrypt(reasoning),
+                self._encrypt(_json(reasoning_steps or [])),
                 self._encrypt(_json(tool_events or [])),
                 self._encrypt(_json(attachments or [])),
                 0,
@@ -847,15 +1062,17 @@ class Database:
         )
         await self.conn.execute(
             """INSERT INTO message_versions
-               (id,message_id,version,content,reasoning,tool_events,attachments,
-                duration_ms,model,provider,model_label,status,source,reply_to_version_id,created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               (id,message_id,version,content,reasoning,reasoning_steps,tool_events,attachments,
+                duration_ms,model,provider,model_label,status,source,reply_to_version_id,
+                parent_version_id,depth,created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 version_id,
                 message_id,
                 1,
                 self._encrypt(content),
                 self._encrypt(reasoning),
+                self._encrypt(_json(reasoning_steps or [])),
                 self._encrypt(_json(tool_events or [])),
                 self._encrypt(_json(attachments or [])),
                 0,
@@ -865,10 +1082,13 @@ class Database:
                 status,
                 source,
                 reply_to_version_id,
+                parent_version_id,
+                depth,
                 stamp,
             ),
         )
         await self.conn.commit()
+        await self._move_leaf(chat_id, version_id)
         await self.touch_chat(chat_id)
         return await self.get_message(message_id)  # type: ignore[return-value]
 
@@ -886,14 +1106,21 @@ class Database:
         finish_reason: str | None = None,
         truncated: bool | None = None,
         status: str = "complete",
+        version_id: str | None = None,
+        reasoning_steps: list[dict] | None = None,
     ) -> None:
-        """Write the finished turn into the message's active version."""
+        """Write the finished turn into the message's active version.
+
+        ``reasoning_steps=None`` leaves the stored steps untouched; pass a
+        list (even empty) to replace them.
+        """
         if status not in {"complete", "streaming", "error", "interrupted"}:
             status = "complete"
-        row = await self._fetchone(
-            "SELECT active_version_id FROM messages WHERE id = ?", (message_id,)
-        )
-        version_id = (row or {}).get("active_version_id") or ""
+        if version_id is None:
+            row = await self._fetchone(
+                "SELECT active_version_id FROM messages WHERE id = ?", (message_id,)
+            )
+            version_id = (row or {}).get("active_version_id") or ""
         encrypted_content = self._encrypt(content)
         encrypted_reasoning = self._encrypt(reasoning)
         encrypted_tools = self._encrypt(_json(tool_events or []))
@@ -915,6 +1142,9 @@ class Database:
         if truncated is not None:
             extra.append("truncated = ?")
             extra_values.append(1 if truncated else 0)
+        if reasoning_steps is not None:
+            extra.append("reasoning_steps = ?")
+            extra_values.append(self._encrypt(_json(reasoning_steps)))
         extra_sql = (", " + ", ".join(extra)) if extra else ""
 
         if version_id:
@@ -956,61 +1186,81 @@ class Database:
         tool_events: list[dict] | None = None,
         *,
         duration_ms: int = 0,
+        version_id: str | None = None,
+        reasoning_steps: list[dict] | None = None,
     ) -> None:
         """Persist a streaming turn without marking it complete.
 
         The active version stays ``streaming`` so a backend restart can turn it
         into an ``interrupted`` reply instead of leaving a blank message.
+        ``reasoning_steps=None`` leaves the stored steps untouched.
         """
-        row = await self._fetchone(
-            "SELECT active_version_id FROM messages WHERE id = ?", (message_id,)
-        )
-        version_id = (row or {}).get("active_version_id") or ""
+        if version_id is None:
+            row = await self._fetchone(
+                "SELECT active_version_id FROM messages WHERE id = ?", (message_id,)
+            )
+            version_id = (row or {}).get("active_version_id") or ""
         encrypted_content = self._encrypt(content)
         encrypted_reasoning = self._encrypt(reasoning)
         encrypted_tools = self._encrypt(_json(tool_events or []))
+        steps_sql = ", reasoning_steps = ?" if reasoning_steps is not None else ""
+        steps_value = (self._encrypt(_json(reasoning_steps)),) if reasoning_steps is not None else ()
         await self.conn.execute(
-            """UPDATE messages
-               SET content = ?, reasoning = ?, tool_events = ?, duration_ms = ?
-               WHERE id = ?""",
+            f"""UPDATE messages
+               SET content = ?, reasoning = ?, tool_events = ?, duration_ms = ?{steps_sql}
+               WHERE id = ?""",  # noqa: S608 - fixed fragment only
             (
                 encrypted_content,
                 encrypted_reasoning,
                 encrypted_tools,
                 duration_ms,
+                *steps_value,
                 message_id,
             ),
         )
         if version_id:
             await self.conn.execute(
-                """UPDATE message_versions
+                f"""UPDATE message_versions
                    SET content = ?, reasoning = ?, tool_events = ?, duration_ms = ?,
-                       status = 'streaming'
-                   WHERE id = ?""",
+                       status = 'streaming'{steps_sql}
+                   WHERE id = ?""",  # noqa: S608 - fixed fragment only
                 (
                     encrypted_content,
                     encrypted_reasoning,
                     encrypted_tools,
                     duration_ms,
+                    *steps_value,
                     version_id,
                 ),
             )
         await self.conn.commit()
 
-    async def set_message_status(self, message_id: str, status: str) -> None:
+    async def set_message_status(
+        self, message_id: str, status: str, version_id: str | None = None
+    ) -> None:
         """Update only the active version's status."""
         if status not in {"complete", "streaming", "error", "interrupted"}:
             return
-        row = await self._fetchone(
-            "SELECT active_version_id FROM messages WHERE id = ?", (message_id,)
-        )
-        version_id = (row or {}).get("active_version_id") or ""
+        if version_id is None:
+            row = await self._fetchone(
+                "SELECT active_version_id FROM messages WHERE id = ?", (message_id,)
+            )
+            version_id = (row or {}).get("active_version_id") or ""
         if version_id:
             await self.conn.execute(
                 "UPDATE message_versions SET status = ? WHERE id = ?",
                 (status, version_id),
             )
             await self.conn.commit()
+
+    async def set_node_status(self, version_id: str, status: str) -> None:
+        """Update one tree node's status (used when a run fails to start)."""
+        if status not in {"complete", "streaming", "error", "interrupted"}:
+            return
+        await self.conn.execute(
+            "UPDATE message_versions SET status = ? WHERE id = ?", (status, version_id)
+        )
+        await self.conn.commit()
 
     async def set_message_content(self, message_id: str, content: str) -> None:
         row = await self._fetchone(
@@ -1028,11 +1278,116 @@ class Database:
             )
         await self.conn.commit()
 
+    async def _append_version(
+        self,
+        message_id: str,
+        *,
+        content: str = "",
+        reasoning: str = "",
+        reasoning_steps: list[dict] | None = None,
+        tool_events: list[dict] | None = None,
+        attachments: list[dict] | None = None,
+        duration_ms: int = 0,
+        model: str = "",
+        provider: str = "",
+        model_label: str = "",
+        finish_reason: str = "",
+        truncated: bool = False,
+        status: str = "complete",
+        source: str = "edit",
+        reply_to_version_id: str = "",
+        parent_version_id: str = "",
+        depth: int = 0,
+    ) -> str:
+        """Insert the next version row for a slot and return its id (no commit)."""
+        version_id = new_id("v")
+        # Allocate the next version number inside the same INSERT so concurrent
+        # edits to one message cannot race on MAX(version) and collide on the
+        # (message_id, version) uniqueness constraint. SQLite serializes writers,
+        # so the second concurrent insert sees the first's row and bumps the
+        # version instead of duplicating it.
+        await self.conn.execute(
+            """INSERT INTO message_versions
+               (id,message_id,version,content,reasoning,reasoning_steps,tool_events,attachments,
+                duration_ms,model,provider,model_label,finish_reason,truncated,
+                status,source,reply_to_version_id,parent_version_id,depth,created_at)
+               SELECT ?, ?,
+                      COALESCE((SELECT MAX(version) FROM message_versions
+                                WHERE message_id = ?), 0) + 1,
+                      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?""",
+            (
+                version_id,
+                message_id,
+                message_id,
+                self._encrypt(content),
+                self._encrypt(reasoning),
+                self._encrypt(_json(reasoning_steps or [])),
+                self._encrypt(_json(tool_events or [])),
+                self._encrypt(_json(attachments or [])),
+                duration_ms,
+                model,
+                provider,
+                model_label,
+                finish_reason,
+                1 if truncated else 0,
+                status,
+                source,
+                reply_to_version_id,
+                parent_version_id,
+                depth,
+                now(),
+            ),
+        )
+        return version_id
+
+    async def _mirror_slot(
+        self,
+        message_id: str,
+        version_id: str,
+        *,
+        content: str = "",
+        reasoning: str = "",
+        reasoning_steps: list[dict] | None = None,
+        tool_events: list[dict] | None = None,
+        attachments: list[dict] | None = None,
+        duration_ms: int = 0,
+        model: str = "",
+        provider: str = "",
+        model_label: str = "",
+        finish_reason: str = "",
+        truncated: bool = False,
+    ) -> None:
+        """Point a slot's legacy mirror columns at one of its versions (no commit)."""
+        await self.conn.execute(
+            """UPDATE messages SET content = ?, reasoning = ?, reasoning_steps = ?,
+                   tool_events = ?,
+                   attachments = ?, duration_ms = ?, model = ?, provider = ?,
+                   model_label = ?, finish_reason = ?, truncated = ?,
+                   active_version_id = ?
+               WHERE id = ?""",
+            (
+                self._encrypt(content),
+                self._encrypt(reasoning),
+                self._encrypt(_json(reasoning_steps or [])),
+                self._encrypt(_json(tool_events or [])),
+                self._encrypt(_json(attachments or [])),
+                duration_ms,
+                model,
+                provider,
+                model_label,
+                finish_reason,
+                1 if truncated else 0,
+                version_id,
+                message_id,
+            ),
+        )
+
     async def create_message_version(
         self,
         message_id: str,
         content: str = "",
-        reasoning: str = "",
+        reasoning: str | None = None,
+        reasoning_steps: list[dict] | None = None,
         tool_events: list[dict] | None = None,
         attachments: list[dict] | None = None,
         duration_ms: int = 0,
@@ -1046,12 +1401,24 @@ class Database:
         finish_reason: str | None = None,
         truncated: bool | None = None,
     ) -> dict | None:
-        """Append a new version to a message and optionally make it active."""
+        """Append a new version to a message and optionally make it active.
+
+        Legacy slot-level helper kept for internal/test seeding. The tree
+        operations (edit-resend / regenerate / switch) have dedicated
+        methods below. Unspecified reasoning/tool events inherit the slot's
+        current active version instead of being wiped.
+        """
         message = await self.get_message(message_id)
         if message is None:
             return None
         if attachments is None:
             attachments = message.get("attachments") or []
+        if reasoning is None:
+            reasoning = message.get("reasoning") or ""
+        if reasoning_steps is None:
+            reasoning_steps = message.get("reasoning_steps") or []
+        if tool_events is None:
+            tool_events = message.get("tool_events") or []
         if source not in {"original", "edit", "regenerate", "draft"}:
             source = "edit"
         if status not in {"complete", "streaming", "error", "interrupted"}:
@@ -1066,66 +1433,57 @@ class Database:
             model_label = message.get("model_label") or ""
         if finish_reason is None:
             finish_reason = ""
-        truncated_flag = 1 if truncated else 0
-        version_id = new_id("v")
-        stamp = now()
-        # Allocate the next version number inside the same INSERT so concurrent
-        # edits to one message cannot race on MAX(version) and collide on the
-        # (message_id, version) uniqueness constraint. SQLite serializes writers,
-        # so the second concurrent insert sees the first's row and bumps the
-        # version instead of duplicating it.
-        await self.conn.execute(
-            """INSERT INTO message_versions
-               (id,message_id,version,content,reasoning,tool_events,attachments,
-                duration_ms,model,provider,model_label,finish_reason,truncated,
-                status,source,reply_to_version_id,created_at)
-               SELECT ?, ?,
-                      COALESCE((SELECT MAX(version) FROM message_versions
-                                WHERE message_id = ?), 0) + 1,
-                      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?""",
-            (
-                version_id,
-                message_id,
-                message_id,
-                self._encrypt(content),
-                self._encrypt(reasoning),
-                self._encrypt(_json(tool_events or [])),
-                self._encrypt(_json(attachments)),
-                duration_ms,
-                model,
-                provider,
-                model_label,
-                finish_reason,
-                truncated_flag,
-                status,
-                source,
-                reply_to_version_id,
-                stamp,
-            ),
+        truncated_flag = bool(truncated)
+        # Tree parent: an explicit reply target wins; otherwise follow the
+        # current active version's parent so the new node stays a sibling.
+        parent_version_id = reply_to_version_id
+        if not parent_version_id:
+            active_node = await self.get_message_version(message.get("active_version_id") or "")
+            parent_version_id = (active_node or {}).get("parent_version_id") or ""
+        depth = 0
+        if parent_version_id:
+            parent_row = await self._fetchone(
+                "SELECT depth FROM message_versions WHERE id = ?", (parent_version_id,)
+            )
+            depth = int((parent_row or {}).get("depth") or 0) + 1
+        version_id = await self._append_version(
+            message_id,
+            content=content,
+            reasoning=reasoning,
+            reasoning_steps=reasoning_steps,
+            tool_events=tool_events,
+            attachments=attachments,
+            duration_ms=duration_ms,
+            model=model,
+            provider=provider,
+            model_label=model_label,
+            finish_reason=finish_reason,
+            truncated=truncated_flag,
+            status=status,
+            source=source,
+            reply_to_version_id=reply_to_version_id,
+            parent_version_id=parent_version_id,
+            depth=depth,
         )
         if activate:
-            await self.conn.execute(
-                """UPDATE messages SET content = ?, reasoning = ?, tool_events = ?,
-                       attachments = ?, duration_ms = ?, model = ?, provider = ?,
-                       model_label = ?, finish_reason = ?, truncated = ?,
-                       active_version_id = ?
-                   WHERE id = ?""",
-                (
-                    self._encrypt(content),
-                    self._encrypt(reasoning),
-                    self._encrypt(_json(tool_events or [])),
-                    self._encrypt(_json(attachments)),
-                    duration_ms,
-                    model,
-                    provider,
-                    model_label,
-                    finish_reason,
-                    truncated_flag,
-                    version_id,
-                    message_id,
-                ),
+            await self._mirror_slot(
+                message_id,
+                version_id,
+                content=content,
+                reasoning=reasoning,
+                reasoning_steps=reasoning_steps,
+                tool_events=tool_events,
+                attachments=attachments,
+                duration_ms=duration_ms,
+                model=model,
+                provider=provider,
+                model_label=model_label,
+                finish_reason=finish_reason,
+                truncated=truncated_flag,
             )
         await self.conn.commit()
+        if activate:
+            await self._move_leaf(message["chat_id"], version_id)
         await self.touch_chat(message["chat_id"])
         return await self.get_message(message_id)
 
@@ -1135,7 +1493,8 @@ class Database:
         if version is None or version["message_id"] != message_id:
             return None
         await self.conn.execute(
-            """UPDATE messages SET content = ?, reasoning = ?, tool_events = ?,
+            """UPDATE messages SET content = ?, reasoning = ?, reasoning_steps = ?,
+                   tool_events = ?,
                    attachments = ?, duration_ms = ?, model = ?, provider = ?,
                    model_label = ?, finish_reason = ?, truncated = ?,
                    active_version_id = ?
@@ -1143,6 +1502,7 @@ class Database:
             (
                 self._encrypt(version.get("content") or ""),
                 self._encrypt(version.get("reasoning") or ""),
+                self._encrypt(_json(version.get("reasoning_steps") or [])),
                 self._encrypt(_json(version.get("tool_events") or [])),
                 self._encrypt(_json(version.get("attachments") or [])),
                 version.get("duration_ms") or 0,
@@ -1157,6 +1517,430 @@ class Database:
         )
         await self.conn.commit()
         return await self.get_message(message_id)
+
+    # ------------------------------------------------------------ tree reads
+    async def _joined_node(self, version_id: str) -> dict | None:
+        """One version row plus its slot's role/chat, decrypted."""
+        row = await self._fetchone(
+            "SELECT v.*, m.role AS role, m.chat_id AS slot_chat_id"
+            " FROM message_versions v JOIN messages m ON m.id = v.message_id"
+            " WHERE v.id = ?",
+            (version_id,),
+        )
+        return self._decrypt_version(row)
+
+    async def _move_leaf(self, chat_id: str, node_id: str) -> None:
+        """Point the chat at a new branch tip and remember the way down.
+
+        Every ancestor's ``last_active_child_id`` is updated to the child on
+        the path to the new leaf, so switching back into a subtree later
+        lands where the user left it instead of its newest branch.
+        """
+        chain: list[str] = []
+        cursor = node_id
+        seen: set[str] = set()
+        while cursor and cursor not in seen:
+            seen.add(cursor)
+            row = await self._fetchone(
+                "SELECT parent_version_id FROM message_versions WHERE id = ?", (cursor,)
+            )
+            if row is None:
+                break
+            chain.append(cursor)
+            cursor = row.get("parent_version_id") or ""
+        await self.conn.execute(
+            "UPDATE chats SET active_leaf_version_id = ? WHERE id = ?", (node_id, chat_id)
+        )
+        for index in range(len(chain) - 1, 0, -1):
+            await self.conn.execute(
+                "UPDATE message_versions SET last_active_child_id = ? WHERE id = ?",
+                (chain[index - 1], chain[index]),
+            )
+        await self.conn.commit()
+
+    async def set_active_leaf(self, chat_id: str, node_id: str) -> None:
+        await self._move_leaf(chat_id, node_id)
+
+    async def siblings_for(self, node: dict) -> list[dict]:
+        """Versions sharing this node's slot *and* parent (its branch rivals)."""
+        rows = await self._fetchall(
+            "SELECT * FROM message_versions WHERE message_id = ? AND parent_version_id = ?"
+            " ORDER BY created_at ASC, version ASC, rowid ASC",
+            (node.get("message_id") or "", node.get("parent_version_id") or ""),
+        )
+        return [self._decrypt_version(row) for row in rows]  # type: ignore[misc]
+
+    @staticmethod
+    def _sibling_preview(node: dict) -> str:
+        for text in (node.get("content") or "", node.get("reasoning") or ""):
+            collapsed = " ".join(str(text).split())
+            if collapsed:
+                return collapsed[:200]
+        tools = [
+            str(event.get("name"))
+            for event in (node.get("tool_events") or [])
+            if isinstance(event, dict) and event.get("name")
+        ]
+        if tools:
+            return f"Used {', '.join(tools)}"[:200]
+        return "Empty version"
+
+    def _sibling_entry(self, node: dict, index: int) -> dict:
+        preview = self._sibling_preview(node)
+        return {
+            "id": node.get("id") or "",
+            "index": index,
+            "version": node.get("version") or index,
+            "content": preview,
+            "reasoning": "",
+            "tool_events": [],
+            "attachments": [],
+            "preview": preview,
+            "source": node.get("source") or "original",
+            "status": node.get("status") or "complete",
+            "created_at": node.get("created_at") or "",
+            "model": node.get("model") or "",
+            "provider": node.get("provider") or "",
+            "model_label": node.get("model_label") or "",
+            "parent_version_id": node.get("parent_version_id") or "",
+        }
+
+    async def sibling_entries(self, node: dict) -> list[dict]:
+        siblings = await self.siblings_for(node)
+        return [self._sibling_entry(row, index + 1) for index, row in enumerate(siblings)]
+
+    async def _nodes_to_messages(self, nodes: list[dict], chat_id: str) -> list[dict]:
+        messages: list[dict] = []
+        for node in nodes:
+            siblings = await self.siblings_for(node)
+            index = next(
+                (i for i, row in enumerate(siblings) if row.get("id") == node.get("id")),
+                len(siblings),
+            )
+            entries = [
+                self._sibling_entry(row, position + 1)
+                for position, row in enumerate(siblings)
+            ]
+            messages.append(
+                {
+                    "id": node.get("message_id") or "",
+                    "node_id": node.get("id") or "",
+                    "chat_id": chat_id,
+                    "role": node.get("role") or "",
+                    "content": node.get("content") or "",
+                    "reasoning": node.get("reasoning") or "",
+                    "tool_events": node.get("tool_events") or [],
+                    "attachments": node.get("attachments") or [],
+                    "duration_ms": node.get("duration_ms") or 0,
+                    "model": node.get("model") or "",
+                    "provider": node.get("provider") or "",
+                    "model_label": node.get("model_label") or "",
+                    "finish_reason": node.get("finish_reason") or "",
+                    "truncated": bool(node.get("truncated") or 0),
+                    "status": node.get("status") or "complete",
+                    "source": node.get("source") or "original",
+                    "version": node.get("version") or 1,
+                    "active_version_id": node.get("id") or "",
+                    "version_id": node.get("id") or "",
+                    "parent_version_id": node.get("parent_version_id") or "",
+                    "reply_to_version_id": node.get("reply_to_version_id")
+                    or (node.get("parent_version_id") or ""),
+                    "seq": int(node.get("depth") or 0) + 1,
+                    "created_at": node.get("created_at") or "",
+                    "sibling_index": index + 1,
+                    "sibling_count": len(siblings),
+                    "siblings": entries,
+                    "versions": entries,
+                }
+            )
+        return messages
+
+    async def get_node_message(self, node_id: str) -> dict | None:
+        node = await self._joined_node(node_id)
+        if node is None:
+            return None
+        messages = await self._nodes_to_messages([node], node.get("slot_chat_id") or "")
+        return messages[0] if messages else None
+
+    async def path_nodes(
+        self, chat_id: str, leaf_id: str | None = None, max_nodes: int | None = None
+    ) -> list[dict]:
+        """Root-to-leaf version rows (joined with role), oldest first."""
+        if leaf_id is None:
+            chat = await self.get_chat(chat_id)
+            leaf_id = (chat or {}).get("active_leaf_version_id") or ""
+        nodes: list[dict] = []
+        cursor = leaf_id or ""
+        seen: set[str] = set()
+        while cursor and cursor not in seen:
+            if max_nodes is not None and len(nodes) >= max_nodes:
+                break
+            seen.add(cursor)
+            node = await self._joined_node(cursor)
+            if node is None:
+                break
+            nodes.append(node)
+            cursor = node.get("parent_version_id") or ""
+        nodes.reverse()
+        return nodes
+
+    async def get_path_messages(self, chat_id: str) -> list[dict]:
+        return await self._nodes_to_messages(await self.path_nodes(chat_id), chat_id)
+
+    async def list_path_page(
+        self, chat_id: str, limit: int, before_node_id: str | None = None
+    ) -> tuple[list[dict], bool, str | None]:
+        """One page ending at the leaf (or above ``before_node_id``)."""
+        start = ""
+        if before_node_id:
+            anchor = await self._fetchone(
+                "SELECT parent_version_id FROM message_versions WHERE id = ?",
+                (before_node_id,),
+            )
+            if anchor is None:
+                return [], False, None
+            start = anchor.get("parent_version_id") or ""
+        else:
+            chat = await self.get_chat(chat_id)
+            start = (chat or {}).get("active_leaf_version_id") or ""
+        collected: list[dict] = []
+        cursor = start
+        seen: set[str] = set()
+        while cursor and cursor not in seen and len(collected) <= limit:
+            seen.add(cursor)
+            node = await self._joined_node(cursor)
+            if node is None:
+                break
+            collected.append(node)
+            cursor = node.get("parent_version_id") or ""
+        has_older = len(collected) > limit
+        page = list(reversed(collected[:limit]))
+        messages = await self._nodes_to_messages(page, chat_id)
+        token = None
+        if has_older and page:
+            token = f"{int(page[0].get('depth') or 0)}:{page[0].get('id') or ''}"
+        return messages, has_older, token
+
+    async def get_leaf_node(self, chat_id: str) -> dict | None:
+        chat = await self.get_chat(chat_id)
+        leaf_id = (chat or {}).get("active_leaf_version_id") or ""
+        if not leaf_id:
+            return None
+        return await self._joined_node(leaf_id)
+
+    async def node_on_path(self, chat_id: str, node_id: str) -> bool:
+        chat = await self.get_chat(chat_id)
+        cursor = (chat or {}).get("active_leaf_version_id") or ""
+        seen: set[str] = set()
+        while cursor and cursor not in seen:
+            if cursor == node_id:
+                return True
+            seen.add(cursor)
+            row = await self._fetchone(
+                "SELECT parent_version_id FROM message_versions WHERE id = ?", (cursor,)
+            )
+            if row is None:
+                return False
+            cursor = row.get("parent_version_id") or ""
+        return False
+
+    async def descend_from(self, node_id: str) -> str:
+        """Deepest node below this one, following last-active-child links.
+
+        Falls back to the newest child at any level with no recorded link
+        (e.g. branches created before last-active tracking on a node).
+        """
+        cursor = node_id
+        seen: set[str] = {cursor}
+        while True:
+            row = await self._fetchone(
+                "SELECT parent_version_id, last_active_child_id"
+                " FROM message_versions WHERE id = ?",
+                (cursor,),
+            )
+            if row is None:
+                return cursor
+            nxt = row.get("last_active_child_id") or ""
+            if nxt and nxt not in seen:
+                child = await self._fetchone(
+                    "SELECT parent_version_id FROM message_versions WHERE id = ?", (nxt,)
+                )
+                if child and (child.get("parent_version_id") or "") == cursor:
+                    seen.add(nxt)
+                    cursor = nxt
+                    continue
+            child_row = await self._fetchone(
+                "SELECT id FROM message_versions WHERE parent_version_id = ?"
+                " ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (cursor,),
+            )
+            if child_row is None or child_row["id"] in seen:
+                return cursor
+            seen.add(child_row["id"])
+            cursor = child_row["id"]
+
+    async def switch_branch(self, chat_id: str, target_node_id: str) -> str | None:
+        """Move the leaf into the target sibling's subtree; return the new leaf."""
+        node = await self._joined_node(target_node_id)
+        if node is None:
+            return None
+        slot = await self.get_message(node.get("message_id") or "")
+        if slot is None or slot.get("chat_id") != chat_id:
+            return None
+        path = await self.path_nodes(chat_id)
+        current = next(
+            (row for row in path if row.get("message_id") == node.get("message_id")), None
+        )
+        if current is None:
+            raise ValueError("That message is not on the current branch.")
+        if (node.get("parent_version_id") or "") != (current.get("parent_version_id") or ""):
+            raise ValueError("That version belongs to a different branch point.")
+        new_leaf = await self.descend_from(target_node_id)
+        await self._move_leaf(chat_id, new_leaf)
+        await self.touch_chat(chat_id)
+        return new_leaf
+
+    async def create_regenerate_node(
+        self, chat_id: str, *, model: str = "", provider: str = "", model_label: str = ""
+    ) -> dict | None:
+        """New sibling reply at the leaf (the only regeneration entry point)."""
+        leaf = await self.get_leaf_node(chat_id)
+        if leaf is None:
+            return None
+        if leaf.get("role") == "user":
+            created = await self.add_message(
+                chat_id,
+                "assistant",
+                "",
+                source="regenerate",
+                reply_to_version_id=leaf.get("id") or "",
+                status="streaming",
+                model=model,
+                provider=provider,
+                model_label=model_label,
+            )
+            return await self._joined_node(created.get("active_version_id") or "")
+        if leaf.get("role") != "assistant":
+            return None
+        parent = leaf.get("parent_version_id") or ""
+        version_id = await self._append_version(
+            leaf.get("message_id") or "",
+            content="",
+            source="regenerate",
+            status="streaming",
+            reply_to_version_id=parent,
+            parent_version_id=parent,
+            depth=int(leaf.get("depth") or 0),
+            model=model,
+            provider=provider,
+            model_label=model_label,
+        )
+        await self._mirror_slot(
+            leaf.get("message_id") or "",
+            version_id,
+            content="",
+            model=model,
+            provider=provider,
+            model_label=model_label,
+        )
+        await self.conn.commit()
+        await self._move_leaf(chat_id, version_id)
+        await self.touch_chat(chat_id)
+        return await self._joined_node(version_id)
+
+    async def create_edit_resend(
+        self,
+        chat_id: str,
+        user_node_id: str,
+        content: str,
+        attachments: list[dict],
+        *,
+        model: str = "",
+        provider: str = "",
+        model_label: str = "",
+    ) -> tuple[dict, dict]:
+        """Sibling user node + fresh reply, rewinding the leaf to the reply.
+
+        The old node and everything after it stay untouched on their branch.
+        The reply reuses the following assistant slot when the edited prompt
+        had one on the current path, so slot identity (and therefore the
+        streaming target) survives the rewind.
+        """
+        original = await self._joined_node(user_node_id)
+        assert original is not None  # validated by the route
+        parent = original.get("parent_version_id") or ""
+        user_version_id = await self._append_version(
+            original.get("message_id") or "",
+            content=content,
+            attachments=attachments,
+            source="edit",
+            status="complete",
+            parent_version_id=parent,
+            depth=int(original.get("depth") or 0),
+            model=original.get("model") or "",
+            provider=original.get("provider") or "",
+            model_label=original.get("model_label") or "",
+        )
+        await self._mirror_slot(
+            original.get("message_id") or "",
+            user_version_id,
+            content=content,
+            attachments=attachments,
+            model=original.get("model") or "",
+            provider=original.get("provider") or "",
+            model_label=original.get("model_label") or "",
+        )
+        path = await self.path_nodes(chat_id)
+        index = next(
+            (i for i, row in enumerate(path) if row.get("id") == user_node_id), -1
+        )
+        old_reply = None
+        if 0 <= index < len(path) - 1:
+            candidate = path[index + 1]
+            if (candidate.get("parent_version_id") or "") == user_node_id:
+                old_reply = candidate
+        if old_reply is not None:
+            assistant_version_id = await self._append_version(
+                old_reply.get("message_id") or "",
+                content="",
+                source="regenerate",
+                status="streaming",
+                reply_to_version_id=user_version_id,
+                parent_version_id=user_version_id,
+                depth=int(original.get("depth") or 0) + 1,
+                model=model,
+                provider=provider,
+                model_label=model_label,
+            )
+            await self._mirror_slot(
+                old_reply.get("message_id") or "",
+                assistant_version_id,
+                content="",
+                model=model,
+                provider=provider,
+                model_label=model_label,
+            )
+            await self.conn.commit()
+            await self._move_leaf(chat_id, assistant_version_id)
+            await self.touch_chat(chat_id)
+        else:
+            await self.conn.commit()
+            created = await self.add_message(
+                chat_id,
+                "assistant",
+                "",
+                source="regenerate",
+                reply_to_version_id=user_version_id,
+                status="streaming",
+                model=model,
+                provider=provider,
+                model_label=model_label,
+            )
+            assistant_version_id = created.get("active_version_id") or ""
+        user_node = await self._joined_node(user_version_id)
+        assistant_node = await self._joined_node(assistant_version_id)
+        assert user_node is not None and assistant_node is not None
+        return user_node, assistant_node
 
     async def list_message_versions(self, message_id: str) -> list[dict]:
         versions = await self._versions_for([message_id])

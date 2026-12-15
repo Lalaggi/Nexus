@@ -66,9 +66,9 @@ React + TypeScript + Vite, packaged with Capacitor for Android.
 | `useGesture.ts` | Drag-follow touch gesture hook |
 | `types.ts` | TypeScript interfaces (Chat, Message, ToolEvent, SettingsSnapshot, ...) |
 | `styles.css` | Global styles |
-| `components/` | `ChatView`, `MessageView`, `Composer`, `Sidebar`, `SettingsDialog`, `TasksPanel`, `ToolTimeline`, `VersionSwitcher`, `FilePreview`, `Markdown`, `Connect`, `Login`, `Welcome`, `Brandmark`, `NexusIcons` |
+| `components/` | `ChatView`, `MessageView`, `Composer`, `Sidebar`, `SettingsDialog`, `TasksPanel`, `ToolTimeline`, `BranchSwitcher`, `FilePreview`, `Markdown`, `Connect`, `Login`, `Welcome`, `Brandmark`, `NexusIcons` |
 
-`ChatView` uses TanStack Virtual to mount a measured window of messages. The chat route pages history by `(seq, id)` and decrypts message and version data only for the requested page. Loaded pages stay in the client's transcript state, so scrolling back through them needs no request.
+`ChatView` uses TanStack Virtual to mount a measured window of messages. The chat route pages history along the active branch path by a `"<depth>:<node_id>"` cursor and decrypts only the requested page's nodes (inactive branches are not sent). Loaded pages stay in the client's transcript state, so scrolling back through them needs no request.
 
 ## Data flow — one chat turn
 
@@ -76,8 +76,17 @@ React + TypeScript + Vite, packaged with Capacitor for Android.
 2. Backend resolves the chat's model/provider against the model catalog (`model_catalog` table), creates the user message and a `streaming` assistant message, and registers a backend-owned run in `RunRegistry`.
 3. `agent.run_turn` builds context from the database (recent window, up to 350k chars, ≤70 messages, ≤6 images). Earlier assistant turns are replayed with their reasoning, tool calls, and tool results, and the persisted goal/task list is added to the system prompt, so a continuation does not restart from a blank slate. The system prompt also carries user notes and custom instructions.
 4. On tool calls, the backend executes the tool, emits `tool_call`/`tool_result` SSE events, appends tool messages to the context, and continues the loop (up to `max_tool_steps`). When the budget is exhausted, the final answer is a handoff that names what is done, what remains, and the next step; the tool results are persisted for the next turn.
-5. While streaming, the run persists partial content, reasoning, and tool events every couple of seconds and at tool boundaries. On completion, `update_message` writes the active version with `complete`, `error`, or `interrupted`, a title is generated on the first turn, and a `done` event is emitted with version info.
-6. Frontend renders deltas, reasoning, tool events, and the version switcher. If the socket drops, it reattaches with the last seen `seq` (or a snapshot) instead of failing the turn.
+5. While streaming, the run persists partial content, reasoning, and tool events every couple of seconds and at tool boundaries. On completion, `update_message` writes the run's branch node with `complete`, `error`, or `interrupted`, a title is generated on the first turn, and a `done` event is emitted with version info.
+6. Frontend renders deltas, reasoning, tool events, and the branch switcher. If the socket drops, it reattaches with the last seen `seq` (or a snapshot) instead of failing the turn.
+
+### Reasoning continuation
+
+Providers disagree on how prior reasoning must be handed back, so Nexus stores it at the granularity providers require — per streamed step, alongside the tool calls that step produced:
+
+- **Capture** (`providers.extract_delta`): the scalar reasoning text plus the field it arrived under (`reasoning_content` / `reasoning` / `reasoning_text`, first non-empty wins), and the structured `reasoning_details` fragments. Fragments are sanitized to the known dialects (OpenRouter `reasoning.text`/`reasoning.summary`/`reasoning.encrypted`; bare Kimi `summary`/`encrypted`) — unknown types are dropped at the boundary — then merged per step: consecutive same-kind text/summary deltas accumulate (a late `signature` fills in), encrypted entries never merge, and conflicting id/index/format/signature starts a new entry. This follows OpenCode's OpenAI Chat protocol handling.
+- **Storage**: each step records `{text, reasoning, reasoning_field, reasoning_details, tool_call_ids}` in the encrypted-at-rest `reasoning_steps` column on `messages`/`message_versions`. The flat `reasoning` string remains the UI/display text. Steps are not exposed in chat API payloads.
+- **Intra-turn**: the reasoning that produced a tool call is echoed on the same assistant message as its `tool_calls`, verbatim — DeepSeek thinking+tools requires `reasoning_content` here, Claude/OpenRouter require the signed or encrypted `reasoning_details` block alongside its tool calls.
+- **Cross-turn gating** (`agent._assistant_history_messages`, following OpenCode's same-model replay rule and LibreChat's DeepSeek replay): native fields replay only when the target provider *and* model match the turn's recorded provenance (encrypted blobs and signatures belong to the producing model/account; other endpoints drop or reject them). A DeepSeek target reconstructs `reasoning_content` from readable text. Any other model switch drops native fields and falls back to the labelled plaintext digest in the final answer. Rows without steps (pre-dating this change) always use the legacy fallback. Tool-call ids and per-step grouping/order are preserved in all paths; steps that cannot be matched to their tool events fall back wholesale.
 
 ## Background-safe runs
 
@@ -91,7 +100,7 @@ Because the registry is in-process, run this app with a single Uvicorn worker, w
 
 ## Database
 
-SQLite with WAL journal, foreign keys, and secure_delete. Tables: `chats`, `messages`, `message_versions`, `tasks`, `uploads`, `settings`, `user_notes`, `custom_models`, `model_catalog`, `provider_accounts`, `integration_events`. Sensitive columns are encrypted at rest. Migrations run on startup (duration_ms column, message_versions table, plaintext encryption, model_catalog table, provider_accounts migration).
+SQLite with WAL journal, foreign keys, and secure_delete. Tables: `chats`, `messages`, `message_versions`, `tasks`, `uploads`, `settings`, `user_notes`, `custom_models`, `model_catalog`, `provider_accounts`, `integration_events`. Sensitive columns are encrypted at rest. Migrations run on startup (duration_ms column, message_versions table, tree parent/depth/leaf backfill, plaintext encryption, model_catalog table, provider_accounts migration).
 
 ### Providers and accounts
 
@@ -114,7 +123,7 @@ Nexus is model-agnostic. Available models live in the `model_catalog` table (`pr
 
 ## Versioning
 
-Messages are versioned: `messages.active_version_id` points to a row in `message_versions`. Edits and regenerates append versions (`source`: `original`/`edit`/`regenerate`/`draft`); `reply_to_version_id` links an assistant reply to the user version it answered, so switching either side of an edited turn moves both together.
+Conversations are trees: each row in `message_versions` is a node with `parent_version_id`, `depth`, and `last_active_child_id`; siblings share a parent, and `chats.active_leaf_version_id` is the visible branch tip. The transcript and `build_context` follow the root→leaf path only. Editing a user node creates a sibling user node plus a fresh assistant sibling and rewinds the leaf (`create_edit_resend`); regenerating appends a sibling reply at the leaf only; switching branches descends via `last_active_child_id` (falling back to the newest child). `messages` slots/`seq`/`active_version_id` are kept as a legacy mirror of each slot's newest version. Assistant messages cannot be edited, and rewinding never rolls back tool side effects (tasks, files, sandbox, email) — the editor warns when the rewound span ran tools. Every generation uses the composer-selected model; the chat's stored model only re-seeds the composer on open (sends persist it back, regenerates/edits do not), and each assistant node records its own model/provider provenance for display.
 
 ## Config layout
 

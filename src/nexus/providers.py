@@ -22,7 +22,7 @@ import asyncio
 import inspect
 import json
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Awaitable, Callable
+from typing import Any, AsyncIterator, Awaitable, Callable, NamedTuple
 
 import httpx
 
@@ -941,16 +941,226 @@ def _error_detail(body: str) -> str:
     return body[:600]
 
 
-def extract_delta(chunk: dict) -> tuple[str, str, list[dict], str | None, dict | None]:
-    """Return (text, reasoning, tool_call_deltas, finish_reason, usage)."""
+class StreamDelta(NamedTuple):
+    """One decoded provider stream chunk.
+
+    ``reasoning`` is the scalar reasoning text (first observed non-empty of
+    ``reasoning_content`` / ``reasoning`` / ``reasoning_text``, in that order —
+    the preference OpenCode's OpenAI Chat protocol uses) and
+    ``reasoning_field`` names which field it arrived under, so replay can put
+    it back under the same name. ``reasoning_details`` carries the structured
+    fragments (OpenRouter ``reasoning.text`` / ``reasoning.summary`` /
+    ``reasoning.encrypted`` and the bare Kimi ``summary`` / ``encrypted``
+    dialect) exactly as received; encrypted/signed entries are opaque state
+    that must be echoed verbatim, never interpreted.
+    """
+
+    text: str
+    reasoning: str
+    reasoning_field: str | None
+    tool_calls: list[dict]
+    finish_reason: str | None
+    usage: dict | None
+    reasoning_details: list[dict]
+
+
+_REASONING_FIELDS = ("reasoning_content", "reasoning", "reasoning_text")
+_KNOWN_DETAIL_TYPES = {
+    "reasoning.text",
+    "reasoning.summary",
+    "reasoning.encrypted",
+    "summary",
+    "encrypted",
+}
+_MERGEABLE_DETAIL_TYPES = {"reasoning.text", "reasoning.summary", "summary"}
+
+
+def _sanitize_reasoning_detail(detail: Any) -> dict | None:
+    """Keep a reasoning detail only if it matches a known dialect shape.
+
+    Unknown types and wrongly-typed known fields are dropped at the boundary
+    (OpenCode's protocol decode does the same) rather than stored and echoed
+    to a provider that would reject them. OpenRouter ``reasoning.*`` details
+    keep every other field they arrived with — they must replay unmodified,
+    ``index`` included.
+    """
+    if not isinstance(detail, dict):
+        return None
+    dtype = detail.get("type")
+    if dtype not in _KNOWN_DETAIL_TYPES:
+        return None
+
+    def _str_field(name: str, *, required: bool = False) -> bool:
+        value = detail.get(name)
+        if value is None:
+            return not required
+        return isinstance(value, str)
+
+    def _opt_str_field(name: str) -> bool:
+        value = detail.get(name)
+        return value is None or isinstance(value, str)
+
+    if dtype == "reasoning.text":
+        if not _str_field("text") or not _opt_str_field("signature") or not _opt_str_field("id"):
+            return None
+    elif dtype == "reasoning.summary":
+        if not _str_field("summary") or not _opt_str_field("signature") or not _opt_str_field("id"):
+            return None
+    elif dtype == "reasoning.encrypted":
+        if not _str_field("data", required=True) or not _opt_str_field("id"):
+            return None
+    elif dtype == "summary":
+        if not _str_field("summary", required=True):
+            return None
+    elif dtype == "encrypted":
+        if not _str_field("encrypted", required=True):
+            return None
+    index = detail.get("index")
+    if index is not None and (isinstance(index, bool) or not isinstance(index, (int, float))):
+        return None
+    return dict(detail)
+
+
+def sanitize_reasoning_details(details: Any) -> list[dict]:
+    if not isinstance(details, list):
+        return []
+    return [clean for detail in details if (clean := _sanitize_reasoning_detail(detail)) is not None]
+
+
+def _detail_conflicts(previous: dict, current: dict) -> bool:
+    for key in ("id", "index", "format"):
+        before, after = previous.get(key), current.get(key)
+        if before is not None and after is not None and before != after:
+            return True
+    before_sig, after_sig = previous.get("signature"), current.get("signature")
+    return bool(before_sig and after_sig and before_sig != after_sig)
+
+
+def merge_reasoning_details(accumulated: list[dict], fragments: Any) -> list[dict]:
+    """Fold streamed ``reasoning_details`` fragments into complete entries.
+
+    Adapted from OpenCode's OpenAI Chat protocol (MIT): consecutive text /
+    summary deltas of the same kind accumulate into one entry (a late
+    ``signature``/``format`` from a later delta fills in the merged entry),
+    encrypted entries are opaque and never merge, and a delta whose
+    id/index/format/signature conflicts with the previous entry starts a new
+    entry instead of corrupting it.
+    """
+    result = [dict(entry) for entry in accumulated]
+    for detail in sanitize_reasoning_details(fragments):
+        previous = result[-1] if result else None
+        dtype = detail.get("type")
+        if (
+            previous is None
+            or previous.get("type") != dtype
+            or dtype not in _MERGEABLE_DETAIL_TYPES
+            or _detail_conflicts(previous, detail)
+        ):
+            result.append(detail)
+            continue
+        merged = dict(previous)
+        merged.update(detail)
+        text_key = "summary" if dtype in ("reasoning.summary", "summary") else "text"
+        merged[text_key] = f"{previous.get(text_key) or ''}{detail.get(text_key) or ''}"
+        # First non-empty signature/format wins; a later delta may carry the
+        # signature for text that streamed earlier.
+        for key in ("signature", "format"):
+            merged[key] = previous.get(key) or detail.get(key) or previous.get(key)
+            if merged[key] is None:
+                merged.pop(key, None)
+        result[-1] = merged
+    return result
+
+
+def reasoning_detail_text(details: Any) -> str:
+    """Readable text carried by reasoning details (for the UI / fallback)."""
+    parts: list[str] = []
+    for detail in sanitize_reasoning_details(details):
+        dtype = detail.get("type")
+        if dtype == "reasoning.text":
+            parts.append(detail.get("text") or "")
+        elif dtype in ("reasoning.summary", "summary"):
+            parts.append(detail.get("summary") or "")
+    return "".join(parts)
+
+
+def is_deepseek_model(model_id: str | None) -> bool:
+    return "deepseek" in (model_id or "").lower()
+
+
+def lower_reasoning_fields(
+    record: dict | None,
+    *,
+    native: bool,
+    deepseek_plain: bool = False,
+) -> dict[str, Any]:
+    """Build the reasoning fields for one replayed assistant message.
+
+    ``record`` is a stored reasoning step: scalar ``reasoning`` text, the
+    ``reasoning_field`` it arrived under, and verbatim ``reasoning_details``.
+
+    * ``native`` (same provider + model that produced it, or the live tool
+      loop): replay details unmodified (bare Kimi-dialect entries lose their
+      stream-only ``index``) alongside the scalar text under its observed
+      field — or ``reasoning_content`` when only bare details carried text.
+    * ``deepseek_plain`` (target is a DeepSeek model, origin was another
+      model): reconstruct ``reasoning_content`` from the readable text
+      (LibreChat's DeepSeek replay), with no opaque details.
+    * otherwise: no reasoning fields; the caller falls back to a labelled
+      plaintext digest in the content.
+    """
+    if not record:
+        return {}
+    text = str(record.get("reasoning") or "")
+    details = sanitize_reasoning_details(record.get("reasoning_details"))
+    if not text and not details:
+        return {}
+    if deepseek_plain and not native:
+        return {"reasoning_content": text} if text else {}
+    if not native:
+        return {}
+    fields: dict[str, Any] = {}
+    if details:
+        lowered: list[dict] = []
+        for detail in details:
+            entry = dict(detail)
+            if entry.get("type") in ("summary", "encrypted"):
+                entry.pop("index", None)
+            lowered.append(entry)
+        fields["reasoning_details"] = lowered
+    field = record.get("reasoning_field")
+    if field not in _REASONING_FIELDS:
+        field = "reasoning_content" if text else None
+    if field and text:
+        fields[field] = text
+    return fields
+
+
+def extract_delta(chunk: dict) -> StreamDelta:
+    """Decode one OpenAI-compatible streaming chunk into a :class:`StreamDelta`."""
     choices = chunk.get("choices") or []
     if not choices:
-        return "", "", [], None, chunk.get("usage")
+        return StreamDelta("", "", None, [], None, chunk.get("usage"), [])
     choice = choices[0] or {}
     delta = choice.get("delta") or {}
     text = delta.get("content") or ""
     if isinstance(text, list):
         text = "".join(part.get("text", "") for part in text if isinstance(part, dict))
-    reasoning = delta.get("reasoning_content") or delta.get("reasoning") or ""
+    reasoning = ""
+    reasoning_field: str | None = None
+    for field in _REASONING_FIELDS:
+        value = delta.get(field)
+        if isinstance(value, str) and value:
+            reasoning = value
+            reasoning_field = field
+            break
     tool_calls = delta.get("tool_calls") or []
-    return text, reasoning, tool_calls, choice.get("finish_reason"), chunk.get("usage")
+    return StreamDelta(
+        text,
+        reasoning,
+        reasoning_field,
+        tool_calls,
+        choice.get("finish_reason"),
+        chunk.get("usage"),
+        sanitize_reasoning_details(delta.get("reasoning_details")),
+    )

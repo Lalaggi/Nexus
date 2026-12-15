@@ -7,8 +7,8 @@ Current focus: native PDF/image reading in `read_file` (implemented). Items 2
 (mobile gestures) and 3 (mobile settings redesign) are now implemented; item 5
 (429/retry hardening) is implemented; item 6 (message editing) is now
 implemented below; items 7 (mid-conversation model switching) and 8
-(output-token-limit continuation) are now implemented below; item 4 (provider
-backend remake) remains.
+(output-token-limit continuation) and item 9 (hybrid tree branching) are now
+implemented below; item 4 (provider backend remake) remains.
 
 ## Readiness snapshot
 
@@ -22,6 +22,7 @@ backend remake) remains.
 | 6 | Message editing with version history | Done | — | Version column/table + a "switch version" control on one assistant message |
 | 7 | Mid-conversation model switching | Done | — | `(provider, model_id)` selection identity + per-message model columns |
 | 8 | Output-token-limit continuation | Done | — | Capture `finish_reason` + opencode-style continuation message and cap |
+| 9 | Version history: hybrid tree branching | Done | — | Implemented: server-side tree + restrained surface (edit-resend anywhere, leaf-only regenerate, `< n/m >` switching with subtree memory) |
 
 ---
 
@@ -367,5 +368,150 @@ output cap, and make truncation visible and recoverable instead of silent.
 to twice with no apology or recap; truncated tool calls never execute; after the
 cap the message is marked truncated and offers a working Continue action; long
 outputs prefer files over chat text; reloading preserves the truncation state.
+
+---
+
+## 9. Version history hardening, branching, and forking — implemented ✅
+
+**Implemented ✅** — the hybrid tree design below shipped (edit-resend at any
+user node, leaf-only regenerate, branch switching with per-subtree tip
+memory, composer-selected model for every generation with no chat-model
+persist on regenerate/edit). The design notes below are kept as context;
+deliberately deferred: branch-in-new-chat fork, regenerate-any-assistant,
+version preview menu beyond sibling previews, and tasks/workspace snapshots
+for rewind rollback.
+
+**Goal:** keep Nexus's encrypted, server-authoritative version provenance and
+backend-owned runs, but fix the correctness bugs in the current linear model
+and gain the tree behaviours the PrismML/llama.cpp WebUI has (edit/regenerate
+at any position, save-without-resending, fork conversation at a message,
+branch-aware delete) without importing its client-only IndexedDB storage.
+
+**Current-state findings (verified against code + tests):**
+
+- Model is linear `messages.seq` slots, each with `message_versions` rows and a
+  per-message `active_version_id`; assistant versions link back with
+  `reply_to_version_id`. Switching one side of a turn activates the linked
+  side (one step only, in `routes/chats.py:activate_message_version`).
+- Concrete bugs: (a) `App.tsx:handleActivateVersion` applies only the message
+  the user clicked and drops the linked message the API returns, so the other
+  half of the pair stays stale until reload; (b) the generic edit endpoint
+  (`PATCH /messages/{id}` → `create_message_version(content=…)`) wipes an
+  assistant version's `reasoning`/`tool_events` (verified experimentally);
+  (c) if no assistant version replies to the active user version, the UI
+  filters it out of the switcher but still renders its old active content —
+  a reply to a prompt that is no longer shown; (d) pair activation is several
+  separately-committed writes, not one transaction.
+- UX limits: edit only the *last* user message (via the composer, no
+  attachment editing, always re-sends); regenerate only the last turn; no
+  assistant edit, no mid-conversation edit/regenerate, no message delete UI,
+  no fork/clone chat at all. Downstream messages are shared across versions,
+  so divergent follow-ups per version cannot be represented.
+- Payload: every chat load decrypts and returns *all* versions of *all*
+  loaded messages (only tool `output` is stripped); the dedicated
+  `GET …/versions` endpoint is unused by the frontend.
+
+**PrismML/llama.cpp WebUI reference shape (branch `prism`, `tools/ui`):**
+client-side IndexedDB tree — each message is a node (`parent`, `children[]`),
+the conversation holds one `currNode`, and the visible transcript is the
+root→`currNode` path (`filterByLeafNodeId`). Edit user = sibling branch +
+regenerate, or in-place "save only"; edit assistant = in-place or sibling
+("branch after edit"); regenerate = new sibling assistant (optional model
+override); sibling navigation jumps to that sibling's subtree leaf; fork
+clones the root→message path into a new conversation
+(`forkedFromConversationId`, optional attachments, sidebar tree/reparenting);
+delete cascades to descendants with a counted confirmation. Its storage is
+browser-local and unencrypted with denormalised `children[]` arrays — do not
+copy that part.
+
+**Target decision — hybrid (chosen):** server-side message *tree*, but only
+the restrained consumer-app surface (ChatGPT/Claude/DeepSeek/Kimi/Qwen style):
+
+- Each message version is a tree node; chats hold one `active_leaf_version_id`;
+  the visible transcript and the model context are exactly the root→leaf path.
+  Edits and regenerates create *sibling* nodes (new branches) — never
+  overwrite, never append superseded text to the context (the append-only-log
+  "ghost edit" failure; cf. tianpan.co, assistant-ui editing guide).
+- **Edit user messages at any position on the active path**: inline editor in
+  place of the bubble; submitting *rewinds* — creates a sibling user node +
+  fresh assistant reply, moves the leaf, and the old path survives as the
+  other branch. The editor states how many messages will be rewound and
+  warns when the rewound span ran mutating tools (tasks/files/sandbox/email
+  are **not** rolled back — cf. DeepSeek Harness rewind plugins, Claude Code
+  rewind). Cancel restores the original with no request. No save-only-updates
+  mode in v1 (keeps "shown reply actually answers shown prompt" invariant).
+- **No assistant-message editing at all** (drops Prism/OpenWebUI assistant
+  edit/save-as-copy). Replies change only by regenerating.
+- **Regenerate only the leaf assistant reply** in v1 (ChatGPT-style
+  restraint); older replies expose only the branch switcher if they have
+  siblings. Regenerating an older reply later = same rewind machinery.
+- **Branch switching at any level**: small `< n/m >` control under a message
+  iff it has siblings (no tree visualiser, no branch names/merging/deleting
+  branches, no fork button in v1). Switching moves the leaf to that sibling's
+  subtree tip (per-node last-active-child chain), replaces the visible path
+  below that level, and persists server-side. All branch/edit/regenerate
+  actions disabled while a run is active.
+- Reference implementations checked: assistant-ui (edit = sibling branch,
+  `BranchPicker` hidden when single, disabled while running), Trigger.dev
+  branching (parent-pointer tree, explicit active leaf), Open WebUI
+  (backend `parent_id` rows, `childrenIds` reconstructed, `currentId` leaf,
+  sibling jump to deepest child; Qwen Chat was built on it), PrismML tree
+  (previous section). Kimi Work ships the same restraint split: branch from
+  any turn, but edit-and-rewind only the last message.
+
+**Phased work items:**
+
+- **Phase 0 — correctness fixes on the current model (bridge until cutover):**
+  apply *all* messages returned by activate in `App.tsx` (or retire that
+  endpoint with the tree cutover); restrict the generic edit endpoint to
+  user messages with resubmit semantics (removes the assistant
+  reasoning/tool wipe); stop returning all historical versions on chat load;
+  regression tests.
+- **Phase 1 — additive schema + shadow validation:** add
+  `message_versions.parent_version_id` and `chats.active_leaf_version_id`;
+  backfill by walking the current linear transcript (spine = current active
+  versions; assistant parent = existing `reply_to_version_id`; user parent =
+  preceding slot's assistant node by spine/timestamp — inactive branches keep
+  today's shared downstream, accepted approximation); dual-write pointers on
+  new writes; assert in tests that reconstructed active path == today's
+  active transcript on fixture DBs. Reads still use the old model.
+- **Phase 2 — tree cutover (backend):** path-based `build_context`, chat GET
+  paging over the path (inactive branches' contents no longer sent at all),
+  runs targeted at node ids. New endpoints (transactional):
+  `POST /chats/{id}/nodes/{node_id}/edit-resend` (sibling user node +
+  assistant node + leaf move + run; server rejects non-user nodes and
+  same-text no-ops), `POST /chats/{id}/regenerate` (leaf assistant only,
+  enforced server-side), `POST /chats/{id}/switch-branch` (sibling node →
+  move leaf → return new path). Resend/regenerate model = composer-selected
+  model without persisting it as the chat model.
+- **Phase 3 — frontend:** inline user-message editor (existing attachments
+  removable, add via existing upload flow, Esc/Cancel restores, rewind-count
+  + mutating-tool warning computed from loaded path tool names, blocked
+  while streaming); `< n/m >` switcher replacing the pair-activation logic
+  (path replacement + scroll: follow tail if previously at tail, else keep
+  anchor); regenerate button leaf-only. Keep the existing slide animation.
+- **Phase 4 — cleanup + escape hatches (only if still wanted):** drop
+  `messages.seq`/`active_version_id` dual-write and old endpoints;
+  "branch in new chat" (ChatGPT-style path clone with remapped ids — the
+  moment to decide workspace/tasks cloning); regenerate-any-assistant;
+  version preview menu on the counter; tasks/workspace snapshots
+  (Claude Code-style conversation-only vs conversation+files rewind).
+
+**Files:** `src/nexus/db.py`, `src/nexus/routes/chats.py`, `src/nexus/agent.py`,
+`web/src/App.tsx`, `web/src/types.ts`, `web/src/components/MessageView.tsx`,
+`web/src/components/ChatView.tsx`, `web/src/components/VersionSwitcher.tsx`,
+`web/src/components/Sidebar.tsx`, `tests/test_message_versions.py`,
+`tests/test_version_api.py`, plus new fork/tree tests.
+
+**Acceptance criteria:** the visible transcript is always exactly one
+root→leaf path and `build_context` sends exactly that path (a test edits a
+mid-conversation prompt and asserts the superseded branch is absent);
+editing any user message rewinds coherently with an accurate count/warning
+and cancel is a no-op; switching a branch at any level restores that
+subtree's tip and survives reloads/devices; regenerate is leaf-only and
+assistant editing is impossible via UI *and* API; branch actions are
+disabled during runs; chat loads do not decrypt inactive branches; migration
+reconstructs today's active transcript byte-for-byte on fixture DBs; all new
+behaviour has API + DB regression tests.
 
 ---

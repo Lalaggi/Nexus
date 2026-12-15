@@ -80,9 +80,15 @@ Long chats open at the latest messages. Older messages load automatically as you
 
 The chat follows streaming output only while you are at the bottom. If you scroll up to read, auto-scroll pauses and a **Jump to latest** button appears above the composer; click it (or scroll back down) to resume following. Sending a message always scrolls to the new turn.
 
-## Message versions (editing & regeneration)
+## Branches (editing & regeneration)
 
-Every edit or regenerate appends a new version to a message instead of overwriting it. The user can switch between versions with the version switcher on each message. Switching versions re-renders the message without contacting the model; the active version is what's sent as context in later turns.
+Conversations form a tree, and you always see one branch of it. Editing one of your own messages (anywhere in the chat) rewrites it from that point: the conversation rewinds to the edited message and generates a fresh reply, while the original version and everything after it stay available on the other branch. The editor tells you how many later messages will be rewound, and warns when tools ran after that point — rewinding does not undo tasks, files, or emails that already happened.
+
+**Regenerate** (on the latest reply) asks for another answer to the same prompt without changing it. Assistant replies can't be edited directly; regenerate instead.
+
+Where a message has alternative branches, a small `< n / m >` control appears under it. Switching branches jumps to that branch's tip — where you left it — without contacting the model, and only the visible branch is ever sent as context. Branch actions are unavailable while a response is streaming.
+
+Every generation uses the model currently selected in the composer. Reopening a chat restores the composer to the model last used in that chat, and each reply is labelled with the model that produced it.
 
 ## Model switching mid-conversation
 

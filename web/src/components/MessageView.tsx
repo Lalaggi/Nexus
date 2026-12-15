@@ -24,14 +24,16 @@ import {
   Globe2,
   Image as ImageIcon,
   Loader2,
+  Paperclip,
   RotateCcw,
+  X,
 } from 'lucide-react';
 import type { Attachment, Message } from '../types';
-import { attachmentKind, formatBytes, hostOf, type FileTarget } from '../api';
+import { attachmentKind, formatBytes, hostOf, uploadFile, type FileTarget } from '../api';
 import { copyText } from '../clipboard';
 import Markdown from './Markdown';
 import ToolTimeline, { sourceList } from './ToolTimeline';
-import VersionSwitcher from './VersionSwitcher';
+import BranchSwitcher from './BranchSwitcher';
 import { Brandmark } from './Brandmark';
 import { openExternal } from '../server';
 
@@ -231,46 +233,188 @@ function formatRetryDelay(ms: number): string {
   return rest ? `${minutes}m ${rest}s` : `${minutes}m`;
 }
 
+function InlineMessageEditor({
+  message,
+  rewindCount,
+  rewindHasTools,
+  onSubmit,
+  onCancel,
+}: {
+  message: Message;
+  rewindCount: number;
+  rewindHasTools: boolean;
+  onSubmit: (content: string, attachments: Attachment[]) => void;
+  onCancel: () => void;
+}) {
+  const [draft, setDraft] = useState(message.content || '');
+  const [attachments, setAttachments] = useState<Attachment[]>(message.attachments || []);
+  const [uploading, setUploading] = useState(false);
+  const [error, setError] = useState('');
+  const fileRef = useRef<HTMLInputElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    const node = textareaRef.current;
+    if (!node) return;
+    node.focus();
+    node.setSelectionRange(node.value.length, node.value.length);
+  }, []);
+
+  const originalIds = new Set((message.attachments || []).map((a) => a.id));
+  const unchanged =
+    draft.trim() === (message.content || '').trim() &&
+    attachments.length === originalIds.size &&
+    attachments.every((a) => originalIds.has(a.id));
+  const canSubmit =
+    !unchanged && !uploading && Boolean(draft.trim() || attachments.length > 0);
+
+  const addFiles = async (files: FileList | File[]) => {
+    setUploading(true);
+    setError('');
+    try {
+      for (const file of Array.from(files).slice(0, 10)) {
+        const uploaded = await uploadFile(file);
+        setAttachments((previous) => [...previous, uploaded]);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Upload failed.');
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  return (
+    <div className="inline-edit">
+      <textarea
+        ref={textareaRef}
+        className="inline-edit-input"
+        value={draft}
+        rows={Math.min(8, Math.max(2, draft.split('\n').length))}
+        placeholder="Edit your message…"
+        aria-label="Edit message"
+        onChange={(event) => setDraft(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            onCancel();
+          }
+        }}
+      />
+      {attachments.length > 0 && (
+        <div className="inline-edit-attachments">
+          {attachments.map((attachment) => (
+            <span key={attachment.id} className="pending-file">
+              <FileText size={15} />
+              <span className="pending-name">{attachment.name}</span>
+              <button
+                type="button"
+                onClick={() =>
+                  setAttachments((previous) =>
+                    previous.filter((item) => item.id !== attachment.id)
+                  )
+                }
+                aria-label={`Remove ${attachment.name}`}
+              >
+                <X size={13} />
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+      {rewindCount > 0 && (
+        <div className="inline-edit-warning" role="status">
+          Sending rewinds {rewindCount} later message{rewindCount === 1 ? '' : 's'} — the
+          previous version stays available on the other branch.
+        </div>
+      )}
+      {rewindHasTools && (
+        <div className="inline-edit-warning" role="status">
+          Tools ran after this message; tasks, files, sandbox or email actions won&apos;t be
+          undone by rewinding.
+        </div>
+      )}
+      {error && (
+        <div className="inline-edit-warning" role="alert">
+          {error}
+        </div>
+      )}
+      <div className="inline-edit-footer">
+        <button
+          type="button"
+          className="inline-edit-add"
+          onClick={() => fileRef.current?.click()}
+          disabled={uploading}
+        >
+          <Paperclip size={14} />
+          <span>{uploading ? 'Uploading…' : 'Add files'}</span>
+        </button>
+        <input
+          ref={fileRef}
+          type="file"
+          multiple
+          hidden
+          onChange={(event) => {
+            if (event.target.files?.length) void addFiles(event.target.files);
+            event.target.value = '';
+          }}
+        />
+        <span className="inline-edit-spacer" />
+        <button type="button" className="inline-edit-cancel" onClick={onCancel}>
+          Cancel
+        </button>
+        <button
+          type="button"
+          className="inline-edit-send"
+          disabled={!canSubmit}
+          onClick={() => onSubmit(draft, attachments)}
+        >
+          Send &amp; regenerate
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export default memo(function MessageView({
   message,
   streaming,
   reconnecting,
   isLast,
-  isLastUser,
+  busy,
+  rewindCount = 0,
+  rewindHasTools = false,
   onRegenerate,
-  onEdit,
+  onEditResend,
   onOpenFile,
-  onActivateVersion,
+  onSwitchBranch,
   onContinue,
-  controllingUserVersionId,
-  onCloseVersionSwitchers,
+  onCloseBranchSwitchers,
 }: {
   message: Message;
   streaming?: boolean;
   reconnecting?: boolean;
+  /** Last message on the active path (only place Regenerate appears). */
   isLast?: boolean;
-  isLastUser?: boolean;
+  /** A run is active somewhere in this chat; branch actions are disabled. */
+  busy?: boolean;
+  /** Messages after this one on the path (rewound by an edit). */
+  rewindCount?: number;
+  rewindHasTools?: boolean;
   onRegenerate?: () => void;
-  onEdit?: (message: Message) => void;
+  onEditResend?: (message: Message, content: string, attachments: Attachment[]) => void;
   onOpenFile?: (file: FileTarget) => void;
-  /** Called with the flip direction ('next' | 'prev') and the version id to activate. */
-  onActivateVersion?: (direction: 'next' | 'prev', messageId: string, versionId: string) => void;
+  /** Called with the flip direction and the sibling node id to jump to. */
+  onSwitchBranch?: (direction: 'next' | 'prev', nodeId: string) => void;
   onContinue?: (messageId: string) => void;
-  controllingUserVersionId?: string;
-  /** Registers an open version menu with the system back handler. */
-  onCloseVersionSwitchers?: (close: () => void) => () => void;
+  /** Registers an open branch menu with the system back handler. */
+  onCloseBranchSwitchers?: (close: () => void) => () => void;
 }) {
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'error'>('idle');
+  const [editing, setEditing] = useState(false);
   const copyTimer = useRef<number | null>(null);
   const isUser = message.role === 'user';
   const hasVisibleContent = Boolean(message.content?.trim());
-
-  // Scope Nexus versions to only the responses belonging to the active user
-  // timeline branch (linked via reply_to_version_id). User messages show all
-  // their own edits; Nexus messages show only responses to the selected prompt.
-  const nexusVersions = !isUser && controllingUserVersionId
-    ? (message.versions || []).filter((v) => v.reply_to_version_id === controllingUserVersionId)
-    : message.versions || [];
+  const activeNodeId = message.node_id || message.active_version_id;
 
   useEffect(
     () => () => {
@@ -289,49 +433,65 @@ export default memo(function MessageView({
   const copyLabel =
     copyState === 'copied' ? 'Copied' : copyState === 'error' ? 'Copy failed' : 'Copy';
 
-  const handleEdit = () => {
-    onEdit?.(message);
-  };
-
   const handleRegenerate = () => {
     onRegenerate?.();
   };
 
   if (isUser) {
+    if (editing) {
+      return (
+        <div className="message user-message">
+          <InlineMessageEditor
+            key={activeNodeId || message.id}
+            message={message}
+            rewindCount={rewindCount}
+            rewindHasTools={rewindHasTools}
+            onCancel={() => setEditing(false)}
+            onSubmit={(content, attachments) => {
+              setEditing(false);
+              onEditResend?.(message, content, attachments);
+            }}
+          />
+        </div>
+      );
+    }
     return (
       <div className="message user-message">
         <div className="user-bubble">
           <AttachmentGrid attachments={message.attachments} onOpenFile={onOpenFile} />
           {message.content && <div className="user-text">{message.content}</div>}
         </div>
-        {!streaming && (
-          <VersionSwitcher
-            versions={message.versions}
-            activeVersionId={message.active_version_id}
-            align="right"
-            onActivate={(direction, versionId) =>
-              onActivateVersion?.(direction, message.id, versionId)
-            }
-            requestClose={onCloseVersionSwitchers}
-          />
-        )}
-        {!streaming && hasVisibleContent && (
+        <BranchSwitcher
+          siblings={message.siblings}
+          activeNodeId={activeNodeId}
+          align="right"
+          disabled={busy}
+          onSwitch={(direction, nodeId) => onSwitchBranch?.(direction, nodeId)}
+          requestClose={onCloseBranchSwitchers}
+        />
+        {!busy && (hasVisibleContent || (message.attachments?.length ?? 0) > 0) && (
           <div className="message-actions message-actions-user">
-            <button
-              type="button"
-              onClick={copy}
-              title="Copy message"
-              aria-label={copyState === 'error' ? 'Copy failed' : 'Copy message'}
-            >
-              {copyState === 'copied' ? (
-                <span className="copy-flash"><Check size={14} /></span>
-              ) : (
-                <Copy size={14} />
-              )}
-              <span>{copyLabel}</span>
-            </button>
-            {isLastUser && onEdit && (
-              <button type="button" onClick={handleEdit} title="Edit message">
+            {hasVisibleContent && (
+              <button
+                type="button"
+                onClick={copy}
+                title="Copy message"
+                aria-label={copyState === 'error' ? 'Copy failed' : 'Copy message'}
+              >
+                {copyState === 'copied' ? (
+                  <span className="copy-flash"><Check size={14} /></span>
+                ) : (
+                  <Copy size={14} />
+                )}
+                <span>{copyLabel}</span>
+              </button>
+            )}
+            {onEditResend && (
+              <button
+                type="button"
+                onClick={() => setEditing(true)}
+                title="Edit message — resends from here and regenerates the reply"
+              >
                 <Edit2 size={14} />
                 <span>Edit</span>
               </button>
@@ -400,16 +560,13 @@ export default memo(function MessageView({
           />
         )}
 
-        {!streaming && (
-          <VersionSwitcher
-            versions={nexusVersions}
-            activeVersionId={message.active_version_id}
-            onActivate={(direction, versionId) =>
-              onActivateVersion?.(direction, message.id, versionId)
-            }
-            requestClose={onCloseVersionSwitchers}
-          />
-        )}
+        <BranchSwitcher
+          siblings={message.siblings}
+          activeNodeId={activeNodeId}
+          disabled={busy || streaming}
+          onSwitch={(direction, nodeId) => onSwitchBranch?.(direction, nodeId)}
+          requestClose={onCloseBranchSwitchers}
+        />
 
         {!streaming && hasVisibleContent && message.truncated && (
           <div className="truncated-banner" role="status">
@@ -443,29 +600,36 @@ export default memo(function MessageView({
           </div>
         )}
 
-        {!streaming && hasVisibleContent && (
-          <div className="message-actions message-actions-nexus">
-            <button
-              type="button"
-              onClick={copy}
-              title="Copy response"
-              aria-label={copyState === 'error' ? 'Copy failed' : 'Copy response'}
-            >
-              {copyState === 'copied' ? (
-                <span className="copy-flash"><Check size={14} /></span>
-              ) : (
-                <Copy size={14} />
+        {!busy &&
+          !streaming &&
+          (hasVisibleContent ||
+            (isLast &&
+              Boolean(onRegenerate) &&
+              (message.status === 'error' || message.status === 'interrupted'))) && (
+            <div className="message-actions message-actions-nexus">
+              {hasVisibleContent && (
+                <button
+                  type="button"
+                  onClick={copy}
+                  title="Copy response"
+                  aria-label={copyState === 'error' ? 'Copy failed' : 'Copy response'}
+                >
+                  {copyState === 'copied' ? (
+                    <span className="copy-flash"><Check size={14} /></span>
+                  ) : (
+                    <Copy size={14} />
+                  )}
+                  <span>{copyLabel}</span>
+                </button>
               )}
-              <span>{copyLabel}</span>
-            </button>
-            {isLast && onRegenerate && (
-              <button type="button" onClick={handleRegenerate} title="Regenerate response">
-                <RotateCcw size={14} />
-                <span>Regenerate</span>
-              </button>
-            )}
-          </div>
-        )}
+              {isLast && onRegenerate && (
+                <button type="button" onClick={handleRegenerate} title="Regenerate response">
+                  <RotateCcw size={14} />
+                  <span>Regenerate</span>
+                </button>
+              )}
+            </div>
+          )}
       </div>
     </div>
   );

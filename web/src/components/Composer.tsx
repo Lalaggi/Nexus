@@ -28,8 +28,6 @@ export default function Composer({
   onRemoveAttachment,
   onOpenSettings,
   inputRef,
-  editing,
-  onCancelEdit,
   enterSends = true,
 }: {
   value: string;
@@ -57,8 +55,6 @@ export default function Composer({
   onRemoveAttachment: (id: string) => void;
   onOpenSettings: () => void;
   inputRef: React.RefObject<HTMLTextAreaElement | null>;
-  editing?: boolean;
-  onCancelEdit?: () => void;
   /**
    * Desktop sends on Enter and inserts a newline on Shift+Enter. Touch-first
    * devices leave Enter to the browser so Gboard-style keyboards can write
@@ -125,20 +121,6 @@ export default function Composer({
               );
             })}
             {uploading && <span className="pending-file uploading">Uploading…</span>}
-          </div>
-        )}
-
-        {editing && (
-          <div className="composer-edit-banner">
-            <span>Editing a message</span>
-            <button
-              type="button"
-              onClick={onCancelEdit}
-              aria-label="Cancel editing"
-              title="Cancel editing"
-            >
-              <X size={16} />
-            </button>
           </div>
         )}
 

@@ -11,6 +11,14 @@ def test_prompt_states_native_pdf_and_image_reading():
     assert "read_file returns text, and opens images/PDFs as native visual content" in prompt
 
 
+def test_prompt_discourages_tmp_as_sandbox_scratch_space():
+    prompt = system_prompt()
+
+    assert "Do not use `/tmp`" in prompt
+    assert "use /tmp for throwaway files" not in prompt
+    assert "/workspace/work/" in prompt
+
+
 def test_prompt_requires_python_for_complex_math():
     prompt = system_prompt()
 

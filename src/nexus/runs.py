@@ -57,10 +57,12 @@ class Run:
 
     chat_id: str
     message_id: str
+    node_id: str = ""
     db: Database | None = None
     initial_content: str = ""
     initial_reasoning: str = ""
     initial_tool_events: list[dict] | None = None
+    initial_reasoning_steps: list[dict] | None = None
     cancel: asyncio.Event = field(default_factory=asyncio.Event)
     seq: int = 0
     status: str = "running"
@@ -71,6 +73,11 @@ class Run:
     first_event: dict | None = None
     content_parts: list[str] = field(default_factory=list)
     reasoning_parts: list[str] = field(default_factory=list)
+    # Per-step reasoning records for provider-native replay (see
+    # providers.lower_reasoning_fields). Owned/mutated by agent.run_turn;
+    # persisted verbatim by progress saves so an interrupted turn keeps the
+    # exact tool-call reasoning it had already produced.
+    reasoning_steps: list[dict] = field(default_factory=list)
     tool_events: list[dict] = field(default_factory=list)
     duration_ms: int = 0
     started_at: float = field(default_factory=time.monotonic)
@@ -87,6 +94,8 @@ class Run:
             self.reasoning_parts.append(self.initial_reasoning)
         if self.initial_tool_events:
             self.tool_events = [dict(event) for event in self.initial_tool_events]
+        if self.initial_reasoning_steps:
+            self.reasoning_steps = [dict(step) for step in self.initial_reasoning_steps]
 
     @property
     def content(self) -> str:
@@ -132,9 +141,12 @@ class Run:
             "duration_ms": self._duration(),
             "status": status,
             "version_id": meta.get("version_id", ""),
+            "node_id": meta.get("node_id", self.node_id),
+            "parent_version_id": meta.get("parent_version_id", ""),
             "version": meta.get("version", 1),
             "version_source": meta.get("version_source", "original"),
             "reply_to_version_id": meta.get("reply_to_version_id", ""),
+            "siblings": meta.get("siblings", meta.get("versions", [])),
             "versions": meta.get("versions", []),
             "model": meta.get("model_id", ""),
             "model_label": meta.get("model", ""),
@@ -218,7 +230,7 @@ class Run:
             queue.put_nowait(payload)
         if payload.get("type") not in {"done", "user_message", "meta"}:
             await self._maybe_persist(force=payload.get("type") in {"tool_call", "tool_result"})
-        if self.first_event is None and payload.get("type") == "user_message":
+        if self.first_event is None and payload.get("type") in {"user_message", "edit_message"}:
             self.first_event = payload
         return payload
 
@@ -237,6 +249,8 @@ class Run:
                 self.reasoning,
                 self.tool_events,
                 duration_ms=self._duration(),
+                version_id=self.node_id or None,
+                reasoning_steps=self.reasoning_steps,
             )
         except Exception as exc:  # a progress write must never kill the run
             self.dirty = True
@@ -339,6 +353,8 @@ class RunRegistry:
         initial_content: str = "",
         initial_reasoning: str = "",
         initial_tool_events: list[dict] | None = None,
+        initial_reasoning_steps: list[dict] | None = None,
+        node_id: str = "",
     ) -> Run:
         self._prune()
         if self.active_for_chat(chat_id) is not None:
@@ -346,10 +362,12 @@ class RunRegistry:
         run = Run(
             chat_id=chat_id,
             message_id=message_id,
+            node_id=node_id,
             db=db,
             initial_content=initial_content,
             initial_reasoning=initial_reasoning,
             initial_tool_events=initial_tool_events,
+            initial_reasoning_steps=initial_reasoning_steps,
         )
         self._runs[message_id] = run
         self._active_by_chat[chat_id] = message_id
