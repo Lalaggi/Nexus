@@ -19,6 +19,13 @@ def test_prompt_discourages_tmp_as_sandbox_scratch_space():
     assert "/workspace/work/" in prompt
 
 
+def test_prompt_advertises_web_fetch_sections():
+    prompt = system_prompt()
+
+    assert "start_char" in prompt
+    assert "section=" in prompt
+
+
 def test_prompt_requires_python_for_complex_math():
     prompt = system_prompt()
 

@@ -549,7 +549,16 @@ def _compact_data(name: str, data: dict) -> dict:
     if name == "web_search":
         return {"results": (data.get("results") or [])[:8], "query": data.get("query", "")}
     if name == "web_fetch":
-        return {"url": data.get("url", ""), "title": data.get("title", "")}
+        # Keep the pagination window so later turns can resume with
+        # start_char=end_char instead of re-fetching from the top.
+        return {
+            "url": data.get("url", ""),
+            "title": data.get("title", ""),
+            "start_char": data.get("start_char"),
+            "end_char": data.get("end_char"),
+            "total_chars": data.get("total_chars"),
+            "truncated": data.get("truncated"),
+        }
     if name in {"sandbox", "run_python"}:
         return {
             "files": (data.get("files") or [])[:10],

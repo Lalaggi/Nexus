@@ -73,6 +73,28 @@ async def test_list_files_reports_all_areas_and_returns_entries(ctx):
     assert "Workspace scratch files" in compact["content"]
 
 
+def test_web_fetch_compact_keeps_pagination_window():
+    compact = _compact_data(
+        "web_fetch",
+        {
+            "url": "https://example.com/long",
+            "title": "Long Page",
+            "content": "x" * 5000,
+            "start_char": 0,
+            "end_char": 1000,
+            "total_chars": 3711,
+            "truncated": True,
+        },
+    )
+
+    assert compact["url"] == "https://example.com/long"
+    assert compact["start_char"] == 0
+    assert compact["end_char"] == 1000
+    assert compact["total_chars"] == 3711
+    assert compact["truncated"] is True
+    assert "content" not in compact
+
+
 def test_failed_write_does_not_fabricate_a_file():
     compact = _compact_data("write_file", {})
 
