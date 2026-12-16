@@ -1174,8 +1174,10 @@ a {
 }
 
 .inline-edit-input {
+  display: block;
   width: 100%;
-  resize: vertical;
+  resize: none;
+  overflow-y: auto;
   border: none;
   outline: none;
   background: transparent;

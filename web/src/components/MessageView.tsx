@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -254,7 +254,32 @@ function InlineMessageEditor({
     if (!node) return;
     node.focus();
     node.setSelectionRange(node.value.length, node.value.length);
+    node.scrollTop = node.scrollHeight;
   }, []);
+
+  // Grow the editor with the text (wrapped lines included, unlike counting
+  // '\n') up to 5 lines, then cap it and scroll internally.
+  useLayoutEffect(() => {
+    const node = textareaRef.current;
+    if (!node) return;
+    const resize = () => {
+      const styles = window.getComputedStyle(node);
+      const lineHeight = Number.parseFloat(styles.lineHeight);
+      const paddingAndBorder =
+        Number.parseFloat(styles.paddingTop) +
+        Number.parseFloat(styles.paddingBottom) +
+        Number.parseFloat(styles.borderTopWidth) +
+        Number.parseFloat(styles.borderBottomWidth);
+      const maxHeight =
+        (Number.isFinite(lineHeight) ? lineHeight * 5 : node.scrollHeight) + paddingAndBorder;
+      node.style.height = 'auto';
+      node.style.height = `${Math.min(maxHeight, node.scrollHeight)}px`;
+      if (node.selectionStart === node.value.length) node.scrollTop = node.scrollHeight;
+    };
+    resize();
+    window.addEventListener('resize', resize);
+    return () => window.removeEventListener('resize', resize);
+  }, [draft]);
 
   const originalIds = new Set((message.attachments || []).map((a) => a.id));
   const unchanged =
@@ -285,7 +310,7 @@ function InlineMessageEditor({
         ref={textareaRef}
         className="inline-edit-input"
         value={draft}
-        rows={Math.min(8, Math.max(2, draft.split('\n').length))}
+        rows={1}
         placeholder="Edit your message…"
         aria-label="Edit message"
         onChange={(event) => setDraft(event.target.value)}
