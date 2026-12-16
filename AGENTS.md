@@ -137,7 +137,7 @@ React + TypeScript + Vite, packaged with Capacitor for Android
   `last_active_child_id` links so each subtree remembers where you left it.
   `messages` slots/`seq`/`active_version_id` remain as a legacy mirror.
   Assistant messages cannot be edited. Tool side effects (tasks, files,
-  sandbox, email) are not rolled back by rewinding — the editor warns.
+  sandbox, email) are not rolled back by rewinding.
 - Config layout: `data/nexus.db`, `data/home/useruploads/`,
   `data/home/outputs/`, `data/home/.workspaces/`,
   `~/.config/nexus/secret.key` (encryption key, if not using

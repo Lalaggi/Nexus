@@ -133,20 +133,13 @@ export default function ChatView({
 
   // The loaded transcript is always exactly one active branch path, so no
   // per-message filtering is needed. Track only the last user message (for
-  // the scroll-to-new-turn effect) and whether later messages ran tools
-  // (for the rewind warning in the editor).
-  const { lastUserId, suffixHasTools } = useMemo(() => {
+  // the scroll-to-new-turn effect).
+  const lastUserId = useMemo(() => {
     let lastUserId: string | undefined;
     for (const message of messages) {
       if (message.role === 'user') lastUserId = message.id;
     }
-    const suffixHasTools = new Array<boolean>(messages.length).fill(false);
-    let seenTools = false;
-    for (let i = messages.length - 1; i >= 0; i -= 1) {
-      suffixHasTools[i] = seenTools;
-      if ((messages[i].tool_events?.length ?? 0) > 0) seenTools = true;
-    }
-    return { lastUserId, suffixHasTools };
+    return lastUserId;
   }, [messages]);
 
   const handleSwitchBranch = useCallback(
@@ -214,8 +207,6 @@ export default function ChatView({
                   reconnecting={reconnecting && message.id === streamingMessageId}
                   isLast={isLast}
                   busy={streaming}
-                  rewindCount={messages.length - 1 - index}
-                  rewindHasTools={suffixHasTools[index]}
                   onRegenerate={isLast ? onRegenerate : undefined}
                   onEditResend={message.role === 'user' ? onEditResend : undefined}
                   onOpenFile={onOpenFile}

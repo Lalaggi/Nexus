@@ -82,7 +82,7 @@ The chat follows streaming output only while you are at the bottom. If you scrol
 
 ## Branches (editing & regeneration)
 
-Conversations form a tree, and you always see one branch of it. Editing one of your own messages (anywhere in the chat) rewrites it from that point: the conversation rewinds to the edited message and generates a fresh reply, while the original version and everything after it stay available on the other branch. The editor tells you how many later messages will be rewound, and warns when tools ran after that point — rewinding does not undo tasks, files, or emails that already happened.
+Conversations form a tree, and you always see one branch of it. Editing one of your own messages (anywhere in the chat) rewrites it from that point: the conversation rewinds to the edited message and generates a fresh reply, while the original version and everything after it stay available on the other branch. Rewinding does not undo tasks, files, or emails that already happened.
 
 **Regenerate** (on the latest reply) asks for another answer to the same prompt without changing it. Assistant replies can't be edited directly; regenerate instead.
 

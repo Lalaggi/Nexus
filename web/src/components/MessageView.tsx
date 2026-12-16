@@ -235,14 +235,10 @@ function formatRetryDelay(ms: number): string {
 
 function InlineMessageEditor({
   message,
-  rewindCount,
-  rewindHasTools,
   onSubmit,
   onCancel,
 }: {
   message: Message;
-  rewindCount: number;
-  rewindHasTools: boolean;
   onSubmit: (content: string, attachments: Attachment[]) => void;
   onCancel: () => void;
 }) {
@@ -321,18 +317,6 @@ function InlineMessageEditor({
           ))}
         </div>
       )}
-      {rewindCount > 0 && (
-        <div className="inline-edit-warning" role="status">
-          Sending rewinds {rewindCount} later message{rewindCount === 1 ? '' : 's'} — the
-          previous version stays available on the other branch.
-        </div>
-      )}
-      {rewindHasTools && (
-        <div className="inline-edit-warning" role="status">
-          Tools ran after this message; tasks, files, sandbox or email actions won&apos;t be
-          undone by rewinding.
-        </div>
-      )}
       {error && (
         <div className="inline-edit-warning" role="alert">
           {error}
@@ -381,8 +365,6 @@ export default memo(function MessageView({
   reconnecting,
   isLast,
   busy,
-  rewindCount = 0,
-  rewindHasTools = false,
   onRegenerate,
   onEditResend,
   onOpenFile,
@@ -397,9 +379,6 @@ export default memo(function MessageView({
   isLast?: boolean;
   /** A run is active somewhere in this chat; branch actions are disabled. */
   busy?: boolean;
-  /** Messages after this one on the path (rewound by an edit). */
-  rewindCount?: number;
-  rewindHasTools?: boolean;
   onRegenerate?: () => void;
   onEditResend?: (message: Message, content: string, attachments: Attachment[]) => void;
   onOpenFile?: (file: FileTarget) => void;
@@ -444,8 +423,6 @@ export default memo(function MessageView({
           <InlineMessageEditor
             key={activeNodeId || message.id}
             message={message}
-            rewindCount={rewindCount}
-            rewindHasTools={rewindHasTools}
             onCancel={() => setEditing(false)}
             onSubmit={(content, attachments) => {
               setEditing(false);
