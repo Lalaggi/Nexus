@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import json
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +14,7 @@ from nexus.agent import build_context, run_turn
 from nexus.crypto import get_cipher
 from nexus.db import Database
 from nexus.prompt import system_prompt
+from nexus.providers import ProviderError
 from nexus.runs import Run
 
 
@@ -259,4 +262,151 @@ async def test_run_turn_persists_tool_output_for_the_next_turn(db, monkeypatch):
     done = next(event for event in events if event["type"] == "done")
     assert "output" not in done["tool_events"][0]
     assert done["content"] == "Done."
+
+
+class _MalformedToolClient:
+    """First step emits a truncated (invalid JSON) tool call."""
+
+    def __init__(self):
+        self.calls = 0
+        self.seen: list[list[dict]] = []
+
+    async def stream(self, messages, tools=None, **kwargs):
+        self.calls += 1
+        self.seen.append(copy.deepcopy(list(messages)))
+        if self.calls == 1:
+            yield {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_bad",
+                                    "function": {
+                                        "name": "set_goal",
+                                        "arguments": '{"goal": "Ship',
+                                    },
+                                }
+                            ]
+                        },
+                        "finish_reason": None,
+                    }
+                ]
+            }
+            yield {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}
+            return
+        yield {
+            "choices": [
+                {"delta": {"content": "Retrying with a smaller call."}, "finish_reason": None}
+            ]
+        }
+        yield {"choices": [{"delta": {}, "finish_reason": "stop"}]}
+
+
+def _fake_resolved():
+    return SimpleNamespace(
+        provider=SimpleNamespace(id="nim", label="NVIDIA NIM"),
+        name="Fake model",
+        model_id="fake/model",
+        key="test",
+        supports_tools=True,
+        supports_vision=False,
+        account_label="Test key",
+        account_id="acc_1",
+    )
+
+
+async def test_run_turn_never_replays_malformed_tool_arguments(db, monkeypatch):
+    from nexus.tools.base import load_builtin_tools
+
+    load_builtin_tools()
+    chat = await db.create_chat("Truncated call")
+    await db.add_message(chat["id"], "user", "Set the goal")
+    assistant = await db.add_message(chat["id"], "assistant", "")
+    client = _MalformedToolClient()
+
+    async def fake_resolve(*args, **kwargs):
+        return _fake_resolved()
+
+    monkeypatch.setattr(agent, "resolve_provider", fake_resolve)
+    monkeypatch.setattr(agent, "StreamClient", lambda *args, **kwargs: client)
+
+    events: list[dict] = []
+
+    async def emit(event):
+        events.append(event)
+
+    await run_turn(
+        db,
+        chat["id"],
+        assistant["id"],
+        emit,
+        Run(chat_id=chat["id"], message_id=assistant["id"]),
+    )
+
+    # The second provider request must not carry the truncated blob: strict
+    # providers (Vertex via OpenRouter) reject it with a terminal 400.
+    second_call = client.seen[1]
+    tool_message = next(m for m in second_call if m.get("tool_calls"))
+    arguments = tool_message["tool_calls"][0]["function"]["arguments"]
+    assert arguments == "{}"
+    assert json.loads(arguments) == {}
+    # The model still gets the JSON error (with a snippet) to self-correct.
+    tool_result = next(m for m in second_call if m.get("role") == "tool")
+    assert "Invalid JSON arguments for set_goal" in tool_result["content"]
+    assert '{"goal": "Ship' in tool_result["content"]
+
+    stored = await db.get_message(assistant["id"])
+    assert stored["tool_events"][0]["ok"] is False
+    assert stored["status"] == "complete"
+
+
+async def test_run_turn_logs_provider_error_with_upstream_raw(db, monkeypatch, caplog):
+    chat = await db.create_chat("Provider blew up")
+    await db.add_message(chat["id"], "user", "Hello")
+    assistant = await db.add_message(chat["id"], "assistant", "")
+
+    class FailingClient:
+        async def stream(self, *args, **kwargs):
+            raise ProviderError(
+                "OpenRouter (ZDR) returned HTTP 400: Provider returned error: vertex rejected it",
+                code="request",
+                provider="openrouter",
+                account="OpenRouter ZDR",
+                status=400,
+                detail="Provider returned error: vertex rejected it",
+                upstream_raw="vertex rejected it",
+            )
+            yield  # pragma: no cover - makes this an async generator
+
+    async def fake_resolve(*args, **kwargs):
+        return _fake_resolved()
+
+    monkeypatch.setattr(agent, "resolve_provider", fake_resolve)
+    monkeypatch.setattr(agent, "StreamClient", lambda *args, **kwargs: FailingClient())
+
+    events: list[dict] = []
+
+    async def emit(event):
+        events.append(event)
+
+    with caplog.at_level(logging.WARNING, logger="nexus.agent"):
+        await run_turn(
+            db,
+            chat["id"],
+            assistant["id"],
+            emit,
+            Run(chat_id=chat["id"], message_id=assistant["id"]),
+        )
+
+    assert "Provider error for chat" in caplog.text
+    assert chat["id"] in caplog.text
+    assert "vertex rejected it" in caplog.text
+
+    error = next(event for event in events if event["type"] == "error")
+    assert error["status"] == 400
+    assert error["code"] == "request"
+    assert error["upstream_raw"] == "vertex rejected it"
+    assert "vertex rejected it" in error["detail"]
 

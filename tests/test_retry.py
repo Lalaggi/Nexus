@@ -8,7 +8,13 @@ from datetime import datetime, timezone
 import httpx
 import pytest
 
-from nexus.providers import ProviderError, ProviderSpec, StreamClient
+from nexus.providers import (
+    ProviderError,
+    ProviderSpec,
+    StreamClient,
+    _error_detail,
+    sanitize_tool_call_arguments,
+)
 from nexus.retry import (
     RetryPolicy,
     is_retryable,
@@ -112,6 +118,170 @@ def test_next_delay_jitter_stays_within_bounds_and_respects_cap():
     for _ in range(200):
         # The positive half of the jitter is clipped by the per-gap cap.
         assert 8.0 <= next_delay(8, base_delay=2, max_delay=10, jitter=0.2, rng=rng) <= 10.0
+
+
+def test_error_detail_preserves_upstream_raw():
+    import json
+
+    body = json.dumps(
+        {
+            "error": {
+                "message": "Provider returned error",
+                "code": 400,
+                "metadata": {"raw": "tools.0.arguments: invalid JSON"},
+            }
+        }
+    )
+    assert _error_detail(body) == "Provider returned error: tools.0.arguments: invalid JSON"
+    # Without metadata.raw the generic message is returned unchanged.
+    assert _error_detail('{"error":{"message":"rate limited"}}') == "rate limited"
+
+
+def test_sanitize_tool_call_arguments_replaces_only_malformed_calls():
+    messages = [
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_bad",
+                    "type": "function",
+                    "function": {
+                        "name": "write_file",
+                        "arguments": '{"path":"dropship-audit.md"',
+                    },
+                },
+                {
+                    "id": "call_ok",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": '{"path": "a.md"}'},
+                },
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_bad", "name": "write_file", "content": "bad JSON"},
+    ]
+
+    cleaned, replaced = sanitize_tool_call_arguments(messages)
+
+    assert replaced == 1
+    calls = cleaned[1]["tool_calls"]
+    assert calls[0]["function"]["arguments"] == "{}"
+    assert calls[1]["function"]["arguments"] == '{"path": "a.md"}'
+    # The paired tool result stays attached, and the input is not mutated.
+    assert cleaned[2] == messages[2]
+    assert messages[1]["tool_calls"][0]["function"]["arguments"] == '{"path":"dropship-audit.md"'
+
+
+async def _collect_messages(client: StreamClient, messages, **kwargs):
+    chunks = []
+    async for chunk in client.stream(messages, **kwargs):
+        chunks.append(chunk)
+    return chunks
+
+
+async def test_stream_retries_400_once_with_sanitized_tool_arguments():
+    import json
+
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        body = json.loads(request.content)
+        arguments = body["messages"][1]["tool_calls"][0]["function"]["arguments"]
+        try:
+            json.loads(arguments)
+        except (TypeError, json.JSONDecodeError):
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "Provider returned error",
+                        "code": 400,
+                        "metadata": {"raw": "tools.0.arguments: invalid JSON"},
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=b'data: {"choices":[{"delta":{"content":"recovered"}}]}\n\ndata: [DONE]\n\n',
+        )
+
+    events: list[dict] = []
+
+    async def on_retry(event: dict) -> None:
+        events.append(event)
+
+    messages = [
+        {"role": "user", "content": "write the audit"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_bad",
+                    "type": "function",
+                    "function": {
+                        "name": "write_file",
+                        "arguments": '{"path":"audit.md"',
+                    },
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_bad",
+            "name": "write_file",
+            "content": "Invalid JSON arguments for write_file",
+        },
+    ]
+    client = StreamClient(
+        _provider(), "key", policy=_policy(), transport=httpx.MockTransport(handler)
+    )
+    chunks = await _collect_messages(client, messages, on_retry=on_retry)
+
+    assert len(requests) == 2
+    first = json.loads(requests[0].content)["messages"][1]["tool_calls"][0]["function"]
+    second = json.loads(requests[1].content)["messages"][1]["tool_calls"][0]["function"]
+    assert first["arguments"] == '{"path":"audit.md"'
+    assert second["arguments"] == "{}"
+    assert chunks == [{"choices": [{"delta": {"content": "recovered"}}]}]
+    assert events[0]["attempt"] == 2
+    assert events[0]["delay_ms"] == 0
+    assert "HTTP 400" in events[0]["message"]
+    assert "tools.0.arguments: invalid JSON" in events[0]["message"]
+
+
+async def test_stream_does_not_retry_a_clean_400():
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "Provider returned error",
+                    "code": 400,
+                    "metadata": {"raw": "tools.0.arguments: invalid JSON"},
+                }
+            },
+        )
+
+    client = StreamClient(
+        _provider(), "key", policy=_policy(), transport=httpx.MockTransport(handler)
+    )
+    with pytest.raises(ProviderError) as excinfo:
+        await _collect(client)
+
+    assert len(requests) == 1
+    exc = excinfo.value
+    assert exc.status == 400
+    assert exc.code == "request"
+    assert exc.upstream_raw == "tools.0.arguments: invalid JSON"
+    assert "tools.0.arguments: invalid JSON" in exc.detail
+    assert "tools.0.arguments: invalid JSON" in str(exc)
 
 
 async def _collect(client: StreamClient, **kwargs):

@@ -35,10 +35,12 @@ from .providers import (
     StreamClient,
     extract_delta,
     is_deepseek_model,
+    is_valid_tool_call_arguments,
     lower_reasoning_fields,
     merge_reasoning_details,
     reasoning_detail_text,
     resolve_provider,
+    sanitize_tool_call_arguments,
 )
 from .runs import Run
 from .tools.base import ToolContext, execute, schemas
@@ -542,6 +544,18 @@ async def build_context(
                 else:
                     rebuilt.append(part)
             message["content"] = rebuilt
+
+    # Last defence for stored history: never replay a tool call whose
+    # arguments are not valid JSON (a truncated model-generated blob would
+    # make strict providers reject the whole request with a terminal 400).
+    selected, malformed = sanitize_tool_call_arguments(selected)
+    if malformed:
+        logger.warning(
+            "Sanitized %d malformed tool-call argument(s) from stored history "
+            "for chat %s before replay",
+            malformed,
+            chat_id,
+        )
     return selected
 
 
@@ -947,13 +961,28 @@ async def run_turn(
             for index, call in enumerate(ordered):
                 call_id = call["id"] or f"call_{step}_{index}"
                 call["id"] = call_id
+                replay_arguments = call["arguments"] or "{}"
+                if not is_valid_tool_call_arguments(replay_arguments):
+                    # Truncated/malformed JSON from the model: keep the call's
+                    # identity and its (error) tool result so the model can
+                    # self-correct, but never replay the bad blob verbatim —
+                    # strict providers reject the next request with a 400.
+                    # Execution below still receives the raw string, so the
+                    # tool result reports the JSON error.
+                    logger.warning(
+                        "Malformed JSON arguments for %s tool call %s; "
+                        "replacing them with {} in the replayed history",
+                        call["name"],
+                        call_id,
+                    )
+                    replay_arguments = "{}"
                 assistant_calls.append(
                     {
                         "id": call_id,
                         "type": "function",
                         "function": {
                             "name": call["name"],
-                            "arguments": call["arguments"] or "{}",
+                            "arguments": replay_arguments,
                         },
                     }
                 )
@@ -1134,21 +1163,45 @@ async def run_turn(
 
     except ProviderError as exc:
         error_message = str(exc)
-        await emit(
-            {
-                "type": "error",
-                "message": error_message,
-                "code": exc.code,
-                "provider": exc.provider or (resolved.provider.id if resolved else ""),
-                "account": exc.account,
-            }
+        # Provider failures used to vanish from the journal entirely,
+        # leaving only "Provider returned error" in the UI. Log the full
+        # classification (including OpenRouter's metadata.raw) so a failed
+        # run is diagnosable from `journalctl --user -u nexus.service`.
+        logger.warning(
+            "Provider error for chat %s message %s: %s "
+            "(status=%s code=%s provider=%s account=%s upstream_raw=%s)",
+            chat_id,
+            assistant_message_id,
+            exc,
+            getattr(exc, "status", 0),
+            exc.code,
+            exc.provider or (resolved.provider.id if resolved else ""),
+            exc.account,
+            getattr(exc, "upstream_raw", "") or getattr(exc, "detail", ""),
         )
+        error_event: dict[str, Any] = {
+            "type": "error",
+            "message": error_message,
+            "code": exc.code,
+            "provider": exc.provider or (resolved.provider.id if resolved else ""),
+            "account": exc.account,
+        }
+        if getattr(exc, "status", 0):
+            error_event["status"] = exc.status
+        if getattr(exc, "detail", ""):
+            error_event["detail"] = exc.detail
+        if getattr(exc, "upstream_raw", ""):
+            error_event["upstream_raw"] = exc.upstream_raw
+        await emit(error_event)
     except asyncio.CancelledError:
         cancelled = True
         interrupted = True
         raise
     except Exception as exc:
         error_message = f"{type(exc).__name__}: {exc}"
+        logger.warning(
+            "Unexpected error for chat %s message %s: %s", chat_id, assistant_message_id, exc
+        )
         await emit({"type": "error", "message": error_message})
     finally:
         duration_ms = int((time.monotonic() - started) * 1000)

@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Awaitable, Callable, NamedTuple
 
@@ -30,16 +31,25 @@ from .config import CONFIG
 from .db import Database
 from .retry import RetryPolicy, error_code
 
+logger = logging.getLogger(__name__)
+
 RetryCallback = Callable[[dict[str, Any]], Awaitable[None] | None]
 
 
 class _RetryRequest(Exception):
-    """Internal signal: close this response and retry after the given delay."""
+    """Internal signal: close this response and retry after the given delay.
 
-    def __init__(self, message: str, delay: float):
+    ``sanitized_recovery`` marks the one narrow retry issued after an HTTP
+    400 when the outgoing history contained unparseable tool-call arguments:
+    that retry resends the payload with those arguments replaced, so it must
+    not consume one of the policy's regular retry attempts.
+    """
+
+    def __init__(self, message: str, delay: float, *, sanitized_recovery: bool = False):
         super().__init__(message)
         self.message = message
         self.delay = delay
+        self.sanitized_recovery = sanitized_recovery
 
 
 class ProviderError(RuntimeError):
@@ -49,6 +59,14 @@ class ProviderError(RuntimeError):
     ``request``, ``network`` (or empty when unknown). ``provider`` is the
     provider id that failed and ``account`` the account label, so the UI can
     tell the user exactly which key needs attention.
+
+    ``status`` is the HTTP status that produced the failure (0 when the
+    failure never reached an HTTP response). ``detail`` is the provider's
+    error detail without the ``"<label> returned HTTP <status>:"`` prefix,
+    and ``upstream_raw`` preserves OpenRouter's ``error.metadata.raw`` —
+    the upstream provider's own reason, which the generic
+    ``error.message`` (often just "Provider returned error") would
+    otherwise hide. ``raw`` is kept as a short alias for ``upstream_raw``.
     """
 
     def __init__(
@@ -58,11 +76,18 @@ class ProviderError(RuntimeError):
         code: str = "",
         provider: str = "",
         account: str = "",
+        status: int = 0,
+        detail: str = "",
+        upstream_raw: str = "",
     ):
         super().__init__(message)
         self.code = code
         self.provider = provider
         self.account = account
+        self.status = status
+        self.detail = detail
+        self.upstream_raw = upstream_raw
+        self.raw = upstream_raw
 
 
 @dataclass(frozen=True)
@@ -667,6 +692,77 @@ def _headers(provider: ProviderSpec, key: str) -> dict[str, str]:
     return headers
 
 
+def is_valid_tool_call_arguments(arguments: Any) -> bool:
+    """Whether a tool call's ``arguments`` are a JSON object string.
+
+    Providers (Google Vertex via OpenRouter in particular) reject a
+    replayed assistant tool call whose arguments are not valid JSON, so a
+    truncated model-generated blob must never be echoed back verbatim.
+    A dict is accepted as-is; a string must parse to a JSON object.
+    """
+    if isinstance(arguments, dict):
+        return True
+    if not isinstance(arguments, str):
+        return False
+    text = arguments.strip()
+    if not text:
+        return False
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(parsed, dict)
+
+
+def sanitize_tool_call_arguments(
+    messages: list[dict],
+) -> tuple[list[dict], int]:
+    """Replace unparseable tool-call arguments in ``messages`` with ``{}``.
+
+    Returns ``(cleaned, count)`` where ``count`` is how many tool calls had
+    invalid arguments. Messages without a change are shared with the input
+    (no deep copy of large content such as embedded images); only an
+    assistant message containing a fixed call — and that call/function —
+    is copied. Replacing rather than dropping the call keeps the paired
+    ``role: "tool"`` result attached, so the model still sees that the
+    call failed and can self-correct.
+    """
+    cleaned: list[dict] = []
+    replaced = 0
+    for message in messages:
+        if (
+            not isinstance(message, dict)
+            or message.get("role") != "assistant"
+            or not isinstance(message.get("tool_calls"), list)
+        ):
+            cleaned.append(message)
+            continue
+        calls: list[Any] = []
+        changed = False
+        for call in message["tool_calls"]:
+            if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
+                calls.append(call)
+                continue
+            arguments = call["function"].get("arguments", "{}")
+            if is_valid_tool_call_arguments(arguments):
+                calls.append(call)
+                continue
+            new_call = dict(call)
+            new_function = dict(call["function"])
+            new_function["arguments"] = "{}"
+            new_call["function"] = new_function
+            calls.append(new_call)
+            changed = True
+            replaced += 1
+        if changed:
+            new_message = dict(message)
+            new_message["tool_calls"] = calls
+            cleaned.append(new_message)
+        else:
+            cleaned.append(message)
+    return cleaned, replaced
+
+
 class StreamClient:
     def __init__(
         self,
@@ -722,12 +818,28 @@ class StreamClient:
             return True
         return False
 
-    def _provider_error(self, message: str, *, status: int, body: str = "") -> ProviderError:
+    def _provider_error(
+        self, message: str, *, status: int, body: str = "", raw: str = ""
+    ) -> ProviderError:
+        detail = _error_detail(body) if body else ""
+        upstream_raw = (raw or _raw_from_body(body))[:4000]
+        logger.warning(
+            "%s (status=%s code=%s provider=%s account=%s upstream_raw=%s)",
+            message,
+            status,
+            error_code(status, body),
+            self.provider.id,
+            self.provider.account_label,
+            upstream_raw or detail,
+        )
         return ProviderError(
             message,
             code=error_code(status, body),
             provider=self.provider.id,
             account=self.provider.account_label,
+            status=status,
+            detail=detail,
+            upstream_raw=upstream_raw,
         )
 
     async def stream(
@@ -771,8 +883,21 @@ class StreamClient:
         yielded = False
         last_error: Exception | None = None
         label = self.provider.describe
+        # A model-generated tool call can carry truncated, unparseable JSON
+        # arguments (for example when a long write_file body hits the output
+        # cap). Replaying that verbatim poisons every later request — Google
+        # Vertex rejects it with a terminal HTTP 400. The agent loop already
+        # sanitizes the history it builds, so this is the backstop for any
+        # other caller: remember a sanitized copy, and if the provider
+        # answers 400 to a history known to contain malformed arguments,
+        # retry exactly once with the sanitized payload. Other 400s stay
+        # terminal — retrying auth/request errors indiscriminately is wrong.
+        sanitized_messages, malformed_tool_calls = sanitize_tool_call_arguments(messages)
+        sanitized_retry_used = False
 
-        for attempt in range(1, attempts + 1):
+        attempt = 0
+        while attempt < attempts:
+            attempt += 1
             if cancel is not None and cancel.is_set():
                 return
             try:
@@ -789,6 +914,22 @@ class StreamClient:
                             body = (await response.aread()).decode("utf-8", "replace")
                             detail = _error_detail(body)
                             message = f"{label} returned HTTP {response.status_code}: {detail}"
+                            if (
+                                response.status_code == 400
+                                and malformed_tool_calls
+                                and not sanitized_retry_used
+                                and not yielded
+                            ):
+                                sanitized_retry_used = True
+                                payload["messages"] = sanitized_messages
+                                logger.warning(
+                                    "%s returned HTTP 400 and the history contains %d "
+                                    "malformed tool-call argument(s); retrying once "
+                                    "with sanitized arguments",
+                                    label,
+                                    malformed_tool_calls,
+                                )
+                                raise _RetryRequest(message, 0.0, sanitized_recovery=True)
                             if (
                                 not yielded
                                 and attempt < attempts
@@ -807,6 +948,7 @@ class StreamClient:
 
                         retry_message: str | None = None
                         retry_delay = 0.0
+                        retry_sanitized = False
                         async for line in response.aiter_lines():
                             if cancel is not None and cancel.is_set():
                                 return
@@ -827,6 +969,24 @@ class StreamClient:
                                 status, detail = stream_error
                                 message = f"{label} stream error: {detail}"
                                 if (
+                                    status == 400
+                                    and malformed_tool_calls
+                                    and not sanitized_retry_used
+                                    and not yielded
+                                ):
+                                    sanitized_retry_used = True
+                                    payload["messages"] = sanitized_messages
+                                    retry_sanitized = True
+                                    retry_message = message
+                                    logger.warning(
+                                        "%s stream error HTTP 400 and the history contains %d "
+                                        "malformed tool-call argument(s); retrying once "
+                                        "with sanitized arguments",
+                                        label,
+                                        malformed_tool_calls,
+                                    )
+                                    break
+                                if (
                                     not yielded
                                     and attempt < attempts
                                     and self.policy.should_retry(status, detail)
@@ -837,12 +997,19 @@ class StreamClient:
                                         self.policy.retry_after_ms(response.headers),
                                     )
                                     break
-                                raise self._provider_error(message, status=status, body=detail)
+                                raise self._provider_error(
+                                    message,
+                                    status=status,
+                                    body=detail,
+                                    raw=_error_raw(chunk.get("error")),
+                                )
                             yielded = True
                             yield chunk
 
                         if retry_message is not None:
-                            raise _RetryRequest(retry_message, retry_delay)
+                            raise _RetryRequest(
+                                retry_message, retry_delay, sanitized_recovery=retry_sanitized
+                            )
                         return
                     finally:
                         await response.aclose()
@@ -856,6 +1023,11 @@ class StreamClient:
                 )
                 if not await self._wait(retry.delay, cancel):
                     return
+                if retry.sanitized_recovery:
+                    # The sanitized retry is in addition to the policy's
+                    # regular attempts (it is the only extra one, guarded by
+                    # sanitized_retry_used), so hand this attempt back.
+                    attempt -= 1
                 continue
             except ProviderError:
                 raise
@@ -898,6 +1070,51 @@ class StreamClient:
         )
 
 
+def _error_raw(error: Any) -> str:
+    """Return OpenRouter's ``error.metadata.raw`` upstream reason, if present.
+
+    OpenRouter forwards the upstream provider's own error text in
+    ``metadata.raw`` while ``error.message`` is often a generic
+    "Provider returned error" — discarding ``raw`` made real failures
+    (for example a Vertex 400) undiagnosable from the UI and the logs.
+    """
+    if not isinstance(error, dict):
+        return ""
+    metadata = error.get("metadata")
+    if isinstance(metadata, dict):
+        raw = metadata.get("raw")
+        if raw is not None and str(raw).strip():
+            return raw.strip() if isinstance(raw, str) else json.dumps(
+                raw, ensure_ascii=False, default=str
+            )
+    direct = error.get("raw")
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    return ""
+
+
+def _raw_from_body(body: str) -> str:
+    """Extract ``error.metadata.raw`` from a raw HTTP error body."""
+    try:
+        parsed = json.loads(body)
+    except (TypeError, json.JSONDecodeError):
+        return ""
+    if isinstance(parsed, dict):
+        return _error_raw(parsed.get("error")) or _error_raw(parsed)
+    return ""
+
+
+def _combine_error_detail(message: str, raw: str) -> str:
+    """Join a generic error message with the upstream raw reason."""
+    message = (message or "").strip()
+    raw = (raw or "").strip()
+    if raw and raw not in message:
+        combined = f"{message}: {raw}" if message else raw
+    else:
+        combined = message or raw
+    return combined[:600]
+
+
 def _stream_error(chunk: dict) -> tuple[int, str] | None:
     """Extract an error object delivered inside an otherwise-200 SSE stream."""
     if not isinstance(chunk, dict) or "error" not in chunk:
@@ -906,9 +1123,10 @@ def _stream_error(chunk: dict) -> tuple[int, str] | None:
     if not error:
         return None
     if isinstance(error, dict):
-        message = str(error.get("message") or error.get("detail") or error or "Provider error")[
-            :600
-        ]
+        message = _combine_error_detail(
+            str(error.get("message") or error.get("detail") or error or "Provider error"),
+            _error_raw(error),
+        )
         raw_status = error.get("status") or error.get("code") or error.get("type")
         status = 0
         if isinstance(raw_status, int):
@@ -926,18 +1144,29 @@ def _stream_error(chunk: dict) -> tuple[int, str] | None:
 
 
 def _error_detail(body: str) -> str:
+    """Human-readable detail from a provider error body.
+
+    Keeps ``error.metadata.raw`` (see :func:`_error_raw`) alongside
+    ``error.message`` so a generic upstream message still surfaces the
+    real reason, e.g. "Provider returned error: <Vertex validation text>".
+    """
     try:
         parsed = json.loads(body)
-    except json.JSONDecodeError:
+    except (TypeError, json.JSONDecodeError):
         return body[:600]
     if isinstance(parsed, dict):
         error = parsed.get("error")
         if isinstance(error, dict):
-            return str(error.get("message") or error)[:600]
+            return _combine_error_detail(
+                str(error.get("message") or error.get("detail") or error),
+                _error_raw(error),
+            )
         if error:
             return str(error)[:600]
         if parsed.get("detail"):
-            return str(parsed["detail"])[:600]
+            detail = parsed["detail"]
+            raw = _raw_from_body(body) if isinstance(detail, str) else ""
+            return _combine_error_detail(str(detail), raw)
     return body[:600]
 
 
