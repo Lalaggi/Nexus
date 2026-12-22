@@ -148,6 +148,7 @@ _STEPS = [
             {"type": "reasoning.text", "text": "first plan", "signature": "sig-1", "index": 0}
         ],
         "tool_call_ids": ["call_1"],
+        "upstream_provider": "google-vertex",
     },
     {
         "text": "",
@@ -155,6 +156,7 @@ _STEPS = [
         "reasoning_field": None,
         "reasoning_details": [{"type": "reasoning.encrypted", "data": "opaque-blob", "index": 0}],
         "tool_call_ids": ["call_2"],
+        "upstream_provider": "google-vertex",
     },
 ]
 
@@ -181,17 +183,36 @@ async def _seed(db):
 
 
 async def test_build_context_native_replay_same_model(db):
+    # Same OpenRouter slug but no upstream pin: the origin host is not
+    # guaranteed, so portable reasoning (scalar text) replays and the
+    # signed/encrypted details — scoped to the origin host — are dropped.
     chat_id = await _seed(db)
     context = await build_context(
         db, chat_id, target_provider="openrouter", target_model_id="anthropic/claude-sonnet-4.6"
     )
     tool_groups = [m for m in context if m.get("tool_calls")]
     assert len(tool_groups) == 2
-    # Original call ids preserved; reasoning on the producing message.
     assert tool_groups[0]["tool_calls"][0]["id"] == "call_1"
     assert tool_groups[0]["reasoning"] == "first plan"
-    assert tool_groups[0]["reasoning_details"] == _STEPS[0]["reasoning_details"]
+    assert "reasoning_details" not in tool_groups[0]
     assert tool_groups[1]["tool_calls"][0]["id"] == "call_2"
+    assert "reasoning_details" not in tool_groups[1]
+    assert "reasoning_content" not in tool_groups[1]
+
+
+async def test_build_context_native_replay_pinned_upstream(db):
+    # Routing pinned to the origin host (google-vertex): full native replay.
+    chat_id = await _seed(db)
+    context = await build_context(
+        db,
+        chat_id,
+        target_provider="openrouter",
+        target_model_id="anthropic/claude-sonnet-4.6",
+        upstream_pin="google-vertex",
+    )
+    tool_groups = [m for m in context if m.get("tool_calls")]
+    assert len(tool_groups) == 2
+    assert tool_groups[0]["reasoning_details"] == _STEPS[0]["reasoning_details"]
     assert tool_groups[1]["reasoning_details"] == _STEPS[1]["reasoning_details"]
     assert "reasoning_content" not in tool_groups[1]
     # Interleaving preserved: second reasoning comes after the first result.
@@ -213,6 +234,103 @@ async def test_build_context_cross_model_drops_native_fields(db):
     final = context[-1]
     assert "first plan" in final["content"]
     assert "Done." in final["content"]
+
+
+def test_extract_delta_captures_upstream_provider():
+    decoded = extract_delta(
+        {
+            "provider": "Google Vertex",
+            "id": "gen-123",
+            "choices": [{"delta": {"content": "hi"}}],
+        }
+    )
+    assert decoded.upstream_provider == "Google Vertex"
+    assert decoded.generation_id == "gen-123"
+
+    decoded = extract_delta({"choices": [{"delta": {"content": "hi"}}]})
+    assert decoded.upstream_provider == ""
+    assert decoded.generation_id == ""
+
+
+def test_target_uses_opaque_reasoning_detection():
+    from nexus.agent import _target_uses_opaque_reasoning
+
+    def row(model, details, provider="openrouter"):
+        return {
+            "role": "assistant",
+            "id": "r1",
+            "provider": provider,
+            "model": model,
+            "reasoning_steps": [{"reasoning_details": details}],
+        }
+
+    signed = [{"type": "reasoning.text", "text": "t", "signature": "sig"}]
+    encrypted = [{"type": "reasoning.encrypted", "data": "blob"}]
+    unsigned = [{"type": "reasoning.text", "text": "t"}]
+
+    # Same family, opaque details -> sticky routing warranted.
+    assert _target_uses_opaque_reasoning(
+        [row("anthropic/claude-sonnet-4.6", signed)],
+        "openrouter",
+        "anthropic/claude-sonnet-4.5",
+    )
+    assert _target_uses_opaque_reasoning(
+        [row("meta/muse-ember-1.1", encrypted)], "openrouter", "meta/muse-ember-1.1"
+    )
+    # Unsigned-only reasoning: open, no stickiness.
+    assert not _target_uses_opaque_reasoning(
+        [row("deepseek/deepseek-v4-flash", unsigned)],
+        "openrouter",
+        "deepseek/deepseek-v4-flash",
+    )
+    # Different family / provider: not this target's encrypted reasoning.
+    assert not _target_uses_opaque_reasoning(
+        [row("anthropic/claude-sonnet-4.6", signed)],
+        "openrouter",
+        "deepseek/deepseek-v4-flash",
+    )
+    assert not _target_uses_opaque_reasoning(
+        [row("anthropic/claude-sonnet-4.6", signed, provider="nim")],
+        "openrouter",
+        "anthropic/claude-sonnet-4.6",
+    )
+    # Skipped (current streaming) row does not count.
+    assert not _target_uses_opaque_reasoning(
+        [row("anthropic/claude-sonnet-4.6", signed)],
+        "openrouter",
+        "anthropic/claude-sonnet-4.6",
+        {"r1"},
+    )
+
+
+def test_lower_reasoning_fields_portable_drops_opaque():
+    record = {
+        "reasoning": "scalar plan",
+        "reasoning_field": "reasoning",
+        "reasoning_details": [
+            {"type": "reasoning.text", "text": "unsigned", "index": 0},
+            {"type": "reasoning.encrypted", "data": "blob", "index": 1},
+            {"type": "reasoning.summary", "summary": "signed", "signature": "sig", "index": 2},
+        ],
+    }
+    fields = lower_reasoning_fields(record, native=True, include_opaque=False)
+    assert fields["reasoning"] == "scalar plan"
+    assert [d["type"] for d in fields["reasoning_details"]] == ["reasoning.text"]
+
+
+async def test_build_context_same_family_portable_without_pin(db):
+    # Slug upgrade within the family on OpenRouter: portable reasoning
+    # replays, opaque details stay host-scoped without a pin.
+    chat_id = await _seed(db)
+    context = await build_context(
+        db,
+        chat_id,
+        target_provider="openrouter",
+        target_model_id="anthropic/claude-sonnet-4.5",
+    )
+    tool_groups = [m for m in context if m.get("tool_calls")]
+    assert tool_groups[0]["reasoning"] == "first plan"
+    assert "reasoning_details" not in tool_groups[0]
 
 
 async def test_build_context_deepseek_target_reconstructs_reasoning_content(db):
@@ -262,10 +380,12 @@ class _CapturingClient:
     def __init__(self):
         self.calls = 0
         self.seen: list[list[dict]] = []
+        self.session_ids: list[object] = []
 
     async def stream(self, messages, tools=None, **kwargs):
         self.calls += 1
         self.seen.append(list(messages))
+        self.session_ids.append(kwargs.get("session_id"))
         if self.calls == 1:
             yield {
                 "choices": [
@@ -358,6 +478,12 @@ async def test_run_turn_echoes_reasoning_on_tool_call_and_stores_steps(db, monke
         {"type": "reasoning.encrypted", "data": "blob-2", "index": 0},
     ]
     assert tool_message["tool_calls"][0]["id"] == "call_goal"
+
+    # Sticky routing engages only after encrypted reasoning is observed:
+    # first call has no session_id, the follow-up (after an opaque step)
+    # is pinned to this chat.
+    assert client.session_ids[0] is None
+    assert client.session_ids[1] == chat["id"]
 
     stored = await db.get_message(assistant["id"])
     assert stored["reasoning"] == "thinking about the goal"

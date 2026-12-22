@@ -18,9 +18,10 @@ class ToolResult:
     summary: str = ""
     data: dict[str, Any] = field(default_factory=dict)
     ok: bool = True
-    # Optional native visual content: [{"label", "mime", "data", "width", "height"}]
-    # where data is base64-encoded image bytes. The agent loop turns these into
-    # image_url parts for the next model step and never persists them.
+    # Optional native media content: [{"kind", "modality", "label", "mime",
+    # "data", ...}] where data is base64 (raw, no data: prefix) and kind is
+    # image|audio|video|file. The agent loop turns these into the matching
+    # OpenRouter content parts for the next model step and never persists them.
     media: list[dict[str, Any]] = field(default_factory=list)
 
     def as_message(self) -> str:
@@ -33,6 +34,20 @@ class ToolContext:
     db: Database
     emit: Callable[[dict], Awaitable[None]] | None = None
     supports_vision: bool = True
+    # OpenRouter-listed input modalities for the resolved model, or None when
+    # unknown. Native audio/video/file parts require the modality to be
+    # explicitly listed; images keep the legacy unknown-counts-as-yes rule.
+    input_modalities: frozenset[str] | None = None
+    provider_id: str = ""
+
+    def has_modality(self, modality: str) -> bool:
+        return self.input_modalities is not None and modality in self.input_modalities
+
+    @property
+    def supports_image(self) -> bool:
+        return self.supports_vision and (
+            self.input_modalities is None or "image" in self.input_modalities
+        )
 
     async def notify(self, event: dict) -> None:
         # A UI/transport failure must not turn a successful tool call into a

@@ -49,6 +49,8 @@ print("python", sys.version.split()[0])
 print("numpy", np.__version__, "pandas", pd.__version__)
 PY
 chmod 644 "$SCRATCH/workspace/smoke.py"
+mkdir -p "$SCRATCH/workspace/.tmp/run-test"
+# Keep env flags in sync with _build_podman_command in src/nexus/tools/sandbox.py.
 "${PODMAN[@]}" run --rm \
   --pull=never \
   --network=none \
@@ -62,7 +64,7 @@ chmod 644 "$SCRATCH/workspace/smoke.py"
   -v "$SCRATCH/uploads:/mnt/useruploads:ro" \
   -v "$SCRATCH/outputs:/mnt/outputs:rw" \
   -w /workspace \
-  -e HOME=/tmp -e MPLCONFIGDIR=/tmp/matplotlib -e PYTHONUNBUFFERED=1 -e MPLBACKEND=Agg \
+  -e HOME=/tmp -e TMPDIR=/workspace/.tmp/run-test -e TMP=/workspace/.tmp/run-test -e TEMP=/workspace/.tmp/run-test -e XDG_CACHE_HOME=/workspace/.tmp/cache -e MPLCONFIGDIR=/workspace/.tmp/matplotlib -e PYTHONUNBUFFERED=1 -e MPLBACKEND=Agg \
   "$IMAGE" sh -lc 'python -I /workspace/smoke.py && node --version && git --version'
 
 test -s "$SCRATCH/outputs/smoke.png"

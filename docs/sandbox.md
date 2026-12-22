@@ -6,8 +6,8 @@ The sandbox is an isolated Linux container for code execution. It is what makes 
 
 `/api/health` reports the sandbox mode:
 
-- `dedicated user sandbox` — the recommended mode. A dedicated `sandbox` user runs containers through a root-owned Podman wrapper, with a size-capped ext4 loop filesystem, narrow ACLs, and an nftables egress guard. Set up with `sudo ./scripts/setup-sandbox-user.sh`.
-- `current user (development mode)` — fallback. The app uses your own rootless Podman and `data/home/` for files. Convenient for development but does **not** isolate the sandbox from your account.
+- `dedicated user sandbox` — the recommended mode. A dedicated `sandbox` user runs containers through a root-owned Podman wrapper, with a size-capped ext4 loop filesystem and narrow ACLs. Set up with `sudo ./scripts/setup-sandbox-user.sh`. The status also reports `isolation: dedicated|partial|development`; `partial` (account exists, wrapper missing) and `development` carry a warning instead of presenting fallback storage as fully isolated.
+- `current user (development mode)` — fallback. The app uses your own rootless Podman and `data/home/` for files. Convenient for development but does **not** isolate the sandbox from your account (and `df` inside the sandbox then reports the host filesystem).
 
 ## What setup-sandbox-user.sh creates
 
@@ -17,10 +17,9 @@ Run `sudo ./scripts/setup-sandbox-user.sh`. It creates:
 2. A 40 GB ext4 loop image at `/var/lib/nexus-sandbox.img`, mounted at `/srv/nexus-sandbox` (with an fstab entry).
 3. `/home/nexus` bind-mounted from that image, owned by you, with narrow ACLs for the sandbox account.
 4. A root-owned Podman wrapper at `/usr/local/bin/nexus-sandbox-podman` plus a sudoers rule so the app can run containers as `sandbox` but not as root.
-5. An nftables egress guard (`/etc/nexus-sandbox-firewall.nft`, systemd service `nexus-sandbox-firewall`) that drops sandbox traffic to loopback, LAN, link-local, and metadata addresses while allowing public internet and DNS.
-6. The sandbox image (`localhost/nexus-code-sandbox:latest`), built as the sandbox account from `sandbox/Containerfile`.
+5. The sandbox image (`localhost/nexus-code-sandbox:latest`), built as the sandbox account from `sandbox/Containerfile`.
 
-The script is idempotent.
+The script is idempotent and records every artifact it creates in `/var/lib/nexus-sandbox/manifest`. `--dry-run` prints the plan without changes or root. The host nftables egress guard is **off by default** (a UID-keyed host-wide table conflicts with ufw/iptables-nft and Podman's network helpers); pass `--with-firewall` to install it explicitly. Undo everything recorded with `sudo ./scripts/teardown-sandbox-user.sh --yes` (dry-run by default; data is kept unless `--purge-data` is passed; pre-existing users/files the script did not create are never removed). Upgrades from older script versions with an existing disk image but no manifest require `--adopt-existing` on re-run.
 
 ## Per-call isolation
 
@@ -34,7 +33,8 @@ Each `sandbox` call is an ephemeral container (`--rm`):
   - `/workspace` — read-write scratch, persists for this conversation
   - `/mnt/useruploads` — read-only uploads
   - `/mnt/outputs` — read-write, user-visible outputs
-- Outbound internet allowed; private ranges dropped by nftables keyed on the sandbox UID.
+- Outbound internet allowed via Podman's rootless networking; private-IP literals and network-recon patterns (`/proc/mounts`, `mount`, `lsblk`, …) are blocked in commands by the app. No host firewall is installed by default.
+- `TMPDIR` points at a per-call directory on `/workspace` (disk), so pip installs unpack there instead of exhausting the small `/tmp` tmpfs (`ASSISTANT_SANDBOX_TMPFS_SIZE`, default `256m`).
 
 ## Persistent Python packages
 
@@ -75,7 +75,7 @@ Two pre-flight checks run before any command reaches the container:
 
 1. **Private IP blocker** (`sandbox_block_private_ips`, default `true`) — rejects commands containing raw private IP literals (`192.168.x.x`, `10.x.x.x`, `127.0.0.1`, `169.254.x.x`, `0.0.0.0`, IPv6 link-local/multicast, etc.). Stops naive commands like `curl http://192.168.50.1`.
 
-2. **Network reconnaissance blocker** — rejects commands containing patterns that reveal network topology or host internals (`ip route`, `ip addr`, `/proc/net/*`, `ifconfig`, `netstat`, `ss`, `/proc/1/mountinfo`, etc.). Stops a model from deriving the gateway IP programmatically to bypass the IP blocker.
+2. **Network reconnaissance blocker** — rejects commands containing patterns that reveal network topology or host internals (`ip route`, `ip addr`, `/proc/net/*`, `/proc/mounts`, `/proc/*/mountinfo`, `mount`, `lsblk`, `ifconfig`, `netstat`, `ss`, etc.). Stops a model from deriving the gateway IP programmatically to bypass the IP blocker. (`df` is deliberately allowed: it is legitimate disk debugging, and with `TMPDIR` on `/workspace` its output is no longer misleading.)
 
 These are defense-in-depth, not a perimeter. A determined model can still bypass them via obfuscation, DNS rebinding, or connecting through a public proxy.
 

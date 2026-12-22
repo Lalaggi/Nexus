@@ -465,6 +465,148 @@ async def test_stop_interrupts_a_long_retry_wait():
     assert elapsed < 1.5
 
 
+async def test_stream_retries_400_once_with_opaque_reasoning_stripped():
+    import json
+
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        body = json.loads(request.content)
+        assistant = body["messages"][1]
+        details = assistant.get("reasoning_details") or []
+        if any(d.get("type") == "reasoning.encrypted" for d in details):
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "Provider returned error",
+                        "code": 400,
+                        "metadata": {"raw": "thought signature validation failed"},
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=b'data: {"choices":[{"delta":{"content":"recovered"}}]}\n\ndata: [DONE]\n\n',
+        )
+
+    messages = [
+        {"role": "user", "content": "hello"},
+        {
+            "role": "assistant",
+            "content": None,
+            "reasoning": "portable scalar",
+            "reasoning_details": [
+                {"type": "reasoning.text", "text": "unsigned", "index": 0},
+                {"type": "reasoning.encrypted", "data": "opaque-blob", "index": 1},
+                {
+                    "type": "reasoning.summary",
+                    "summary": "signed",
+                    "signature": "sig-1",
+                    "index": 2,
+                },
+            ],
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": "{}"},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "name": "read_file", "content": "ok"},
+    ]
+    client = StreamClient(
+        _provider(), "key", policy=_policy(), transport=httpx.MockTransport(handler)
+    )
+    chunks = []
+    async for chunk in client.stream(messages, [{"type": "function", "function": {"name": "read_file"}}]):
+        chunks.append(chunk)
+
+    assert len(requests) == 2
+    second = json.loads(requests[1].content)["messages"][1]
+    # Opaque details stripped; portable scalar + unsigned detail + pairing kept.
+    assert second["reasoning"] == "portable scalar"
+    assert [d["type"] for d in second["reasoning_details"]] == ["reasoning.text"]
+    assert second["tool_calls"][0]["id"] == "call_1"
+    assert chunks == [{"choices": [{"delta": {"content": "recovered"}}]}]
+
+
+async def test_stream_does_not_strip_reasoning_for_unrelated_400():
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            400,
+            json={"error": {"message": "bad temperature", "code": 400}},
+        )
+
+    messages = [
+        {"role": "user", "content": "hello"},
+        {
+            "role": "assistant",
+            "content": None,
+            "reasoning_details": [
+                {"type": "reasoning.encrypted", "data": "opaque-blob", "index": 0}
+            ],
+        },
+    ]
+    client = StreamClient(
+        _provider(), "key", policy=_policy(), transport=httpx.MockTransport(handler)
+    )
+    raised = False
+    try:
+        async for _chunk in client.stream(messages, None):
+            pass
+    except Exception:
+        raised = True
+
+    assert raised
+    assert len(requests) == 1
+
+
+async def test_session_id_sent_only_for_openrouter():
+    import json
+
+    bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n',
+        )
+
+    def spec(provider_id: str) -> ProviderSpec:
+        return ProviderSpec(
+            id=provider_id,
+            label=provider_id,
+            base_url="https://example.test/v1",
+            model_id="test/model",
+            key_name="test_key",
+            docs="https://example.test",
+        )
+
+    or_client = StreamClient(
+        spec("openrouter"), "key", policy=_policy(), transport=httpx.MockTransport(handler)
+    )
+    await _collect(or_client, session_id="chat123")
+    assert bodies[-1]["session_id"] == "chat123"
+
+    await _collect(or_client)
+    assert "session_id" not in bodies[-1]
+
+    nim_client = StreamClient(
+        spec("nim"), "key", policy=_policy(), transport=httpx.MockTransport(handler)
+    )
+    await _collect(nim_client, session_id="chat123")
+    assert "session_id" not in bodies[-1]
+
+
 def test_policy_loads_retry_after_with_its_own_cap():
     policy = RetryPolicy(retry_after_max=2.0)
     assert policy.retry_after_ms({"retry-after": "30"}) == 2_000

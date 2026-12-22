@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import io
+import mimetypes
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,29 @@ IMAGE_SUFFIXES = {
     ".tiff",
 }
 PDF_SUFFIXES = {".pdf"}
+
+# Modality classification for native media parts. The suffix is authoritative
+# for known suffixes (uploads can arrive as application/octet-stream);
+# mimetypes only fills in unknown suffixes. Audio formats map to the
+# extension-like format string OpenRouter's input_audio part expects.
+AUDIO_SUFFIXES: dict[str, tuple[str, str]] = {
+    ".mp3": ("audio/mpeg", "mp3"),
+    ".wav": ("audio/wav", "wav"),
+    ".m4a": ("audio/mp4", "m4a"),
+    ".ogg": ("audio/ogg", "ogg"),
+    ".oga": ("audio/ogg", "ogg"),
+    ".flac": ("audio/flac", "flac"),
+    ".aac": ("audio/aac", "aac"),
+    ".aif": ("audio/aiff", "aiff"),
+    ".aiff": ("audio/aiff", "aiff"),
+}
+VIDEO_SUFFIXES: dict[str, str] = {
+    ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+    ".webm": "video/webm",
+    ".mpeg": "video/mpeg",
+    ".mpg": "video/mpeg",
+}
 
 
 class MediaError(RuntimeError):
@@ -56,6 +80,37 @@ def is_image_suffix(suffix: str) -> bool:
 
 def is_pdf_suffix(suffix: str) -> bool:
     return suffix.lower() in PDF_SUFFIXES
+
+
+def classify_media(path: Path) -> tuple[str, str, str] | None:
+    """Classify a file as ``(modality, mime, audio_format)`` or ``None``.
+
+    Modality is one of ``image``/``audio``/``video``/``file`` (PDFs are
+    ``file``). ``audio_format`` is the OpenRouter ``input_audio.format``
+    string and is empty for non-audio. Returns ``None`` for text and other
+    files that are not native-media candidates (e.g. ``.mkv``, ``.zip``).
+    """
+    suffix = path.suffix.lower()
+    if is_image_suffix(suffix):
+        mime, _ = mimetypes.guess_type(path.name)
+        return ("image", mime or "image/jpeg", "")
+    if is_pdf_suffix(suffix):
+        return ("file", "application/pdf", "")
+    if suffix in AUDIO_SUFFIXES:
+        mime, fmt = AUDIO_SUFFIXES[suffix]
+        return ("audio", mime, fmt)
+    if suffix in VIDEO_SUFFIXES:
+        return ("video", VIDEO_SUFFIXES[suffix], "")
+    # Unknown suffix: fall back to the guessed MIME family, but only for
+    # families OpenRouter accepts natively.
+    mime, _ = mimetypes.guess_type(path.name)
+    if mime:
+        if mime.startswith("audio/"):
+            fmt = suffix.lstrip(".") or mime.split("/", 1)[1]
+            return ("audio", mime, fmt)
+        if mime.startswith("video/") and mime in VIDEO_SUFFIXES.values():
+            return ("video", mime, "")
+    return None
 
 
 def _budget_bytes() -> int:
@@ -112,6 +167,8 @@ def render_image(path: Path) -> RenderedMedia:
         kind="image",
         items=[
             {
+                "kind": "image",
+                "modality": "image",
                 "label": path.name,
                 "mime": "image/jpeg",
                 "data": data,
@@ -160,6 +217,8 @@ def render_pdf(path: Path) -> RenderedMedia:
                 break
             items.append(
                 {
+                    "kind": "image",
+                    "modality": "image",
                     "label": f"Page {index + 1}",
                     "mime": "image/jpeg",
                     "data": data,
@@ -177,6 +236,30 @@ def render_pdf(path: Path) -> RenderedMedia:
         page_count=page_count,
         text=extract_pdf_text(path),
     )
+
+
+def encode_native_media(
+    path: Path, modality: str, mime: str, audio_format: str = ""
+) -> dict[str, Any]:
+    """Read a file as one native media item (raw base64, no data: prefix)."""
+    if path.stat().st_size > CONFIG.media_max_file_mb * 1024 * 1024:
+        raise MediaError(
+            f"{path.name} is larger than the {CONFIG.media_max_file_mb} MB media limit. "
+            "Trim or compress it, or inspect it with the sandbox instead."
+        )
+    data = base64.b64encode(path.read_bytes()).decode("ascii")
+    item: dict[str, Any] = {
+        "kind": modality,
+        "modality": modality,
+        "label": path.name,
+        "mime": mime,
+        "data": data,
+    }
+    if modality == "audio":
+        item["format"] = audio_format
+    if modality == "file":
+        item["filename"] = path.name
+    return item
 
 
 def render_media(path: Path) -> RenderedMedia:

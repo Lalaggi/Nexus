@@ -13,12 +13,59 @@
 #
 # This script is idempotent. Run it with sudo from the project directory:
 #
-#   sudo ./scripts/setup-sandbox-user.sh
+#   sudo ./scripts/setup-sandbox-user.sh [--with-firewall] [--dry-run]
+#
+# Everything created is recorded in /var/lib/nexus-sandbox/manifest so that
+# scripts/teardown-sandbox-user.sh can remove exactly those artifacts (and
+# nothing that pre-existed). The host nftables egress guard is OFF by
+# default: a host-wide table keyed on the sandbox UID interacts badly with
+# ufw/iptables-nft and with Podman's own rootless network helpers. Pass
+# --with-firewall only if you understand that tradeoff.
 #
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+
+SANDBOX_USER="${SANDBOX_USER:-sandbox}"
+SANDBOX_DISK="${SANDBOX_DISK:-/var/lib/nexus-sandbox.img}"
+SANDBOX_MOUNT="${SANDBOX_MOUNT:-/srv/nexus-sandbox}"
+SANDBOX_SIZE="${SANDBOX_SIZE:-40G}"
+ASSISTANT_HOME="${ASSISTANT_HOME:-/home/nexus}"
+WRAPPER="/usr/local/bin/nexus-sandbox-podman"
+SUDOERS="/etc/sudoers.d/nexus-sandbox"
+MANIFEST_DIR="/var/lib/nexus-sandbox"
+MANIFEST="${MANIFEST_DIR}/manifest"
+
+WITH_FIREWALL=0
+DRY_RUN=0
+ADOPT_EXISTING=0
+for arg in "$@"; do
+  case "${arg}" in
+    --with-firewall) WITH_FIREWALL=1 ;;
+    --dry-run) DRY_RUN=1 ;;
+    --adopt-existing) ADOPT_EXISTING=1 ;;
+    -h|--help)
+      echo "usage: sudo $0 [--with-firewall] [--adopt-existing] [--dry-run]" >&2
+      exit 0 ;;
+    *) echo "error: unknown argument '${arg}'" >&2; exit 2 ;;
+  esac
+done
+
+if [[ "${DRY_RUN}" -eq 1 ]]; then
+  cat <<EOF
+[dry-run] No changes will be made. Planned steps:
+  1. Create capped image ${SANDBOX_DISK} (${SANDBOX_SIZE}) mounted at ${SANDBOX_MOUNT} (+ fstab)
+  2. Create/locate user ${SANDBOX_USER}, subuid/subgid ranges, lingering user manager
+  3. Bind ${SANDBOX_MOUNT}/home at ${ASSISTANT_HOME} (+ fstab), ACLs for uploads/outputs/workspaces
+  4. Restrict ${PROJECT_ROOT}/data and .env permissions (originals recorded in manifest)
+  5. Install Podman wrapper ${WRAPPER} and sudoers rule ${SUDOERS}
+  6. Firewall: $([[ "${WITH_FIREWALL}" -eq 1 ]] && echo "INSTALL host nftables guard (opted in)" || echo "skipped (default; pass --with-firewall to enable)")
+  7. Build sandbox image as ${SANDBOX_USER}
+  8. Record every created artifact in ${MANIFEST} for teardown-sandbox-user.sh
+EOF
+  exit 0
+fi
 
 if [[ "${EUID}" -ne 0 ]]; then
   exec sudo -E bash "${PROJECT_ROOT}/scripts/setup-sandbox-user.sh" "$@"
@@ -31,16 +78,26 @@ if [[ -z "${APP_USER}" || "${APP_USER}" == "root" ]]; then
 fi
 APP_GROUP="$(id -gn "${APP_USER}")"
 
-SANDBOX_USER="${SANDBOX_USER:-sandbox}"
-SANDBOX_DISK="${SANDBOX_DISK:-/var/lib/nexus-sandbox.img}"
-SANDBOX_MOUNT="${SANDBOX_MOUNT:-/srv/nexus-sandbox}"
-SANDBOX_SIZE="${SANDBOX_SIZE:-40G}"
-ASSISTANT_HOME="${ASSISTANT_HOME:-/home/nexus}"
-WRAPPER="/usr/local/bin/nexus-sandbox-podman"
-SUDOERS="/etc/sudoers.d/nexus-sandbox"
-
-say() { printf '\n\033[1;35m==>\033[0m %s\n' "$*"; }
+say() { printf '\n\033[1;35m==>\033[0m %s\n' "$*" >&2; }
 warn() { printf '\033[1;33mwarning:\033[0m %s\n' "$*" >&2; }
+
+# Record each artifact this script creates so teardown can undo precisely.
+manifest() {
+  mkdir -p "${MANIFEST_DIR}"
+  printf '%s=%s\n' "$1" "$2" >> "${MANIFEST}"
+}
+
+# Refuse to silently adopt a pre-existing disk image that is not ours: the
+# old version of this script reused any file at SANDBOX_DISK, which could
+# mount (and ACL-chmod) somebody else's image. --adopt-existing records the
+# current state in a fresh manifest instead.
+if [[ -f "${SANDBOX_DISK}" && ! -f "${MANIFEST}" && "${ADOPT_EXISTING}" -ne 1 ]]; then
+  echo "error: ${SANDBOX_DISK} already exists but ${MANIFEST} does not." >&2
+  echo "Refusing to adopt unknown state. If this image was created by an older" >&2
+  echo "version of this script, re-run with --adopt-existing (teardown will then" >&2
+  echo "only remove what the new manifest records) or remove the file yourself." >&2
+  exit 1
+fi
 
 for cmd in truncate mkfs.ext4 mount findmnt setfacl getent visudo loginctl useradd usermod; do
   if ! command -v "${cmd}" >/dev/null 2>&1; then
@@ -60,8 +117,11 @@ if [[ ! -f "${SANDBOX_DISK}" ]]; then
   truncate -s "${SANDBOX_SIZE}" "${SANDBOX_DISK}"
   mkfs.ext4 -m 0 -F "${SANDBOX_DISK}" >/dev/null
   echo "created ${SANDBOX_DISK}"
+  manifest disk_image "${SANDBOX_DISK}"
+  manifest disk_size "${SANDBOX_SIZE}"
 else
   echo "using existing ${SANDBOX_DISK}"
+  manifest disk_image "${SANDBOX_DISK}"
 fi
 
 mkdir -p "${SANDBOX_MOUNT}"
@@ -72,17 +132,24 @@ fi
 
 add_fstab() {
   local line="$1"
-  grep -qF -- "${line}" /etc/fstab || printf '%s\n' "${line}" >> /etc/fstab
+  if grep -qF -- "${line}" /etc/fstab; then
+    return 0
+  fi
+  printf '%s\n' "${line}" >> /etc/fstab
+  manifest fstab_line "${line}"
 }
 add_fstab "${SANDBOX_DISK} ${SANDBOX_MOUNT} ext4 loop,nosuid,nodev,noatime,nofail 0 0"
 
 # --------------------------------------------------------------------- user
 say "Creating ${SANDBOX_USER} user"
+CREATED_USER=0
 if ! getent passwd "${SANDBOX_USER}" >/dev/null; then
   NOLOGIN="$(command -v nologin || echo /usr/bin/nologin)"
   useradd -d "${SANDBOX_MOUNT}" -M -s "${NOLOGIN}" "${SANDBOX_USER}"
+  CREATED_USER=1
   echo "created user ${SANDBOX_USER}"
 else
+  manifest created_user "no"
   current_home="$(getent passwd "${SANDBOX_USER}" | cut -d: -f6)"
   if [[ "${current_home}" != "${SANDBOX_MOUNT}" ]]; then
     usermod -d "${SANDBOX_MOUNT}" "${SANDBOX_USER}"
@@ -92,14 +159,23 @@ fi
 
 SANDBOX_UID="$(id -u "${SANDBOX_USER}")"
 SANDBOX_GID="$(id -g "${SANDBOX_USER}")"
+manifest sandbox_user "${SANDBOX_USER}"
+manifest sandbox_uid "${SANDBOX_UID}"
+manifest sandbox_gid "${SANDBOX_GID}"
+manifest created_user "$([[ "${CREATED_USER}" -eq 1 ]] && echo yes || echo no)"
+manifest sandbox_mount "${SANDBOX_MOUNT}"
+manifest assistant_home "${ASSISTANT_HOME}"
+manifest app_user "${APP_USER}"
 
 # Rootless Podman needs subordinate ID ranges for user namespaces.
 if ! grep -q "^${SANDBOX_USER}:" /etc/subuid; then
   usermod --add-subuids 200000-265535 "${SANDBOX_USER}"
+  manifest subuid_added "yes"
   echo "allocated subuid range 200000-265535"
 fi
 if ! grep -q "^${SANDBOX_USER}:" /etc/subgid; then
   usermod --add-subgids 200000-265535 "${SANDBOX_USER}"
+  manifest subgid_added "yes"
   echo "allocated subgid range 200000-265535"
 fi
 
@@ -150,10 +226,12 @@ done
 # if the project is later moved somewhere world-traversable.
 say "Restricting app data and environment files"
 if [[ -d "${PROJECT_ROOT}/data" ]]; then
+  manifest data_mode_before "$(stat -c %a "${PROJECT_ROOT}/data")"
   chmod 0700 "${PROJECT_ROOT}/data"
   find "${PROJECT_ROOT}/data" -maxdepth 1 -type f -exec chmod 0600 {} +
 fi
 if [[ -f "${PROJECT_ROOT}/.env" ]]; then
+  manifest env_mode_before "$(stat -c %a "${PROJECT_ROOT}/.env")"
   chmod 0600 "${PROJECT_ROOT}/.env"
 fi
 
@@ -185,6 +263,8 @@ ${APP_USER} ALL=(${SANDBOX_USER}) NOPASSWD: ${WRAPPER}
 SUDOERS_EOF
 chmod 0440 "${SUDOERS}"
 visudo -cf "${SUDOERS}" >/dev/null
+manifest wrapper "${WRAPPER}"
+manifest sudoers "${SUDOERS}"
 echo "installed ${SUDOERS}"
 
 # Verify the wrapper works before building anything. Run from / so the sandbox
@@ -196,8 +276,21 @@ if ! (cd / && sudo -u "${SANDBOX_USER}" "${WRAPPER}" info >/dev/null 2>&1); then
 fi
 
 # ----------------------------------------------------------------- firewall
+# OFF by default. A host-namespace output hook keyed on the sandbox UID is
+# host-wide: it coexists awkwardly with ufw/iptables-nft, matches every
+# process of that UID (including Podman's network helpers), and previously
+# broke a test host. Rootless Podman (netavark/pasta defaults, loopback not
+# forwarded) plus the app-side private-IP and recon-pattern blocks cover the
+# common cases without touching host firewall state. Opt in explicitly:
+if [[ "${WITH_FIREWALL}" -ne 1 ]]; then
+  say "Skipping host firewall (default). Pass --with-firewall to install the nftables egress guard."
+else
 say "Blocking sandbox access to the host, LAN, and app from inside containers"
 if command -v nft >/dev/null 2>&1; then
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+    warn "ufw is active on this host. The UID-scoped nft table below may conflict with it;"
+    warn "if networking breaks, remove it with scripts/teardown-sandbox-user.sh."
+  fi
   cat > /etc/nexus-sandbox-firewall.nft <<NFT_EOF
 table inet assistant_sandbox {
   chain output {
@@ -242,6 +335,8 @@ else
   warn "nft is not installed; sandbox containers will not have LAN/host egress blocked."
   warn "Install nftables and re-run this script."
 fi
+manifest firewall "yes"
+fi
 
 # --------------------------------------------------------------------- image
 say "Building the sandbox image as ${SANDBOX_USER}"
@@ -271,6 +366,12 @@ Sandbox host setup complete.
 
 The app auto-detects the wrapper. Start it and check Settings → Code sandbox,
 or run: curl -s http://127.0.0.1:8848/api/health
+
+To undo everything this script recorded (see ${MANIFEST}):
+  sudo ./scripts/teardown-sandbox-user.sh --yes
+Data on the capped image is kept unless you pass --purge-data. Existing
+pre-firewall installs from older versions: the guard stays until removed
+with 'systemctl disable --now nexus-sandbox-firewall' (or teardown).
 
 If the app was already running, restart it. To remove the per-call containers:
   sudo -u ${SANDBOX_USER} ${WRAPPER} ps -a

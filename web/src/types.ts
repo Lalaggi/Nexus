@@ -230,6 +230,9 @@ export interface SandboxStatus {
   image: boolean;
   image_name: string;
   mode: string;
+  isolation?: 'dedicated' | 'partial' | 'development';
+  warning?: string | null;
+  storage_capped?: boolean;
   version?: string;
   detail: string;
 }

@@ -2204,6 +2204,11 @@ function StatsPanel({
           </span>
         </div>
         <p className="section-note">{sandbox.detail}</p>
+        {sandbox.warning && (
+          <p className="section-note" style={{ color: 'var(--warn, #b45309)' }}>
+            {sandbox.warning}
+          </p>
+        )}
         <div className="kv">
           <span>Mode</span>
           <code>{sandbox.mode}</code>
@@ -2225,7 +2230,7 @@ function StatsPanel({
         )}
         <p className="section-note tiny">
           Rootless Podman · all capabilities dropped · read-only root · memory and PID limits ·
-          LAN/host egress blocked by nftables (when dedicated user is set up).
+          private-IP destinations blocked in commands; no host firewall is installed by default.
         </p>
       </section>
 

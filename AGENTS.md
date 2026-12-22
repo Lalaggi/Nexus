@@ -68,7 +68,7 @@ React UI (web/src)  <== HTTP/SSE /api ==>  FastAPI backend (src/nexus)
 | `providers.py` | Provider registry, named API-key accounts, model/account resolution, streaming client |
 | `retry.py` | `RetryPolicy`, `parse_retry_after_ms`, `is_retryable`, `next_delay` |
 | `prompt.py` | System prompt |
-| `media.py` | Render images/PDF pages as native visual content |
+| `media.py` | Render images/PDF pages as native visual content; classify files MIME→modality and encode native audio/video/file parts |
 | `routes/chats.py` | Chat, message, task, version, SSE-stream endpoints |
 | `routes/files.py` | Upload handling and read-only file serving |
 | `routes/notes.py` | User notes CRUD |
@@ -113,10 +113,14 @@ React + TypeScript + Vite, packaged with Capacitor for Android
    replayed provider-natively where possible: each step's scalar reasoning
    field and verbatim `reasoning_details` (Claude signatures, encrypted blobs)
    ride on the same assistant message as their tool calls, stored in the
-   encrypted-at-rest `reasoning_steps` column — but only to the
-   provider/model that produced them. DeepSeek targets reconstruct
-   `reasoning_content` from readable text; other model switches fall back to
-   a labelled plaintext digest. Legacy rows without steps keep the old replay.
+   encrypted-at-rest `reasoning_steps` column (with the OpenRouter upstream
+   host that served the step). Encrypted/signed details replay natively only
+   to the producing provider/model — on OpenRouter, only when routing pins
+   that upstream host; portable reasoning replays across same-family models.
+   A reasoning-worded 400 retries once with opaque details stripped.
+   DeepSeek targets reconstruct `reasoning_content` from readable text; other
+   model switches fall back to a labelled plaintext digest. Legacy rows
+   without steps keep the old replay.
 4. On tool calls, the backend executes the tool, emits `tool_call`/`tool_result` SSE events, appends tool messages, and continues the loop (up to `max_tool_steps`).
 5. Progress is persisted every ~2 seconds and at tool boundaries. On completion, `update_message` writes the run's branch node with `complete`, `error`, or `interrupted`, a title is generated on the first turn, and a `done` event is emitted with version info.
 6. Frontend renders deltas, reasoning, tool events, and the branch switcher. A dropped socket reattaches via `GET /api/chats/{chat_id}/runs/{message_id}/stream?after=<seq>`; a disconnect never cancels the run.

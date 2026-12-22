@@ -30,7 +30,8 @@ Node, a compiler, and common command-line tools, with internet access for public
   container whose working directory, shell state, and `/tmp` are wiped when the call ends,
   so a file written to `/tmp` in one call is gone in the next (`No such file or directory`)
   and has to be downloaded or rebuilt from scratch. `$HOME` (`~`) points inside `/tmp`, so
-  it does not persist either. Put every download and intermediate file under `/workspace`
+  it does not persist either; `$TMPDIR` is per-call scratch under `/workspace/.tmp/` and is
+  also wiped when the call ends. Put every download and intermediate file under `/workspace`
   (e.g. `/workspace/work/`) so later calls can reuse it; only for a one-off file, download
   and process it inside a single sandbox call.
 - Uploaded files are read-only at /mnt/useruploads. Write anything the user should see to

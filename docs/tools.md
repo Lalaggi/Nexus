@@ -74,9 +74,10 @@ Read a text file from outputs, uploads, or `/workspace`. Images and PDFs are ren
 
 **Behavior**
 
-- Images (PNG/JPEG/WebP/GIF/BMP/TIFF) and PDFs are rendered as base64 JPEG image parts; PDFs also return their extracted text layer.
-- Text-only models fall back to extracted text for PDFs, and report that images cannot be viewed natively.
-- Binary files are rejected (use the sandbox with `file`, `unzip -l`, or a Python script instead).
+- Images (PNG/JPEG/WebP/GIF/BMP/TIFF) are rendered as base64 JPEG image parts for vision-capable models.
+- On OpenRouter, files are matched by MIME type against the model's listed `input_modalities` (`architecture.input_modalities` from the Models API): audio (`input_audio`), video (`video_url` for mp4/mpeg/mov/webm), and PDFs (`file` parts, which OpenRouter parses for any model) are attached natively when supported, so one representation works across upstream hosts. Audio/video require the modality to be explicitly listed; native parts are capped per file and per turn (`ASSISTANT_MEDIA_MAX_FILE_MB`, `ASSISTANT_MEDIA_MAX_TOTAL_MB`).
+- Off OpenRouter, PDFs keep the rendered-page path above. Text-only models fall back to extracted text for PDFs, and report that images cannot be viewed natively.
+- Unsupported binary files are rejected (use the sandbox with `file`, `unzip -l`, or a Python script instead).
 
 ## List files — `list_files`
 
@@ -128,6 +129,7 @@ Run a shell command in an isolated Linux container.
 - Has Python, git, curl, Node, a compiler, and common CLI tools, plus internet access for public resources.
 - Ephemeral container: read-only root, dropped capabilities, `no-new-privileges`, memory/CPU/PID limits, no host home, no app database.
 - `/workspace/.python-packages` persists pip installs across calls (on `PYTHONPATH`).
+- `TMPDIR` is a per-call scratch directory on `/workspace` (`/workspace/.tmp/run-…`, removed after the call), so pip/tempfile unpacking uses disk instead of the 256 MB `/tmp` tmpfs and large installs no longer fail with `No space left on device` while `/workspace` has room. `/tmp` itself stays small and RAM-backed (`ASSISTANT_SANDBOX_TMPFS_SIZE`).
 - Returns exit code, stdout/stderr (truncated), and lists new/updated files in outputs with `file://` links.
 
 ## User notes — `note_list` / `note_get` / `note_set` / `note_delete`

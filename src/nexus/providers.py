@@ -22,6 +22,7 @@ import asyncio
 import inspect
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Awaitable, Callable, NamedTuple
 
@@ -206,6 +207,11 @@ class ResolvedModel:
     provider: ProviderSpec
     key: str
     supports_vision: bool = True
+    # OpenRouter-listed input modalities (``text``/``image``/``video``/
+    # ``audio``/``file``); ``None`` when the catalog entry carries no
+    # architecture metadata. ``supports_vision`` keeps its legacy meaning
+    # (unknown counts as vision-capable) for back-compat.
+    input_modalities: frozenset[str] | None = None
     supports_tools: bool = True
     supports_reasoning: bool = False
     account_id: str = ""
@@ -428,6 +434,40 @@ async def openrouter_routing(
     return routing
 
 
+def normalize_upstream_provider(name: str | None) -> str:
+    """Normalize an upstream provider name/slug for comparison.
+
+    OpenRouter routing uses slugs (``google-vertex``, ``meta``) while stream
+    chunks may carry display names (``Google Vertex``); hyphenating the
+    lowercased name makes the common cases meet. Region suffixes after a
+    slash are dropped (``google-vertex/us`` -> ``google-vertex``).
+    """
+    base = (name or "").strip().lower().split("/", 1)[0]
+    return re.sub(r"[^a-z0-9]+", "-", base).strip("-")
+
+
+def pinned_upstream_base(routing: dict[str, Any] | None) -> str:
+    """The single upstream host a routing object guarantees, or ``""``.
+
+    Guaranteed only by a singleton ``only``, or a singleton ``order`` with
+    fallbacks disabled. ``order`` with fallbacks on can still escape to a
+    sibling host, so it guarantees nothing.
+    """
+    if not isinstance(routing, dict):
+        return ""
+    only = routing.get("only")
+    if isinstance(only, list) and len(only) == 1:
+        return normalize_upstream_provider(str(only[0]))
+    order = routing.get("order")
+    if (
+        isinstance(order, list)
+        and len(order) == 1
+        and routing.get("allow_fallbacks") is False
+    ):
+        return normalize_upstream_provider(str(order[0]))
+    return ""
+
+
 def _provider_default_model(
     provider: str,
     catalog: list[dict],
@@ -539,20 +579,48 @@ def _catalog_metadata(entry: dict | None) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def _capabilities(entry: dict | None) -> tuple[bool, bool, bool]:
+_KNOWN_MODALITIES = {"text", "image", "video", "audio", "file", "decisions"}
+
+
+def _input_modalities(entry: dict | None) -> frozenset[str] | None:
+    """Parse OpenRouter/NIM input modalities from a catalog entry.
+
+    Returns ``None`` when the entry has no usable architecture metadata
+    (unknown capabilities), otherwise the normalized set from
+    ``architecture.input_modalities`` (a list) or the NIM-style
+    ``architecture.modality`` string, which may pack several tokens
+    (e.g. ``"text+image"``). ``vision`` normalizes to ``image``.
+    """
     metadata = _catalog_metadata(entry)
     architecture = metadata.get("architecture")
-    inputs: list[str] = []
-    if isinstance(architecture, dict):
-        raw_inputs = architecture.get("input_modalities") or architecture.get("modality")
-        if isinstance(raw_inputs, list):
-            inputs = [str(item) for item in raw_inputs]
-        elif isinstance(raw_inputs, str):
-            inputs = [raw_inputs]
+    if not isinstance(architecture, dict):
+        return None
+    raw = architecture.get("input_modalities") or architecture.get("modality")
+    tokens: list[str] = []
+    if isinstance(raw, list):
+        tokens = [str(item) for item in raw]
+    elif isinstance(raw, str):
+        tokens = re.split(r"[^a-zA-Z]+", raw)
+    modalities: set[str] = set()
+    for token in tokens:
+        token = token.strip().lower()
+        if token == "vision":
+            token = "image"
+        if token in _KNOWN_MODALITIES:
+            modalities.add(token)
+    return frozenset(modalities) if modalities else None
+
+
+def _capabilities(entry: dict | None) -> tuple[bool, bool, bool, frozenset[str] | None]:
+    metadata = _catalog_metadata(entry)
+    modalities = _input_modalities(entry)
     supported = metadata.get("supported_parameters")
     parameters = {str(item) for item in supported} if isinstance(supported, list) else set()
 
-    vision = "image" in inputs if inputs else True
+    # Legacy semantics: unknown metadata counts as vision-capable (the old
+    # default). Audio/video/file are stricter — callers require the modality
+    # to be explicitly listed before sending native parts.
+    vision = modalities is None or "image" in modalities
     tools = (
         True
         if not parameters
@@ -561,7 +629,7 @@ def _capabilities(entry: dict | None) -> tuple[bool, bool, bool]:
     reasoning = bool(
         parameters & {"reasoning", "reasoning_effort", "include_reasoning", "reasoning_content"}
     )
-    return vision, tools, reasoning
+    return vision, tools, reasoning, modalities
 
 
 async def _account_for_model(
@@ -642,7 +710,7 @@ async def resolve_provider(
     base_url = definition.base_url(account.base_url or _legacy_base_url(provider))
     routing = await openrouter_routing(db, account) if provider == "openrouter" else None
     entry = await db.get_model_catalog_entry_by_model(provider, model_id)
-    vision, tools, reasoning = _capabilities(entry)
+    vision, tools, reasoning, modalities = _capabilities(entry)
     metadata = _catalog_metadata(entry)
 
     spec = ProviderSpec(
@@ -664,6 +732,7 @@ async def resolve_provider(
         provider=spec,
         key=key,
         supports_vision=vision,
+        input_modalities=modalities,
         supports_tools=tools,
         supports_reasoning=reasoning,
         account_id=account.id,
@@ -763,6 +832,40 @@ def sanitize_tool_call_arguments(
     return cleaned, replaced
 
 
+def strip_opaque_reasoning(messages: list[dict]) -> tuple[list[dict], int]:
+    """Remove host-scoped (encrypted/signed) reasoning details from a copy.
+
+    Recovery path for a cross-host replay 400: the portable reasoning (scalar
+    field + unsigned details) and the tool-call pairing stay intact, only the
+    opaque entries are dropped. Returns ``(cleaned, removed_count)``; messages
+    without opaque entries are shared, never deep-copied.
+    """
+    cleaned: list[dict] = []
+    removed = 0
+    for message in messages:
+        if not isinstance(message, dict) or not isinstance(
+            message.get("reasoning_details"), list
+        ):
+            cleaned.append(message)
+            continue
+        kept = [d for d in message["reasoning_details"] if not is_opaque_detail(d)]
+        dropped = len(message["reasoning_details"]) - len(kept)
+        if not dropped:
+            cleaned.append(message)
+            continue
+        removed += dropped
+        new_message = dict(message)
+        if kept:
+            new_message["reasoning_details"] = kept
+        else:
+            new_message.pop("reasoning_details", None)
+        cleaned.append(new_message)
+    return cleaned, removed
+
+
+_REASONING_400_RE = re.compile(r"reasoning|signature|thought|thinking|encrypted", re.IGNORECASE)
+
+
 class StreamClient:
     def __init__(
         self,
@@ -854,6 +957,7 @@ class StreamClient:
         cancel: asyncio.Event | None = None,
         on_retry: RetryCallback | None = None,
         max_attempts: int | None = None,
+        session_id: str | None = None,
     ) -> AsyncIterator[dict]:
         core: dict[str, Any] = {
             "model": model_id or self.provider.model_id,
@@ -875,6 +979,13 @@ class StreamClient:
         payload.update(core)
         if self.provider.id == "openrouter" and self.provider.routing:
             payload["provider"] = self.provider.routing
+        # OpenRouter sticky routing: a session_id pins follow-ups to the
+        # provider that served this conversation (per model), which keeps
+        # host-scoped signed/encrypted reasoning replayable. Only sent when
+        # the caller detected encrypted reasoning for this chat/model —
+        # open-reasoning models keep default (price/speed-weighted) routing.
+        if self.provider.id == "openrouter" and session_id:
+            payload["session_id"] = session_id
 
         timeout = httpx.Timeout(connect=20.0, read=CONFIG.request_timeout, write=60.0, pool=20.0)
         attempts = max(1, max_attempts if max_attempts is not None else self.policy.max_attempts)
@@ -894,6 +1005,12 @@ class StreamClient:
         # terminal — retrying auth/request errors indiscriminately is wrong.
         sanitized_messages, malformed_tool_calls = sanitize_tool_call_arguments(messages)
         sanitized_retry_used = False
+        # A signed/encrypted reasoning block replayed to a sibling upstream
+        # host behind the same slug (failover flips host between turns) can
+        # draw a terminal 400 that would repeat every turn. Recovery: retry
+        # once with opaque details stripped (portable reasoning kept).
+        stripped_messages, opaque_details = strip_opaque_reasoning(sanitized_messages)
+        reasoning_retry_used = False
 
         attempt = 0
         while attempt < attempts:
@@ -928,6 +1045,23 @@ class StreamClient:
                                     "with sanitized arguments",
                                     label,
                                     malformed_tool_calls,
+                                )
+                                raise _RetryRequest(message, 0.0, sanitized_recovery=True)
+                            if (
+                                response.status_code == 400
+                                and opaque_details
+                                and not reasoning_retry_used
+                                and not yielded
+                                and _REASONING_400_RE.search(body)
+                            ):
+                                reasoning_retry_used = True
+                                payload["messages"] = stripped_messages
+                                logger.warning(
+                                    "%s returned HTTP 400 mentioning reasoning and the "
+                                    "history carries %d opaque detail(s); retrying once "
+                                    "with opaque reasoning stripped",
+                                    label,
+                                    opaque_details,
                                 )
                                 raise _RetryRequest(message, 0.0, sanitized_recovery=True)
                             if (
@@ -984,6 +1118,25 @@ class StreamClient:
                                         "with sanitized arguments",
                                         label,
                                         malformed_tool_calls,
+                                    )
+                                    break
+                                if (
+                                    status == 400
+                                    and opaque_details
+                                    and not reasoning_retry_used
+                                    and not yielded
+                                    and _REASONING_400_RE.search(detail)
+                                ):
+                                    reasoning_retry_used = True
+                                    payload["messages"] = stripped_messages
+                                    retry_sanitized = True
+                                    retry_message = message
+                                    logger.warning(
+                                        "%s stream error HTTP 400 mentioning reasoning and "
+                                        "the history carries %d opaque detail(s); retrying "
+                                        "once with opaque reasoning stripped",
+                                        label,
+                                        opaque_details,
                                     )
                                     break
                                 if (
@@ -1191,6 +1344,12 @@ class StreamDelta(NamedTuple):
     finish_reason: str | None
     usage: dict | None
     reasoning_details: list[dict]
+    # The upstream host OpenRouter actually served this chunk from (e.g.
+    # ``google-vertex`` vs ``meta`` behind one slug), and the generation id.
+    # Best-effort: direct providers omit both. Recorded per reasoning step
+    # so replay gating can tell a host flip from a same-host continuation.
+    upstream_provider: str = ""
+    generation_id: str = ""
 
 
 _REASONING_FIELDS = ("reasoning_content", "reasoning", "reasoning_text")
@@ -1317,11 +1476,50 @@ def is_deepseek_model(model_id: str | None) -> bool:
     return "deepseek" in (model_id or "").lower()
 
 
+def is_opaque_detail(detail: Any) -> bool:
+    """Whether a reasoning detail is host-scoped rather than portable.
+
+    Encrypted entries and any entry carrying a signature can only be
+    validated by the upstream host that produced them; replaying them to a
+    sibling host behind the same OpenRouter slug (e.g. a Gemini thought
+    signature -> Meta) draws a 400. Unsigned text/summary entries and the
+    scalar reasoning field are portable — OpenRouter translates those
+    dialects itself.
+    """
+    if not isinstance(detail, dict):
+        return False
+    if detail.get("type") in ("reasoning.encrypted", "encrypted"):
+        return True
+    signature = detail.get("signature")
+    return isinstance(signature, str) and bool(signature.strip())
+
+
+def model_family(model_id: str | None) -> str:
+    """Normalize a model slug to its family for same-family replay checks.
+
+    Drops a leading ``~`` (OpenRouter rolling alias), ``:variant`` suffixes,
+    a trailing ``-latest``, and a trailing version component in the last
+    segment: ``anthropic/claude-sonnet-4.6`` -> ``anthropic/claude-sonnet``,
+    ``meta/muse-ember-1.1`` -> ``meta/muse-ember``.
+    """
+    slug = (model_id or "").strip().lstrip("~")
+    slug = slug.split(":", 1)[0]
+    if slug.endswith("-latest"):
+        slug = slug[: -len("-latest")]
+    head, sep, tail = slug.rpartition("/")
+    # Drop a trailing numeric version: claude-sonnet-4.6 -> claude-sonnet,
+    # gpt-5 -> gpt, muse-ember-1.1 -> muse-ember. Non-numeric suffixes
+    # (-flash, -mini, -instruct) keep the tail distinct — conservative.
+    tail = re.sub(r"-[0-9]+(?:\.[0-9]+)*$", "", tail)
+    return f"{head}/{tail}" if sep else tail
+
+
 def lower_reasoning_fields(
     record: dict | None,
     *,
     native: bool,
     deepseek_plain: bool = False,
+    include_opaque: bool = True,
 ) -> dict[str, Any]:
     """Build the reasoning fields for one replayed assistant message.
 
@@ -1337,6 +1535,10 @@ def lower_reasoning_fields(
       (LibreChat's DeepSeek replay), with no opaque details.
     * otherwise: no reasoning fields; the caller falls back to a labelled
       plaintext digest in the content.
+
+    ``include_opaque=False`` (portable replay to a sibling OpenRouter host)
+    drops encrypted/signature-bearing details but keeps the scalar text and
+    unsigned details.
     """
     if not record:
         return {}
@@ -1352,11 +1554,14 @@ def lower_reasoning_fields(
     if details:
         lowered: list[dict] = []
         for detail in details:
+            if not include_opaque and is_opaque_detail(detail):
+                continue
             entry = dict(detail)
             if entry.get("type") in ("summary", "encrypted"):
                 entry.pop("index", None)
             lowered.append(entry)
-        fields["reasoning_details"] = lowered
+        if lowered:
+            fields["reasoning_details"] = lowered
     field = record.get("reasoning_field")
     if field not in _REASONING_FIELDS:
         field = "reasoning_content" if text else None
@@ -1367,9 +1572,15 @@ def lower_reasoning_fields(
 
 def extract_delta(chunk: dict) -> StreamDelta:
     """Decode one OpenAI-compatible streaming chunk into a :class:`StreamDelta`."""
+    upstream = chunk.get("provider")
+    upstream = upstream.strip() if isinstance(upstream, str) else ""
+    generation = chunk.get("id")
+    generation = generation.strip() if isinstance(generation, str) else ""
     choices = chunk.get("choices") or []
     if not choices:
-        return StreamDelta("", "", None, [], None, chunk.get("usage"), [])
+        return StreamDelta(
+            "", "", None, [], None, chunk.get("usage"), [], upstream, generation
+        )
     choice = choices[0] or {}
     delta = choice.get("delta") or {}
     text = delta.get("content") or ""
@@ -1392,4 +1603,6 @@ def extract_delta(chunk: dict) -> StreamDelta:
         choice.get("finish_reason"),
         chunk.get("usage"),
         sanitize_reasoning_details(delta.get("reasoning_details")),
+        upstream,
+        generation,
     )

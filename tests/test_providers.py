@@ -11,8 +11,12 @@ from nexus.config import CONFIG
 from nexus.providers import (
     ProviderError,
     StreamClient,
+    _input_modalities,
     disable_unavailable_models,
+    model_family,
+    normalize_upstream_provider,
     openrouter_routing,
+    pinned_upstream_base,
     resolve_provider,
     resolve_selection,
 )
@@ -238,6 +242,56 @@ async def test_models_bound_to_a_disabled_account_are_disabled(db):
     assert (await db.get_model_catalog_entry(unbound["id"]))["enabled"] == 1
     assert (await db.get_model_catalog_entry(bound["id"]))["enabled"] == 0
     assert first["id"]  # the other enabled account remains usable
+
+
+def _entry(architecture) -> dict:
+    return {"metadata_json": json.dumps({"architecture": architecture})}
+
+
+def test_input_modalities_from_openrouter_list():
+    entry = _entry(
+        {
+            "modality": "text+image+file+audio+video->text",
+            "input_modalities": ["text", "image", "video", "file", "audio"],
+            "output_modalities": ["text"],
+        }
+    )
+    assert _input_modalities(entry) == frozenset(
+        {"text", "image", "video", "file", "audio"}
+    )
+
+
+def test_input_modalities_from_packed_string_and_vision_alias():
+    assert _input_modalities(_entry({"modality": "text+vision"})) == frozenset(
+        {"text", "image"}
+    )
+
+
+def test_input_modalities_unknown_without_architecture():
+    assert _input_modalities(None) is None
+    assert _input_modalities({"metadata_json": "{}"}) is None
+    assert _input_modalities(_entry({"modality": "bogus"})) is None
+
+
+def test_model_family_normalization():
+    assert model_family("anthropic/claude-sonnet-4.6") == "anthropic/claude-sonnet"
+    assert model_family("anthropic/claude-sonnet-4.5") == "anthropic/claude-sonnet"
+    assert model_family("meta/muse-ember-1.1") == "meta/muse-ember"
+    assert model_family("openai/gpt-5") == "openai/gpt"
+    assert model_family("~google/gemini-flash-latest") == "google/gemini-flash"
+    assert model_family("x/y:free") == "x/y"
+
+
+def test_pinned_upstream_base():
+    assert pinned_upstream_base({"only": ["google-vertex"]}) == "google-vertex"
+    assert pinned_upstream_base({"only": ["google-vertex", "meta"]}) == ""
+    assert pinned_upstream_base({"order": ["meta"]}) == ""
+    assert (
+        pinned_upstream_base({"order": ["meta"], "allow_fallbacks": False}) == "meta"
+    )
+    assert pinned_upstream_base(None) == ""
+    assert normalize_upstream_provider("Google Vertex") == "google-vertex"
+    assert normalize_upstream_provider("google-vertex/us") == "google-vertex"
 
 
 async def test_fresh_install_catalog_is_left_alone(db):

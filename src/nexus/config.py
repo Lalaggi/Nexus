@@ -47,6 +47,9 @@ class Config(BaseSettings):
     sandbox_storage_run_root: str | None = None
     sandbox_network: bool = True
     sandbox_dns: str = "1.1.1.1,9.9.9.9"
+    # Rootless network driver override; empty = Podman default (pasta on
+    # modern hosts). "slirp4netns" pins that backend with host loopback off.
+    sandbox_network_driver: str = ""
     sandbox_block_private_ips: bool = True
 
     max_tool_steps: int = 50
@@ -71,6 +74,15 @@ class Config(BaseSettings):
     vision_max_total_mb: float = 6.0
     vision_max_file_mb: int = 100
     vision_max_images_per_turn: int = 8
+    # Native audio/video/file parts read by read_file or attached to a user
+    # turn. Base64 inflates files by ~33% in the JSON body, so these cap the
+    # payload a single turn/history window can carry (uploads allow 50 MB).
+    media_max_file_mb: int = 20
+    media_max_total_mb: float = 25.0
+    media_max_items_per_turn: int = 4
+    # Sandbox /tmp tmpfs size (RAM-backed; counts against sandbox_memory).
+    # Scratch belongs on /workspace (TMPDIR), so this stays small by default.
+    sandbox_tmpfs_size: str = "256m"
     user_name: str = "Ellie"
     assistant_name: str = "Nexus"
     assistant_email: str = ""

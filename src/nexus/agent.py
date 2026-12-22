@@ -35,9 +35,13 @@ from .providers import (
     StreamClient,
     extract_delta,
     is_deepseek_model,
+    is_opaque_detail,
     is_valid_tool_call_arguments,
     lower_reasoning_fields,
     merge_reasoning_details,
+    model_family,
+    normalize_upstream_provider,
+    pinned_upstream_base,
     reasoning_detail_text,
     resolve_provider,
     sanitize_tool_call_arguments,
@@ -333,6 +337,87 @@ def _native_replayable(row: dict, target_provider: str, target_model_id: str) ->
     )
 
 
+def _step_replay_mode(
+    row: dict,
+    step: dict | None,
+    target_provider: str,
+    target_model_id: str,
+    upstream_pin: str = "",
+) -> str:
+    """How one stored step's reasoning may replay: native|portable|deepseek|digest.
+
+    Opaque (encrypted/signed) details are host-scoped: on OpenRouter they
+    replay natively only when routing pins exactly the upstream host that
+    produced them (or, for direct providers, on an exact provider+model
+    match). Portable reasoning (scalar text, unsigned details) replays on
+    the same slug or same model family via OpenRouter — it translates the
+    dialects itself. Everything else falls back to the digest, except
+    DeepSeek targets which reconstruct ``reasoning_content``.
+    """
+    if _native_replayable(row, target_provider, target_model_id):
+        if (target_provider or "").strip().lower() == "openrouter":
+            origin_base = normalize_upstream_provider(
+                str((step or {}).get("upstream_provider") or "")
+            )
+            if origin_base and upstream_pin and origin_base == upstream_pin:
+                return "native"
+            return "portable"
+        return "native"
+    origin_provider = (row.get("provider") or "").strip().lower()
+    origin_model = (row.get("model") or "").strip()
+    if (
+        origin_provider == "openrouter"
+        and (target_provider or "").strip().lower() == "openrouter"
+        and origin_model
+        and model_family(origin_model) == model_family(target_model_id)
+    ):
+        origin_base = normalize_upstream_provider(
+            str((step or {}).get("upstream_provider") or "")
+        )
+        if origin_base and upstream_pin and origin_base == upstream_pin:
+            return "native"
+        return "portable"
+    if is_deepseek_model(target_model_id):
+        return "deepseek"
+    return "digest"
+
+
+def _target_uses_opaque_reasoning(
+    rows: list[dict],
+    target_provider: str,
+    target_model_id: str,
+    skip_ids: set[str] | None = None,
+) -> bool:
+    """Whether this chat's history shows host-scoped reasoning for the target.
+
+    OpenRouter's catalog/endpoints metadata has no "encrypted reasoning"
+    flag, so detection is empirical: any stored step for this provider and
+    model family carrying an encrypted or signature-bearing detail. Used to
+    decide OpenRouter sticky routing (`session_id`) — sent only for such
+    models, so open-reasoning models keep price/speed provider mixing.
+    """
+    skip_ids = skip_ids or set()
+    family = model_family(target_model_id)
+    if not family:
+        return False
+    for row in rows:
+        if row.get("role") != "assistant":
+            continue
+        if row.get("id") in skip_ids or row.get("message_id") in skip_ids:
+            continue
+        if (row.get("provider") or "").strip().lower() != (target_provider or "").strip().lower():
+            continue
+        if model_family(str(row.get("model") or "")) != family:
+            continue
+        for step in row.get("reasoning_steps") or []:
+            if not isinstance(step, dict):
+                continue
+            for detail in step.get("reasoning_details") or []:
+                if is_opaque_detail(detail):
+                    return True
+    return False
+
+
 def _assistant_legacy_history(row: dict) -> list[dict]:
     """Pre-steps replay: flattened tool history plus labelled reasoning text."""
     messages = _assistant_tool_history(row)
@@ -343,7 +428,7 @@ def _assistant_legacy_history(row: dict) -> list[dict]:
 
 
 def _assistant_history_messages(
-    row: dict, target_provider: str = "", target_model_id: str = ""
+    row: dict, target_provider: str = "", target_model_id: str = "", upstream_pin: str = ""
 ) -> list[dict]:
     """Replay one stored assistant turn for ``target_provider``/``target_model_id``.
 
@@ -368,8 +453,6 @@ def _assistant_history_messages(
     if set(step_ids) != set(by_id):
         return _assistant_legacy_history(row)
 
-    native = _native_replayable(row, target_provider, target_model_id)
-    deepseek = is_deepseek_model(target_model_id)
     messages: list[dict] = []
     final_step: dict | None = None
     for step in steps:
@@ -393,7 +476,15 @@ def _assistant_history_messages(
             "content": (step.get("text") or "").strip() or None,
             "tool_calls": calls,
         }
-        message.update(lower_reasoning_fields(step, native=native, deepseek_plain=deepseek))
+        mode = _step_replay_mode(row, step, target_provider, target_model_id, upstream_pin)
+        message.update(
+            lower_reasoning_fields(
+                step,
+                native=mode in {"native", "portable"},
+                deepseek_plain=mode == "deepseek",
+                include_opaque=mode == "native",
+            )
+        )
         messages.append(message)
         for call in calls:
             messages.append(
@@ -406,8 +497,16 @@ def _assistant_history_messages(
             )
 
     content = (row.get("content") or "").strip()
-    if native or deepseek:
-        fields = lower_reasoning_fields(final_step, native=native, deepseek_plain=deepseek)
+    final_mode = _step_replay_mode(
+        row, final_step, target_provider, target_model_id, upstream_pin
+    )
+    if final_mode in {"native", "portable", "deepseek"}:
+        fields = lower_reasoning_fields(
+            final_step,
+            native=final_mode in {"native", "portable"},
+            deepseek_plain=final_mode == "deepseek",
+            include_opaque=final_mode == "native",
+        )
         if content or fields:
             messages.append({"role": "assistant", "content": content, **fields})
     elif content or not messages:
@@ -417,14 +516,112 @@ def _assistant_history_messages(
     return messages
 
 
+def _media_part(item: dict) -> dict | None:
+    """Build one OpenRouter-global Chat Completions content part from a media item.
+
+    Items are ``{"kind", "mime", "data" (raw base64), "label", ...}`` as
+    produced by ``media.encode_native_media``/rendering. Returns ``None``
+    for unknown/empty items so callers can simply skip them.
+    """
+    if not isinstance(item, dict):
+        return None
+    data = item.get("data") or ""
+    if not data:
+        return None
+    kind = str(item.get("kind") or item.get("modality") or "")
+    mime = str(item.get("mime") or "")
+    if not kind:
+        if mime.startswith("image/"):
+            kind = "image"
+        elif mime.startswith("audio/"):
+            kind = "audio"
+        elif mime.startswith("video/"):
+            kind = "video"
+        elif mime == "application/pdf":
+            kind = "file"
+    if kind == "image":
+        return {
+            "type": "image_url",
+            "image_url": {"url": f"data:{mime or 'image/jpeg'};base64,{data}"},
+        }
+    if kind == "audio":
+        return {
+            "type": "input_audio",
+            "input_audio": {"data": data, "format": str(item.get("format") or "mp3")},
+        }
+    if kind == "video":
+        return {
+            "type": "video_url",
+            "video_url": {"url": f"data:{mime or 'video/mp4'};base64,{data}"},
+        }
+    if kind == "file":
+        return {
+            "type": "file",
+            "file": {
+                "filename": str(item.get("filename") or item.get("label") or "file"),
+                "file_data": f"data:{mime or 'application/pdf'};base64,{data}",
+            },
+        }
+    return None
+
+
+_AUDIO_FORMATS = {
+    "audio/mpeg": "mp3",
+    "audio/mp3": "mp3",
+    "audio/wav": "wav",
+    "audio/x-wav": "wav",
+    "audio/wave": "wav",
+    "audio/mp4": "m4a",
+    "audio/x-m4a": "m4a",
+    "audio/ogg": "ogg",
+    "audio/flac": "flac",
+    "audio/x-flac": "flac",
+    "audio/aac": "aac",
+    "audio/aiff": "aiff",
+    "audio/x-aiff": "aiff",
+}
+
+
+def _audio_format_for(mime: str, name: str) -> str:
+    return (
+        _AUDIO_FORMATS.get(mime)
+        or Path(name).suffix.lstrip(".").lower()
+        or "mp3"
+    )
+
+
+def _media_kind_supported(
+    kind: str,
+    input_modalities: frozenset[str] | None,
+    provider_id: str,
+) -> bool:
+    """Whether native parts of this kind may go to the target model.
+
+    Images keep the legacy rule (unknown metadata counts as capable);
+    audio/video require an explicitly listed modality on OpenRouter; PDF
+    ``file`` parts work on any OpenRouter model (it parses them itself).
+    """
+    if kind == "image":
+        return input_modalities is None or "image" in input_modalities
+    if kind == "file":
+        return provider_id == "openrouter"
+    if kind in {"audio", "video"}:
+        return provider_id == "openrouter" and input_modalities is not None and kind in input_modalities
+    return False
+
+
 async def build_context(
     db: Database,
     chat_id: str,
     skip_ids: set[str] | None = None,
     target_provider: str = "",
     target_model_id: str = "",
+    upstream_pin: str = "",
+    input_modalities: frozenset[str] | None = None,
+    provider_id: str = "",
 ) -> list[dict]:
     skip_ids = skip_ids or set()
+    effective_provider = provider_id or target_provider
     # Only the active branch (root→leaf) is context. Superseded branches are
     # never sent, so an edited prompt cannot leak its old wording (or the
     # replies it produced) into later turns.
@@ -447,7 +644,11 @@ async def build_context(
             # Per-step reasoning rides on the messages that produced it when
             # the target model can replay it natively; see
             # _assistant_history_messages for the gating rules.
-            messages.extend(_assistant_history_messages(row, target_provider, target_model_id))
+            messages.extend(
+                _assistant_history_messages(
+                    row, target_provider, target_model_id, upstream_pin
+                )
+            )
             continue
 
         text = row["content"].strip()
@@ -459,25 +660,59 @@ async def build_context(
                 continue
             mime = upload.get("mime") or "application/octet-stream"
             name = upload.get("filename") or "file"
-            if mime.startswith("image/") and images_left > 0:
+            if mime.startswith("image/"):
+                kind = "image"
+            elif mime.startswith("audio/"):
+                kind = "audio"
+            elif mime.startswith("video/"):
+                kind = "video"
+            elif mime == "application/pdf":
+                kind = "file"
+            else:
+                kind = ""
+            supported = bool(kind) and _media_kind_supported(
+                kind, input_modalities, effective_provider
+            )
+            if supported and (kind != "image" or images_left > 0):
                 path = CONFIG.chat_uploads_dir(chat_id) / name
                 if not path.is_file():
                     path = CONFIG.uploads_dir / name  # legacy attachment
                 try:
                     raw = path.read_bytes()
-                    if len(raw) <= 15_000_000:
-                        encoded = base64.b64encode(raw).decode("ascii")
-                        parts.append(
+                    limit = (
+                        15_000_000
+                        if kind == "image"
+                        else int(CONFIG.media_max_file_mb * 1024 * 1024)
+                    )
+                    if len(raw) <= limit:
+                        part = _media_part(
                             {
-                                "type": "image_url",
-                                "image_url": {"url": f"data:{mime};base64,{encoded}"},
+                                "kind": kind,
+                                "mime": mime,
+                                "data": base64.b64encode(raw).decode("ascii"),
+                                "label": name,
+                                "filename": name,
+                                "format": _audio_format_for(mime, name),
                             }
                         )
-                        images_left -= 1
+                        if part is not None:
+                            parts.append(part)
+                            if kind == "image":
+                                images_left -= 1
+                    else:
+                        notes.append(
+                            f"[Attached {kind} {name} omitted to keep the request small.]"
+                        )
                 except OSError:
-                    notes.append(f"[Attached image {name} could not be read.]")
-            elif mime.startswith("image/"):
+                    notes.append(f"[Attached {kind} {name} could not be read.]")
+            elif kind == "image":
                 notes.append(f"[Attached image {name} omitted to keep the request small.]")
+            elif kind:
+                notes.append(
+                    f"[Attached {kind} {name} ({mime}) was not sent natively: the "
+                    "selected model/provider does not accept that input. It is in the "
+                    "uploads folder if you need to inspect it.]"
+                )
             else:
                 excerpt = (upload.get("text_excerpt") or "").strip()
                 if excerpt:
@@ -495,7 +730,11 @@ async def build_context(
             full_text = (full_text + "\n\n" if full_text else "") + "\n\n".join(notes)
         if parts:
             parts.insert(
-                0, {"type": "text", "text": full_text or "Please look at the attached image."}
+                0,
+                {
+                    "type": "text",
+                    "text": full_text or "Please look at the attached media.",
+                },
             )
             messages.append({"role": "user", "content": parts})
         elif full_text.strip():
@@ -531,18 +770,46 @@ async def build_context(
     while selected and selected[0].get("role") == "tool":
         selected.pop(0)
 
-    # At most six images total, newest first.
-    remaining = 6
+    # Media budgets, newest first: at most six images, and audio/video/file
+    # payloads capped by total base64 size. Parts the target cannot accept
+    # (model switch mid-chat) are dropped rather than risking a 400.
+    _PART_KINDS = {
+        "image_url": "image",
+        "input_audio": "audio",
+        "video_url": "video",
+        "file": "file",
+    }
+
+    def _part_payload_len(part: dict) -> int:
+        ptype = part.get("type")
+        if ptype == "input_audio":
+            return len(str((part.get("input_audio") or {}).get("data") or ""))
+        if ptype == "video_url":
+            return len(str((part.get("video_url") or {}).get("url") or ""))
+        if ptype == "file":
+            return len(str((part.get("file") or {}).get("file_data") or ""))
+        return 0
+
+    remaining_images = 6
+    media_bytes_left = int(CONFIG.media_max_total_mb * 1_000_000)
     for message in reversed(selected):
         if isinstance(message.get("content"), list):
             rebuilt = []
             for part in message["content"]:
-                if part.get("type") == "image_url":
-                    if remaining > 0:
-                        rebuilt.append(part)
-                        remaining -= 1
-                else:
+                kind = _PART_KINDS.get(str(part.get("type")))
+                if kind is None:
                     rebuilt.append(part)
+                elif not _media_kind_supported(kind, input_modalities, effective_provider):
+                    continue
+                elif kind == "image":
+                    if remaining_images > 0:
+                        rebuilt.append(part)
+                        remaining_images -= 1
+                else:
+                    size = _part_payload_len(part)
+                    if size <= media_bytes_left:
+                        rebuilt.append(part)
+                        media_bytes_left -= size
             message["content"] = rebuilt
 
     # Last defence for stored history: never replay a tool call whose
@@ -690,6 +957,8 @@ async def run_turn(
     cancelled = False
     interrupted = False
     images_sent = 0
+    media_items_sent = 0
+    media_bytes_sent = 0
     started = time.monotonic()
     resolved = None
     finish_reason: str | None = None
@@ -708,12 +977,29 @@ async def run_turn(
         resolved = await resolve_provider(
             db, selected_provider, model_id or chat.get("model") or DEFAULT_MODEL
         )
+        upstream_pin = pinned_upstream_base(getattr(resolved.provider, "routing", None))
+        # OpenRouter sticky routing (session_id) only when this chat/model
+        # demonstrably uses host-scoped encrypted/signed reasoning; open
+        # reasoning keeps default provider mixing by price/speed.
+        sticky_session_id: str | None = None
+        if resolved.provider.id == "openrouter":
+            prior_rows = await db.path_nodes(chat_id)
+            if _target_uses_opaque_reasoning(
+                prior_rows,
+                resolved.provider.id,
+                resolved.model_id,
+                {assistant_message_id},
+            ):
+                sticky_session_id = chat_id
         history = await build_context(
             db,
             chat_id,
             {assistant_message_id},
             target_provider=resolved.provider.id,
             target_model_id=resolved.model_id,
+            upstream_pin=upstream_pin,
+            input_modalities=getattr(resolved, "input_modalities", None),
+            provider_id=resolved.provider.id,
         )
         continued_message = (
             await db.get_message(assistant_message_id) or {} if continuation else {}
@@ -765,7 +1051,7 @@ async def run_turn(
             continued = await db.get_message(assistant_message_id) or {}
             messages.extend(
                 _assistant_history_messages(
-                    continued, resolved.provider.id, resolved.model_id
+                    continued, resolved.provider.id, resolved.model_id, upstream_pin
                 )
             )
             messages.append({"role": "user", "content": CONTINUE_MANUALLY})
@@ -776,6 +1062,8 @@ async def run_turn(
             db=db,
             emit=emit,
             supports_vision=CONFIG.vision_enabled and resolved.supports_vision,
+            input_modalities=getattr(resolved, "input_modalities", None),
+            provider_id=resolved.provider.id,
         )
 
         active_message = await db.get_message(assistant_message_id) or {}
@@ -824,6 +1112,7 @@ async def run_turn(
             reasoning_field: str | None,
             reasoning_details: list[dict],
             tool_call_ids: list[str],
+            upstream_provider: str = "",
         ) -> dict | None:
             """Persist one streamed step's reasoning for verbatim replay."""
             if not (text or reasoning_text or reasoning_details or tool_call_ids):
@@ -834,6 +1123,7 @@ async def run_turn(
                 "reasoning_field": reasoning_field,
                 "reasoning_details": reasoning_details,
                 "tool_call_ids": list(tool_call_ids),
+                "upstream_provider": upstream_provider,
             }
             reasoning_steps.append(record)
             return record
@@ -854,6 +1144,7 @@ async def run_turn(
             step_reasoning: list[str] = []
             step_details: list[dict] = []
             step_reasoning_field: str | None = None
+            step_upstream = ""
             step_visuals: list[dict[str, Any]] = []
             calls: dict[int, dict] = {}
             step_finish: str | None = None
@@ -864,6 +1155,7 @@ async def run_turn(
                 model_id=resolved.model_id,
                 cancel=state.cancel,
                 on_retry=emit,
+                session_id=sticky_session_id,
             ):
                 if state.cancel.is_set():
                     cancelled = True
@@ -871,6 +1163,15 @@ async def run_turn(
                 decoded = extract_delta(chunk)
                 text = decoded.text
                 reasoning = decoded.reasoning
+                if not step_upstream and getattr(decoded, "upstream_provider", ""):
+                    step_upstream = decoded.upstream_provider
+                    logger.debug(
+                        "chat %s step %s served by upstream %s (generation %s)",
+                        chat_id,
+                        step,
+                        step_upstream,
+                        getattr(decoded, "generation_id", ""),
+                    )
                 if decoded.reasoning_details:
                     step_details = merge_reasoning_details(
                         step_details, decoded.reasoning_details
@@ -908,6 +1209,15 @@ async def run_turn(
                 step_add_text("".join(step_text))
             if step_reasoning:
                 all_reasoning.append("".join(step_reasoning))
+            if (
+                sticky_session_id is None
+                and resolved.provider.id == "openrouter"
+                and any(is_opaque_detail(detail) for detail in step_details)
+            ):
+                # This very step produced host-scoped reasoning: pin the
+                # rest of the turn (and, via stored steps, later turns) to
+                # the upstream host that served it.
+                sticky_session_id = chat_id
             if cancelled or state.cancel.is_set():
                 cancelled = True
                 break
@@ -921,7 +1231,12 @@ async def run_turn(
                 finish_reason = "length"
                 partial = "".join(step_text)
                 record = record_step(
-                    partial, "".join(step_reasoning), step_reasoning_field, step_details, []
+                    partial,
+                    "".join(step_reasoning),
+                    step_reasoning_field,
+                    step_details,
+                    [],
+                    step_upstream,
                 )
                 reasoning_fields = lower_reasoning_fields(record, native=True)
                 if partial or reasoning_fields:
@@ -952,6 +1267,7 @@ async def run_turn(
                     step_reasoning_field,
                     step_details,
                     [],
+                    step_upstream,
                 )
                 break
 
@@ -996,6 +1312,7 @@ async def run_turn(
                 step_reasoning_field,
                 step_details,
                 [str(call["id"]) for call in assistant_calls],
+                step_upstream,
             )
             messages.append(
                 {
@@ -1062,38 +1379,81 @@ async def run_turn(
                     }
                 )
                 _elide_tool_outputs(messages, tool_outputs)
-                if result.media and ctx.supports_vision:
+                if result.media:
                     step_visuals.extend(result.media)
                 if state.cancel.is_set():
                     cancelled = True
                     break
-            # Tool messages must stay consecutive, so native visual content is
+            # Tool messages must stay consecutive, so native media content is
             # attached in one user message after every tool result for this step.
             # It is deliberately not persisted: the next turn rebuilds history
-            # from the database.
-            if step_visuals and ctx.supports_vision:
-                remaining = max(0, CONFIG.vision_max_images_per_turn - images_sent)
-                visuals = step_visuals[:remaining]
-                if visuals:
-                    labels = ", ".join(str(item.get("label") or "image") for item in visuals)
-                    visual_parts: list[dict[str, Any]] = [
+            # from the database. Filtering is per-kind against the resolved
+            # model's modalities (an audio-capable model without vision must
+            # still receive audio), with image and total-media budgets.
+            if step_visuals:
+                accepted: list[tuple[dict, dict, str]] = []
+                accepted_images = 0
+                accepted_media = 0
+                accepted_bytes = 0
+                for item in step_visuals:
+                    kind = str(
+                        item.get("kind")
+                        or item.get("modality")
+                        or (
+                            "image"
+                            if str(item.get("mime", "")).startswith("image/")
+                            else ""
+                        )
+                    )
+                    if not kind:
+                        continue
+                    if kind == "image":
+                        if not ctx.supports_image:
+                            continue
+                        if images_sent + accepted_images >= CONFIG.vision_max_images_per_turn:
+                            continue
+                    elif not _media_kind_supported(
+                        kind, ctx.input_modalities, ctx.provider_id
+                    ):
+                        continue
+                    part = _media_part(item)
+                    if part is None:
+                        continue
+                    if kind != "image":
+                        size = len(str(item.get("data") or ""))
+                        if media_items_sent + accepted_media >= CONFIG.media_max_items_per_turn:
+                            continue
+                        if (
+                            media_bytes_sent + accepted_bytes + size
+                            > CONFIG.media_max_total_mb * 1_000_000
+                        ):
+                            continue
+                        accepted_media += 1
+                        accepted_bytes += size
+                    else:
+                        accepted_images += 1
+                    accepted.append((item, part, kind))
+                if accepted:
+                    labels = ", ".join(
+                        str(item.get("label") or kind) for item, _part, kind in accepted
+                    )
+                    media_parts: list[dict[str, Any]] = [
                         {
                             "type": "text",
                             "text": (
-                                f"Visual content returned by your tools: {labels}. "
+                                f"Media content returned by your tools: {labels}. "
                                 "Use it directly; you do not need to read the file again."
                             ),
                         }
                     ]
-                    for item in visuals:
-                        visual_parts.append(
-                            {
-                                "type": "image_url",
-                                "image_url": {"url": f"data:{item['mime']};base64,{item['data']}"},
-                            }
-                        )
-                    messages.append({"role": "user", "content": visual_parts})
-                    images_sent += len(visuals)
+                    for _item, part, kind in accepted:
+                        media_parts.append(part)
+                        if kind == "image":
+                            images_sent += 1
+                        else:
+                            media_items_sent += 1
+                            media_bytes_sent += len(str(_item.get("data") or ""))
+                    messages.append({"role": "user", "content": media_parts})
             if cancelled:
                 break
 
@@ -1118,12 +1478,14 @@ async def run_turn(
             handoff_reasoning: list[str] = []
             handoff_details: list[dict] = []
             handoff_field: str | None = None
+            handoff_upstream = ""
             async for chunk in client.stream(
                 messages,
                 None,
                 tool_choice=None,
                 cancel=state.cancel,
                 on_retry=emit,
+                session_id=sticky_session_id,
             ):
                 if state.cancel.is_set():
                     cancelled = True
@@ -1131,6 +1493,8 @@ async def run_turn(
                 decoded = extract_delta(chunk)
                 text = decoded.text
                 reasoning = decoded.reasoning
+                if not handoff_upstream and getattr(decoded, "upstream_provider", ""):
+                    handoff_upstream = decoded.upstream_provider
                 if decoded.reasoning_details:
                     handoff_details = merge_reasoning_details(
                         handoff_details, decoded.reasoning_details
@@ -1159,6 +1523,7 @@ async def run_turn(
                 handoff_field,
                 handoff_details,
                 [],
+                handoff_upstream,
             )
 
     except ProviderError as exc:

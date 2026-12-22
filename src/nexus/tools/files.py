@@ -12,8 +12,9 @@ from urllib.parse import quote, unquote, urlparse
 from ..config import CONFIG
 from ..media import (
     MediaError,
+    classify_media,
+    encode_native_media,
     extract_pdf_text,
-    is_image_suffix,
     is_pdf_suffix,
     render_media,
 )
@@ -280,8 +281,9 @@ READ_PARAMETERS = {
             "description": (
                 "File to read. A bare filename is looked up in outputs, uploads, then the "
                 "workspace. Paths like /mnt/outputs/report.md, /mnt/useruploads/notes.txt, "
-                "and /workspace/script.py also work. Images (PNG/JPEG/WebP/GIF/BMP/TIFF) "
-                "and PDFs are returned as native visual content for vision-capable models."
+                "and /workspace/script.py also work. Images and PDFs are returned as native "
+                "visual content for vision-capable models; on OpenRouter, audio, video, and "
+                "PDF files are attached natively when the model lists that input modality."
             ),
         },
         "max_chars": {"type": "integer", "minimum": 1000, "maximum": 100000},
@@ -295,7 +297,7 @@ async def _read_visual(ctx: ToolContext, path: Path, max_chars: int) -> ToolResu
     sandbox_path = _sandbox_path(path, ctx.chat_id)
     suffix = path.suffix.lower()
 
-    if not (CONFIG.vision_enabled and ctx.supports_vision):
+    if not (CONFIG.vision_enabled and ctx.supports_image):
         if is_pdf_suffix(suffix):
             text = await asyncio.to_thread(extract_pdf_text, path, max_chars)
             if text:
@@ -378,6 +380,93 @@ async def _read_visual(ctx: ToolContext, path: Path, max_chars: int) -> ToolResu
     )
 
 
+async def _read_native_media(
+    ctx: ToolContext, path: Path, modality: str, mime: str, audio_format: str
+) -> ToolResult:
+    """Return audio/video/a PDF as a native part in OpenRouter's global format.
+
+    OpenRouter converts the part to whatever dialect the upstream host for
+    the selected model speaks, so one representation serves every host.
+    """
+    sandbox_path = _sandbox_path(path, ctx.chat_id)
+    result_data = {
+        "path": sandbox_path,
+        "name": path.name,
+        "url": _file_url(path, ctx.chat_id),
+    }
+    if modality == "file":
+        # PDFs on OpenRouter: the file part works on any model (native
+        # pass-through when file-capable, OpenRouter parsing otherwise), so
+        # no modality gate — but oversize files fall back to page rendering.
+        try:
+            item = await asyncio.to_thread(
+                encode_native_media, path, modality, mime, audio_format
+            )
+        except MediaError:
+            return await _read_visual(ctx, path, 30_000)
+        text = await asyncio.to_thread(extract_pdf_text, path, 30_000)
+        lines = [
+            f"Opened {path.name} as a PDF document; its content is attached "
+            "to the conversation below."
+        ]
+        if text:
+            lines.append("Extracted text layer:\n\n" + text)
+        return ToolResult(
+            content="\n\n".join(lines),
+            summary=f"Viewed {path.name}",
+            data=result_data,
+            media=[item],
+        )
+
+    if ctx.provider_id != "openrouter":
+        return ToolResult(
+            content=(
+                f"{path.name} is {modality} data. Native {modality} parts are only sent "
+                "via OpenRouter, and this model is not connected through it. Inspect the "
+                "file with the sandbox instead (for example `file`, ffprobe, or a "
+                "transcription script)."
+            ),
+            ok=False,
+            summary=f"No native {modality} support",
+        )
+    if not ctx.has_modality(modality):
+        return ToolResult(
+            content=(
+                f"This model does not list {modality} input, so {path.name} was not opened. "
+                f"Use the sandbox to inspect or transcribe it (for example ffprobe or a "
+                "speech-to-text script) instead."
+            ),
+            ok=False,
+            summary=f"No native {modality} support",
+        )
+    if path.stat().st_size == 0:
+        return ToolResult(
+            content=f"{path.name} is empty.", ok=False, summary="Empty file"
+        )
+    try:
+        item = await asyncio.to_thread(
+            encode_native_media, path, modality, mime, audio_format
+        )
+    except MediaError as exc:
+        return ToolResult(content=str(exc), ok=False, summary="Media failed")
+    except Exception as exc:  # reading must never kill the stream
+        return ToolResult(
+            content=f"Could not read {path.name}: {type(exc).__name__}: {exc}",
+            ok=False,
+            summary="Media failed",
+        )
+    noun = "recording" if modality == "audio" else "video"
+    return ToolResult(
+        content=(
+            f"Opened {path.name} as a {noun} ({_human_size(path.stat().st_size)}). "
+            f"Its {modality} content is attached to the conversation below."
+        ),
+        summary=f"Viewed {path.name}",
+        data=result_data,
+        media=[item],
+    )
+
+
 async def read_file(ctx: ToolContext, args: dict) -> ToolResult:
     path_text = str(args.get("path", "")).strip()
     if not path_text:
@@ -406,9 +495,14 @@ async def read_file(ctx: ToolContext, args: dict) -> ToolResult:
             summary="Not found",
         )
 
-    suffix = existing.suffix.lower()
-    if is_image_suffix(suffix) or is_pdf_suffix(suffix):
-        return await _read_visual(ctx, existing, max_chars)
+    classified = classify_media(existing)
+    if classified is not None:
+        modality, mime, audio_format = classified
+        if modality == "image":
+            return await _read_visual(ctx, existing, max_chars)
+        if modality == "file" and ctx.provider_id != "openrouter":
+            return await _read_visual(ctx, existing, max_chars)
+        return await _read_native_media(ctx, existing, modality, mime, audio_format)
 
     # Read only what can be returned. Decoding the whole file first (the old
     # behaviour) made a large upload an OOM vector even though max_chars caps
@@ -534,7 +628,8 @@ register(
         description=(
             "Read a text file from this chat's outputs, uploads, or /workspace. Images and "
             "PDFs are rendered and attached as native visual content when the model supports "
-            "vision. Use list_files first if you are unsure of the name. Uploaded documents "
+            "vision; on OpenRouter, audio and video files are attached natively when the model "
+            "lists audio/video input. Use list_files first if you are unsure of the name. Uploaded documents "
             "are also summarized into the conversation automatically, so this is mainly for "
             "following up on specific files or reading something you created in the workspace."
         ),
