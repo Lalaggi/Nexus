@@ -11,6 +11,42 @@ def test_prompt_states_native_pdf_and_image_reading():
     assert "read_file returns text, and opens images/PDFs as native visual content" in prompt
 
 
+def test_prompt_omits_audio_video_without_modalities():
+    prompt = system_prompt()
+
+    assert "listen to audio" not in prompt
+    assert "watch video" not in prompt
+    # Images/PDFs stay advertised unconditionally.
+    assert "read images and PDFs directly" in prompt
+
+
+def test_prompt_advertises_audio_only_when_listed():
+    prompt = system_prompt(input_modalities=frozenset({"text", "audio"}))
+
+    assert "listen to audio files directly with read_file" in prompt
+    assert "watch video" not in prompt
+    assert "plays audio files for you to hear" in prompt
+
+
+def test_prompt_advertises_video_only_when_listed():
+    prompt = system_prompt(input_modalities=frozenset({"text", "video"}))
+
+    assert "watch video files directly with read_file" in prompt
+    assert "listen to audio" not in prompt
+    assert "plays video files for you to watch" in prompt
+
+
+def test_prompt_advertises_both_and_text_only_omits_both():
+    both = system_prompt(input_modalities=frozenset({"audio", "video"}))
+    assert "listen to audio" in both
+    assert "watch video" in both
+    assert "plays audio and video files" in both
+
+    text_only = system_prompt(input_modalities=frozenset({"text", "image"}))
+    assert "listen to audio" not in text_only
+    assert "watch video" not in text_only
+
+
 def test_prompt_discourages_tmp_as_sandbox_scratch_space():
     prompt = system_prompt()
 

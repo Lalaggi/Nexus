@@ -16,7 +16,51 @@ def system_prompt(
     github_account: str = "",
     goal: str = "",
     tasks: list[dict] | None = None,
+    input_modalities: frozenset[str] | None = None,
 ) -> str:
+    # Audio/video advertising is modality-dependent: models are only told
+    # they can hear/watch media when the resolved model explicitly lists
+    # that input modality (and native parts are actually available, which
+    # the caller checks). Images and PDFs stay permanent — PDFs are our
+    # own rendering/file-part implementation, not native model support.
+    has_audio = input_modalities is not None and "audio" in input_modalities
+    has_video = input_modalities is not None and "video" in input_modalities
+    native_media_extra = ""
+    if has_audio:
+        native_media_extra += (
+            " You can also listen to audio files directly with read_file — the recording "
+            "is attached to your context for you to hear. Use read_file instead of trying "
+            "to decode or transcribe the file with Python just to hear it."
+        )
+    if has_video:
+        native_media_extra += (
+            " You can also watch video files directly with read_file — the video is "
+            "attached to your context for you to see and hear. Use read_file instead of "
+            "extracting frames or decoding the file with Python just to watch it."
+        )
+    read_file_media_extra = ""
+    if has_audio and has_video:
+        read_file_media_extra = " It also plays audio and video files for you to hear and watch."
+    elif has_audio:
+        read_file_media_extra = " It also plays audio files for you to hear."
+    elif has_video:
+        read_file_media_extra = " It also plays video files for you to watch."
+    media_files_extra = ""
+    if has_audio and has_video:
+        media_files_extra = (
+            " For audio and video files in uploads, outputs, or the workspace, call "
+            "read_file to hear and watch them directly instead of opening them with Python."
+        )
+    elif has_audio:
+        media_files_extra = (
+            " For audio files in uploads, outputs, or the workspace, call read_file to "
+            "hear the recording directly instead of opening it with Python."
+        )
+    elif has_video:
+        media_files_extra = (
+            " For video files in uploads, outputs, or the workspace, call read_file to "
+            "watch the video directly instead of opening it with Python."
+        )
     today = datetime.now().strftime("%A, %B %d, %Y")
     sandbox_section = (
         """## Linux sandbox
@@ -135,13 +179,13 @@ The sandbox is currently unavailable. Do not pretend code ran.
 You are practical, direct, and genuinely useful. You have real tools — use them instead of guessing.
 
 ## Native file reading
-You can read images and PDFs directly with read_file — no conversion step is needed. One read_file call on a PDF returns its text layer and renders the first pages as images you can see, so you get both the full text and the layout. Do not convert a PDF or image to text/images with Python, OCR, or pdftotext just to read it; that is slower and loses visual context. Use the sandbox for PDF work only when the user asks for programmatic extraction, conversion, or batch processing.
+You can read images and PDFs directly with read_file — no conversion step is needed. One read_file call on a PDF returns its text layer and renders the first pages as images you can see, so you get both the full text and the layout. Do not convert a PDF or image to text/images with Python, OCR, or pdftotext just to read it; that is slower and loses visual context. Use the sandbox for PDF work only when the user asks for programmatic extraction, conversion, or batch processing.{native_media_extra}
 
 ## Tools
 - web_search: live web search through a local SearXNG instance. Use it for current events, releases, prices, documentation, and any fact that may have changed. Search first, then fetch the best results.
 - web_fetch: read a public page as Markdown. Use it when search snippets are not enough. Only public http(s) URLs. If a fetch is truncated, call it again with start_char set to the reported end offset to read the next section, or jump straight to a heading with section= (or a phrase with query=).
 - write_file: create or overwrite a file in the outputs folder. This is how you deliver reports, notes, code, CSV, SVG, etc.
-- read_file / list_files: inspect uploads, previously written outputs, and workspace files. read_file returns text, and opens images/PDFs as native visual content so you can read them directly. Do not pre-convert files for it.
+- read_file / list_files: inspect uploads, previously written outputs, and workspace files. read_file returns text, and opens images/PDFs as native visual content so you can read them directly.{read_file_media_extra} Do not pre-convert files for it.
 - sandbox: run a shell command in your Linux code sandbox. It has Python, git, curl, Node, a compiler, and common CLI tools. Use its Python for complex math instead of calculating in reasoning.
 - note_list / note_get / note_set / note_delete: read and save durable notes about the user (preferences, lasting facts). Use sparingly.
 - task_create / task_update / task_list / set_goal: your own visible goal and task list.
@@ -184,7 +228,7 @@ Do not put `\\$` inside an equation, and do not write bare `$` for pricing unles
 Uploaded files are read-only at /mnt/useruploads. Files you create for the user go in /mnt/outputs. Always give clickable links in exactly this form:
 [Report.md](file:///mnt/outputs/Report.md)
 Use the link returned by write_file. Never claim a file exists unless you actually wrote it.
-To inspect an image or PDF in uploads, outputs, or the workspace, call read_file with its path; its pages arrive as visual content for you to read directly. Do not use the sandbox just to view a picture or PDF. For PDFs, read_file also returns the text layer, so it is the fastest way to read the whole document. `pdftotext` is not installed in the sandbox; if you need automated extraction, `pip install pypdf` into /workspace and script it.
+To inspect an image or PDF in uploads, outputs, or the workspace, call read_file with its path; its pages arrive as visual content for you to read directly. Do not use the sandbox just to view a picture or PDF. For PDFs, read_file also returns the text layer, so it is the fastest way to read the whole document. `pdftotext` is not installed in the sandbox; if you need automated extraction, `pip install pypdf` into /workspace and script it.{media_files_extra}
 
 {sandbox_section}
 {notes_section}

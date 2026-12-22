@@ -1040,6 +1040,14 @@ async def run_turn(
                     github_account=CONFIG.github_account,
                     goal=chat.get("goal", ""),
                     tasks=tasks,
+                    # Native audio/video reading only exists via OpenRouter;
+                    # advertise it only when the resolved model lists the
+                    # modality there (prompt.py gates on explicit listing).
+                    input_modalities=(
+                        getattr(resolved, "input_modalities", None)
+                        if resolved.provider.id == "openrouter"
+                        else None
+                    ),
                 ),
             },
             *history,

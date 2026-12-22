@@ -607,6 +607,134 @@ async def test_session_id_sent_only_for_openrouter():
     assert "session_id" not in bodies[-1]
 
 
+async def test_no_provider_404_retries_once_without_session_id():
+    import json
+
+    bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        bodies.append(body)
+        if "session_id" in body:
+            return httpx.Response(
+                404,
+                json={
+                    "error": {
+                        "message": "All providers have been ignored. To change your "
+                        "default ignored providers, visit: "
+                        "https://openrouter.ai/settings/privacy",
+                        "code": 404,
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=b'data: {"choices":[{"delta":{"content":"recovered"}}]}\n\ndata: [DONE]\n\n',
+       )
+
+    spec = ProviderSpec(
+        id="openrouter",
+        label="OpenRouter",
+        base_url="https://example.test/v1",
+        model_id="meta/muse-ember-1.1",
+        key_name="openrouter_api_key",
+        docs="https://example.test",
+        routing={"zdr": True},
+    )
+    client = StreamClient(
+        spec, "key", policy=_policy(), transport=httpx.MockTransport(handler)
+    )
+    chunks = await _collect(client, session_id="chat123")
+
+    assert len(bodies) == 2
+    assert bodies[0]["session_id"] == "chat123"
+    assert "session_id" not in bodies[1]
+    # Privacy/routing constraints are never stripped by the retry.
+    assert bodies[0]["provider"] == {"zdr": True}
+    assert bodies[1]["provider"] == {"zdr": True}
+    assert chunks == [{"choices": [{"delta": {"content": "recovered"}}]}]
+
+
+async def test_no_provider_404_without_session_id_stays_terminal():
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            404,
+            json={
+                "error": {
+                    "message": "All providers have been ignored.",
+                    "code": 404,
+                }
+            },
+        )
+
+    spec = ProviderSpec(
+        id="openrouter",
+        label="OpenRouter",
+        base_url="https://example.test/v1",
+        model_id="meta/muse-ember-1.1",
+        key_name="openrouter_api_key",
+        docs="https://example.test",
+    )
+    client = StreamClient(
+        spec, "key", policy=_policy(), transport=httpx.MockTransport(handler)
+    )
+    with pytest.raises(ProviderError):
+        await _collect(client, session_id="chat123")
+
+    # One retry without session_id, then the same 404 surfaces as-is.
+    assert len(requests) == 2
+
+
+async def test_no_provider_error_explains_media_filtering():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            404,
+            json={
+                "error": {
+                    "message": "All providers have been ignored.",
+                    "code": 404,
+                }
+            },
+        )
+
+    spec = ProviderSpec(
+        id="openrouter",
+        label="OpenRouter",
+        base_url="https://example.test/v1",
+        model_id="meta/muse-ember-1.1",
+        key_name="openrouter_api_key",
+        docs="https://example.test",
+    )
+    client = StreamClient(
+        spec, "key", policy=_policy(), transport=httpx.MockTransport(handler)
+    )
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "transcribe this"},
+                {
+                    "type": "input_audio",
+                    "input_audio": {"data": "QUJD", "format": "mp3"},
+                },
+            ],
+        }
+    ]
+    with pytest.raises(ProviderError) as excinfo:
+        async for _chunk in client.stream(messages, None):
+            pass
+
+    text = str(excinfo.value)
+    assert "All providers have been ignored" in text
+    assert "contained audio input" in text
+    assert "varies per endpoint" in text
+    assert "guardrails" in text
+
+
 def test_policy_loads_retry_after_with_its_own_cap():
     policy = RetryPolicy(retry_after_max=2.0)
     assert policy.retry_after_ms({"retry-after": "30"}) == 2_000

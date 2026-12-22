@@ -865,6 +865,39 @@ def strip_opaque_reasoning(messages: list[dict]) -> tuple[list[dict], int]:
 
 _REASONING_400_RE = re.compile(r"reasoning|signature|thought|thinking|encrypted", re.IGNORECASE)
 
+# OpenRouter-side provider filtering failures (privacy ignores / ZDR /
+# workspace guardrails leaving no eligible endpoint). Sometimes these
+# interact with a sticky session_id from an earlier turn; retrying once
+# without it is safe (session_id is a routing hint, not a privacy control —
+# zdr/only/ignore in the provider object are never stripped).
+_NO_PROVIDER_RE = re.compile(
+    r"providers have been ignored|no provider aligns|workspace guardrails|all providers",
+    re.IGNORECASE,
+)
+
+
+def _input_modality_kinds(messages: list[dict]) -> set[str]:
+    """Media input kinds present in a request (audio/video/file/image)."""
+    kinds: set[str] = set()
+    part_kinds = {
+        "input_audio": "audio",
+        "video_url": "video",
+        "file": "file",
+        "image_url": "image",
+    }
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if isinstance(part, dict):
+                kind = part_kinds.get(str(part.get("type")))
+                if kind:
+                    kinds.add(kind)
+    return kinds
+
 
 class StreamClient:
     def __init__(
@@ -1011,6 +1044,26 @@ class StreamClient:
         # once with opaque details stripped (portable reasoning kept).
         stripped_messages, opaque_details = strip_opaque_reasoning(sanitized_messages)
         reasoning_retry_used = False
+        session_suggested = self.provider.id == "openrouter" and bool(session_id)
+        session_retry_used = False
+        # Modality support is per-endpoint on OpenRouter (the model-level
+        # list is the union across providers), so a no-eligible-provider
+        # failure on a media-carrying request usually means the endpoints
+        # passing routing/guardrails don't accept that input. Say so in the
+        # error instead of surfacing only OR's opaque 404 text.
+        media_kinds = _input_modality_kinds(messages)
+
+        def _no_provider_hint(error_text: str) -> str:
+            if media_kinds and _NO_PROVIDER_RE.search(error_text):
+                kinds = ", ".join(sorted(media_kinds))
+                return (
+                    f" The request contained {kinds} input, but no provider eligible "
+                    "under your routing/guardrails accepts it for this model (input "
+                    "support varies per endpoint even when the model lists the "
+                    "modality). Check OpenRouter privacy/guardrail settings, or use "
+                    "a model whose eligible providers accept that input."
+                )
+            return ""
 
         attempt = 0
         while attempt < attempts:
@@ -1065,6 +1118,23 @@ class StreamClient:
                                 )
                                 raise _RetryRequest(message, 0.0, sanitized_recovery=True)
                             if (
+                                response.status_code in {400, 404}
+                                and session_suggested
+                                and not session_retry_used
+                                and not yielded
+                                and _NO_PROVIDER_RE.search(body)
+                            ):
+                                session_retry_used = True
+                                payload.pop("session_id", None)
+                                logger.warning(
+                                    "%s returned HTTP %s with no eligible provider and a "
+                                    "sticky session_id was sent; retrying once without it "
+                                    "(privacy/routing constraints unchanged)",
+                                    label,
+                                    response.status_code,
+                                )
+                                raise _RetryRequest(message, 0.0, sanitized_recovery=True)
+                            if (
                                 not yielded
                                 and attempt < attempts
                                 and self.policy.should_retry(
@@ -1077,7 +1147,9 @@ class StreamClient:
                                 )
                                 raise _RetryRequest(message, delay)
                             raise self._provider_error(
-                                message, status=response.status_code, body=body
+                                message + _no_provider_hint(body),
+                                status=response.status_code,
+                                body=body,
                             )
 
                         retry_message: str | None = None
@@ -1140,6 +1212,25 @@ class StreamClient:
                                     )
                                     break
                                 if (
+                                    status in {400, 404}
+                                    and session_suggested
+                                    and not session_retry_used
+                                    and not yielded
+                                    and _NO_PROVIDER_RE.search(detail)
+                                ):
+                                    session_retry_used = True
+                                    payload.pop("session_id", None)
+                                    retry_sanitized = True
+                                    retry_message = message
+                                    logger.warning(
+                                        "%s stream error HTTP %s with no eligible provider "
+                                        "and a sticky session_id was sent; retrying once "
+                                        "without it (privacy/routing constraints unchanged)",
+                                        label,
+                                        status,
+                                    )
+                                    break
+                                if (
                                     not yielded
                                     and attempt < attempts
                                     and self.policy.should_retry(status, detail)
@@ -1151,7 +1242,7 @@ class StreamClient:
                                     )
                                     break
                                 raise self._provider_error(
-                                    message,
+                                    message + _no_provider_hint(detail),
                                     status=status,
                                     body=detail,
                                     raw=_error_raw(chunk.get("error")),
