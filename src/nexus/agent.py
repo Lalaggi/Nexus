@@ -250,13 +250,28 @@ def _assistant_history_text(content: str, reasoning: str) -> str:
     return f"{block}\n\n{content}" if content else block
 
 
-def _tool_output_from_event(event: dict) -> str:
+def _tool_output_from_event(event: dict, row: dict | None = None) -> str:
     """Rebuild the tool result the model saw, from a persisted tool event.
 
     New events carry the exact output under ``output``. Older rows only have
     the UI summary/data, so fall back to a readable JSON record rather than
-    dropping the evidence that the call already happened.
+    dropping the evidence that the call already happened. An answered
+    ``ask_questions`` call replays the answers it received: the live result
+    only said the questions were shown, so without this the next turn would
+    see a question with no reply attached to it.
     """
+    if str(event.get("name") or "") == "ask_questions" and isinstance(row, dict):
+        questions = row.get("questions") if isinstance(row.get("questions"), dict) else None
+        answers = (questions or {}).get("answers") or []
+        if questions and questions.get("status") == "answered" and answers:
+            from .tools.clarify import format_answers_text
+
+            rendered = format_answers_text(questions.get("questions") or [], answers)
+            return _clip_history_text(
+                f"The user answered the clarifying questions:\n{rendered}",
+                CONFIG.history_tool_output_chars,
+                "tool output",
+            )
     output = event.get("output")
     text = output if isinstance(output, str) and output.strip() else ""
     if not text:
@@ -310,7 +325,7 @@ def _assistant_tool_history(row: dict) -> list[dict]:
                 "role": "tool",
                 "tool_call_id": call["id"],
                 "name": call["function"]["name"],
-                "content": _tool_output_from_event(event),
+                "content": _tool_output_from_event(event, row),
             }
         )
     return messages
@@ -492,7 +507,7 @@ def _assistant_history_messages(
                     "role": "tool",
                     "tool_call_id": call["id"],
                     "name": call["function"]["name"],
-                    "content": _tool_output_from_event(by_id[call["id"]]),
+                    "content": _tool_output_from_event(by_id[call["id"]], row),
                 }
             )
 
@@ -882,6 +897,12 @@ def _compact_data(name: str, data: dict) -> dict:
         return {"tasks": (data.get("tasks") or [])[:25]}
     if name == "set_goal":
         return {"goal": data.get("goal", "")}
+    if name == "ask_questions":
+        return {
+            "set_id": data.get("set_id", ""),
+            "questions": data.get("questions") or [],
+            "awaiting_user": bool(data.get("awaiting_user")),
+        }
     return {}
 
 
@@ -949,6 +970,9 @@ async def run_turn(
     reasoning_steps: list[dict] = []
     state.reasoning_steps = reasoning_steps
     tool_events: list[dict] = []
+    # Set when an ask_questions call pauses this turn for the user; the
+    # outer loop breaks and the turn finishes as `awaiting_user` below.
+    pending_questions: dict | None = None
     tool_outputs: list[dict] = []
     messages: list[dict] = []
     history: list[dict] = []
@@ -1069,6 +1093,8 @@ async def run_turn(
             chat_id=chat_id,
             db=db,
             emit=emit,
+            message_id=assistant_message_id,
+            node_id=getattr(state, "node_id", "") or "",
             supports_vision=CONFIG.vision_enabled and resolved.supports_vision,
             input_modalities=getattr(resolved, "input_modalities", None),
             provider_id=resolved.provider.id,
@@ -1392,6 +1418,27 @@ async def run_turn(
                 if state.cancel.is_set():
                     cancelled = True
                     break
+                if result.awaiting_user and result.ok:
+                    # The user must answer before the model can sensibly
+                    # continue, so the turn pauses here instead of looping:
+                    # remaining calls in this step are skipped (the prompt
+                    # tells the model to ask on its own) and the caller
+                    # finishes as `awaiting_user` below.
+                    pending_questions = {
+                        "id": str(result.data.get("set_id") or ""),
+                        "status": "pending",
+                        "questions": result.data.get("questions") or [],
+                    }
+                    await emit(
+                        {
+                            "type": "question",
+                            "message_id": assistant_message_id,
+                            "set_id": pending_questions["id"],
+                            "questions": pending_questions["questions"],
+                            "status": "pending",
+                        }
+                    )
+                    break
             # Tool messages must stay consecutive, so native media content is
             # attached in one user message after every tool result for this step.
             # It is deliberately not persisted: the next turn rebuilds history
@@ -1463,6 +1510,8 @@ async def run_turn(
                             media_bytes_sent += len(str(_item.get("data") or ""))
                     messages.append({"role": "user", "content": media_parts})
             if cancelled:
+                break
+            if pending_questions is not None:
                 break
 
         if budget_exhausted and not cancelled:
@@ -1581,7 +1630,11 @@ async def run_turn(
         content = "".join(all_content).strip()
         content = normalize_citations(content)
         reasoning = "\n\n".join(all_reasoning).strip()
-        status = "interrupted" if interrupted else ("error" if error_message else "complete")
+        status = (
+            "interrupted"
+            if interrupted
+            else ("error" if error_message else ("awaiting_user" if pending_questions else "complete"))
+        )
         # Persist the tool output the model actually ended the turn with (after
         # per-turn elision) so later turns can replay the work instead of
         # repeating it. New events already have ``output``; this also captures
@@ -1617,6 +1670,7 @@ async def run_turn(
                 status=status,
                 version_id=getattr(state, "node_id", "") or None,
                 reasoning_steps=reasoning_steps,
+                questions=pending_questions,
             )
             await db.touch_chat(chat_id)
         except Exception as exc:
@@ -1633,7 +1687,10 @@ async def run_turn(
                     user_content = _extract_user_text(history)
                     print(f"[title] user_content={user_content[:100]!r}")
                     new_title = await _generate_title(
-                        client, user_content, content, cancel=state.cancel
+                        client,
+                        user_content,
+                        content or "The assistant asked clarifying questions.",
+                        cancel=state.cancel,
                     )
                     print(f"[title] generated={new_title!r}")
                     if new_title and new_title != "New chat":
@@ -1677,6 +1734,8 @@ async def run_turn(
                     "siblings": siblings,
                     "versions": siblings,
                     "status": status,
+                    "awaiting_user": pending_questions is not None,
+                    "questions": pending_questions,
                 }
             )
         except Exception:

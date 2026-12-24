@@ -158,6 +158,26 @@ Manage the conversation's visible goal and task list.
 
 **Guidance:** for multi-step work, `set_goal` once, then create 2–6 concrete tasks. Keep exactly one task `in_progress`.
 
+## Clarifying questions — `ask_questions`
+
+Pause the turn and ask the user structured questions in an interactive card instead of guessing or asking in prose. Modeled on OpenCode's `question` tool: each question has a short header, a prompt, and choices; `allow_multiple` permits several choices; a free-form answer is available unless opted out; dismissing the questions cancels them.
+
+**Parameters**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `questions` | array | yes | 1–6 questions asked together (batch related ones; 4 or fewer recommended) |
+
+Each question: `id` (short slug), `header` (optional short label, max 40 chars), `question` (the prompt), `options` (array of `{id, label, description?}`, max 8; may be empty for a free-text-only question), `allow_multiple` (default false), `allow_free_text` (default true), `required` (default true). OpenCode's `multiple`/`custom` aliases are accepted.
+
+**Behavior**
+
+- The tool validates the payload (bad payloads return a tool error the model can retry from in the same turn), persists the set on the assistant reply, emits a `question` SSE event, and ends the turn with status `awaiting_user` instead of continuing the tool loop. Call it on its own as the last action of a turn.
+- The chat UI renders a question card on that reply: radio options for single choice, checkboxes for `allow_multiple`, a free-text field when allowed, one Submit button (enabled once every required question is answered), and a Dismiss button. The composer is locked while a set is pending on the active branch. Draft answers survive scrolling away and WebView reloads (session storage).
+- `POST /api/chats/{id}/questions/{set_id}/answer` validates answers against the stored set, marks it `answered`, stores the answers as a normal user message (readable Q/A text) plus structured `answers` metadata, and streams the model's next reply. On later turns the answers replay on the original `ask_questions` tool result as well as in the user message.
+- `POST /api/chats/{id}/questions/{set_id}/discard` marks the set `discarded` without starting a turn. Editing (edit-resend) or regenerating past the asking reply also discards it, and a plain send while questions are pending supersedes it. Switching branches keeps each branch's set with that branch. Answered/superseded/dismissed sets render read-only on their reply.
+- The prompt tells the model to ask only when a wrong guess would be costly, to batch into one call, and never to re-ask the same decision after a dismissal.
+
 ## Email — `email_list` / `email_read` / `email_reply`
 
 Read and reply to mail from Nexus's own OpenEmail mailbox. Configured in

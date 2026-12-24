@@ -23,6 +23,9 @@ class ToolResult:
     # image|audio|video|file. The agent loop turns these into the matching
     # OpenRouter content parts for the next model step and never persists them.
     media: list[dict[str, Any]] = field(default_factory=list)
+    # When True the agent loop ends the turn instead of continuing: the
+    # result needs the user (ask_questions) before the model can proceed.
+    awaiting_user: bool = False
 
     def as_message(self) -> str:
         return self.content
@@ -32,6 +35,10 @@ class ToolResult:
 class ToolContext:
     chat_id: str
     db: Database
+    # The assistant message/node this turn is streaming into. Tools that
+    # attach state to the reply being built (ask_questions) need both.
+    message_id: str = ""
+    node_id: str = ""
     emit: Callable[[dict], Awaitable[None]] | None = None
     supports_vision: bool = True
     # OpenRouter-listed input modalities for the resolved model, or None when
@@ -135,4 +142,4 @@ async def execute(name: str, raw_args: str | dict, ctx: ToolContext) -> ToolResu
 
 
 def load_builtin_tools() -> None:
-    from . import edit, email, files, notes, sandbox, search, tasks, webfetch  # noqa: F401
+    from . import clarify, edit, email, files, notes, sandbox, search, tasks, webfetch  # noqa: F401

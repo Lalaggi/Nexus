@@ -44,7 +44,7 @@ PROGRESS_INTERVAL = 2.0
 # can still replay the turn (and a client can reconnect just after the end).
 TERMINAL_TTL = 600.0
 
-TERMINAL_STATUSES = {"done", "cancelled", "error", "interrupted"}
+TERMINAL_STATUSES = {"done", "cancelled", "error", "interrupted", "awaiting_user"}
 
 
 class RunConflict(RuntimeError):
@@ -79,6 +79,9 @@ class Run:
     # exact tool-call reasoning it had already produced.
     reasoning_steps: list[dict] = field(default_factory=list)
     tool_events: list[dict] = field(default_factory=list)
+    # The pending clarifying-question set once an ask_questions call pauses
+    # this run, so snapshots and late terminal events can restore the card.
+    pending_questions: dict | None = None
     duration_ms: int = 0
     started_at: float = field(default_factory=time.monotonic)
     finished_at: float | None = None
@@ -137,6 +140,10 @@ class Run:
             "message_id": self.message_id,
             "content": self.content,
             "reasoning": self.reasoning,
+            "questions": self.pending_questions,
+            "awaiting_user": bool(
+                self.pending_questions and self.pending_questions.get("status") == "pending"
+            ),
             "tool_events": [dict(event) for event in self.tool_events],
             "duration_ms": self._duration(),
             "status": status,
@@ -170,6 +177,10 @@ class Run:
             "finish_reason": "",
             "continuations": 0,
             "status": self.status,
+            "awaiting_user": bool(
+                self.pending_questions and self.pending_questions.get("status") == "pending"
+            ),
+            "questions": self.pending_questions,
         }
 
     def _apply(self, event: dict) -> None:
@@ -207,7 +218,16 @@ class Run:
                     )
                     break
             self.dirty = True
+        elif kind == "question":
+            self.pending_questions = {
+                "id": str(event.get("set_id") or ""),
+                "status": str(event.get("status") or "pending"),
+                "questions": event.get("questions") or [],
+            }
+            self.dirty = True
         elif kind == "done":
+            if isinstance(event.get("questions"), dict):
+                self.pending_questions = dict(event["questions"])
             self.done_emitted = True
             self.terminal_event = dict(event)
             self.content_parts = [str(event.get("content") or "")]

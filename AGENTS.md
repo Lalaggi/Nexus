@@ -73,7 +73,8 @@ React UI (web/src)  <== HTTP/SSE /api ==>  FastAPI backend (src/nexus)
 | `routes/files.py` | Upload handling and read-only file serving |
 | `routes/notes.py` | User notes CRUD |
 | `routes/settings.py` | Settings, health, auth, model catalog, custom models |
-| `tools/base.py` | Tool registry, `Tool`, `ToolContext`, `ToolResult` |
+| `tools/base.py` | Tool registry, `Tool`, `ToolContext`, `ToolResult` (`awaiting_user` pauses a turn) |
+| `tools/clarify.py` | `ask_questions`: validates question sets/answers, formats answer text |
 | `tools/files.py` | `write_file`, `read_file`, `list_files` |
 | `tools/sandbox.py` | Isolated Podman container execution |
 | `tools/search.py` | SearXNG web search |
@@ -95,7 +96,7 @@ React + TypeScript + Vite, packaged with Capacitor for Android
 | `useGesture.ts` | Drag-follow touch gesture hook |
 | `types.ts` | TypeScript interfaces (Chat, Message, ToolEvent, SettingsSnapshot, …) |
 | `styles.css` | Global styles |
-| `components/` | `ChatView`, `MessageView`, `Composer`, `Sidebar`, `SettingsDialog`, `TasksPanel`, `ToolTimeline`, `BranchSwitcher`, `FilePreview`, `Markdown`, `Connect`, `Login`, `Welcome`, `Brandmark` |
+| `components/` | `ChatView`, `MessageView`, `Composer`, `Sidebar`, `SettingsDialog`, `TasksPanel`, `ToolTimeline`, `BranchSwitcher`, `FilePreview`, `Markdown`, `QuestionCard`, `Connect`, `Login`, `Welcome`, `Brandmark` |
 
 `ChatView` renders a measured window of messages and requests older pages as the user approaches the top of the loaded transcript. The chat detail endpoint still returns the full transcript for callers that omit paging parameters.
 
@@ -121,8 +122,8 @@ React + TypeScript + Vite, packaged with Capacitor for Android
    DeepSeek targets reconstruct `reasoning_content` from readable text; other
    model switches fall back to a labelled plaintext digest. Legacy rows
    without steps keep the old replay.
-4. On tool calls, the backend executes the tool, emits `tool_call`/`tool_result` SSE events, appends tool messages, and continues the loop (up to `max_tool_steps`).
-5. Progress is persisted every ~2 seconds and at tool boundaries. On completion, `update_message` writes the run's branch node with `complete`, `error`, or `interrupted`, a title is generated on the first turn, and a `done` event is emitted with version info.
+4. On tool calls, the backend executes the tool, emits `tool_call`/`tool_result` SSE events, appends tool messages, and continues the loop (up to `max_tool_steps`). An `ask_questions` result instead persists the question set on the assistant node (`questions` column, encrypted), emits a `question` event, and ends the turn as `awaiting_user`; answering posts the answers as a normal user message with structured `answers` metadata and starts a fresh turn, while dismissing/editing past/regenerating/superseding marks the set discarded/superseded.
+5. Progress is persisted every ~2 seconds and at tool boundaries. On completion, `update_message` writes the run's branch node with `complete`, `error`, `interrupted`, or `awaiting_user`, a title is generated on the first turn, and a `done` event is emitted with version info.
 6. Frontend renders deltas, reasoning, tool events, and the branch switcher. A dropped socket reattaches via `GET /api/chats/{chat_id}/runs/{message_id}/stream?after=<seq>`; a disconnect never cancels the run.
 
 ### Database & storage

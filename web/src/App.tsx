@@ -36,6 +36,9 @@ import type {
   Chat,
   FileItem,
   Message,
+  PendingQuestions,
+  QuestionAnswer,
+  QuestionSet,
   SettingsSnapshot,
   StreamEvent,
   TaskItem,
@@ -106,8 +109,46 @@ function messageStatus(raw: unknown, fallback: Message['status']): Message['stat
   const value = String(raw ?? '');
   if (value === 'running' || value === 'streaming') return 'streaming';
   if (value === 'done' || value === 'cancelled' || value === 'complete') return 'complete';
-  if (value === 'error' || value === 'interrupted') return value;
+  if (value === 'error' || value === 'interrupted' || value === 'awaiting_user') return value;
   return fallback;
+}
+
+/** Pending set from a page payload, falling back to the loaded messages. */
+function resolvePendingQuestions(
+  pagePending: PendingQuestions | null | undefined,
+  messages: Message[]
+): PendingQuestions | null {
+  if (pagePending) return pagePending;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const set = messages[index].questions;
+    if (set?.status === 'pending') {
+      return {
+        id: set.id,
+        set_id: set.id,
+        message_id: messages[index].id,
+        node_id: messages[index].node_id || messages[index].active_version_id,
+        status: 'pending',
+        questions: set.questions,
+      };
+    }
+  }
+  return null;
+}
+
+/** Optimistic rendering of an answer, mirroring the backend's formatting. */
+function formatOptimisticAnswers(
+  questions: PendingQuestions['questions'],
+  answers: QuestionAnswer[]
+): string {
+  const byId = new Map(answers.map((answer) => [answer.question_id, answer]));
+  return questions
+    .map((question) => {
+      const answer = byId.get(question.id);
+      const parts = [...(answer?.selected_labels ?? [])];
+      if (answer?.free_text) parts.push(answer.free_text);
+      return `Q: ${question.question}\nA: ${parts.join('; ') || '(no answer)'}`;
+    })
+    .join('\n\n');
 }
 
 /** Merge a freshly fetched chat tail with optimistic and partially streamed rows. */
@@ -210,6 +251,8 @@ export default function App() {
   const [draft, setDraft] = useState('');
   const [draftAttachments, setDraftAttachments] = useState<Attachment[]>([]);
   const [uploading, setUploading] = useState(false);
+  const [pendingQuestions, setPendingQuestions] = useState<PendingQuestions | null>(null);
+  const [questionSubmitting, setQuestionSubmitting] = useState(false);
   const [streaming, setStreaming] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
   const [isMobile, setIsMobile] = useState(() => window.matchMedia(MOBILE_QUERY).matches);
@@ -845,6 +888,7 @@ export default function App() {
           const status = messageStatus(event.status, 'streaming');
           const versionId = String(event.node_id ?? event.version_id ?? '');
           const siblings = (event.siblings ?? event.versions) as Message['siblings'];
+          const questionSet = event.questions as QuestionSet | undefined;
           setMessages((previous) => {
             let found = false;
             const next = previous.map((message) => {
@@ -865,6 +909,7 @@ export default function App() {
                   ? { parent_version_id: String(event.parent_version_id) }
                   : {}),
                 ...(siblings ? { siblings } : {}),
+                ...(questionSet ? { questions: questionSet } : {}),
               };
             });
             if (!found) {
@@ -884,10 +929,21 @@ export default function App() {
                   ? String(event.parent_version_id)
                   : undefined,
                 siblings,
+                ...(questionSet ? { questions: questionSet } : {}),
               });
             }
             return next;
           });
+          if (questionSet?.status === 'pending') {
+            setPendingQuestions({
+              id: questionSet.id,
+              set_id: questionSet.id,
+              message_id: messageId,
+              node_id: versionId || undefined,
+              status: 'pending',
+              questions: questionSet.questions,
+            });
+          }
           run.targetId = messageId;
           run.serverId = messageId;
           streamingIdRef.current = messageId;
@@ -982,6 +1038,35 @@ export default function App() {
           );
           break;
         }
+        case 'question': {
+          // An ask_questions call paused the turn: pin the set on the reply
+          // being streamed and lift it to App state so the composer locks
+          // until the card is answered or dismissed. The following `done`
+          // (status `awaiting_user`) confirms the same set.
+          run.flush();
+          const setId = String(event.set_id ?? '');
+          const qlist = (event.questions as PendingQuestions['questions']) ?? [];
+          const targetId = run.targetId;
+          setPendingQuestions({
+            id: setId,
+            set_id: setId,
+            message_id: targetId,
+            status: 'pending',
+            questions: qlist,
+          });
+          setMessages((previous) =>
+            previous.map((message) =>
+              message.id === targetId
+                ? {
+                    ...message,
+                    status: 'awaiting_user' as const,
+                    questions: { id: setId, status: 'pending' as const, questions: qlist },
+                  }
+                : message
+            )
+          );
+          break;
+        }
         case 'tasks': {
           setTasks((event.tasks as TaskItem[]) ?? []);
           setGoal(String(event.goal ?? ''));
@@ -1016,6 +1101,9 @@ export default function App() {
           const serverId = run.serverId;
           const versionId = String(event.node_id ?? event.version_id ?? '');
           const siblings = (event.siblings ?? event.versions) as Message['siblings'];
+          const questionSet = event.questions as QuestionSet | undefined;
+          const awaiting =
+            Boolean(event.awaiting_user) || questionSet?.status === 'pending';
           setMessages((previous) =>
             previous.map((message) =>
               message.id === targetId
@@ -1039,10 +1127,23 @@ export default function App() {
                     ...(versionId
                       ? { active_version_id: versionId, node_id: versionId }
                       : {}),
+                    ...(questionSet ? { questions: questionSet } : {}),
                   }
                 : message
             )
           );
+          if (awaiting && questionSet) {
+            setPendingQuestions({
+              id: questionSet.id,
+              set_id: questionSet.id,
+              message_id: serverId || targetId,
+              node_id: versionId || undefined,
+              status: 'pending',
+              questions: questionSet.questions,
+            });
+          } else if (questionSet?.status === 'answered') {
+            setPendingQuestions(null);
+          }
           run.finish();
           break;
         }
@@ -1153,6 +1254,9 @@ export default function App() {
           active?.message_id
         )
       );
+      if (!active) {
+        setPendingQuestions(resolvePendingQuestions(page.pending_questions, page.messages));
+      }
       if (active) {
         const assistant = page.messages.find((message) => message.id === active.message_id);
         if (assistant) {
@@ -1220,6 +1324,8 @@ export default function App() {
     if (id) void stopChatRun(id).catch(() => {});
     setStreaming(false);
     setReconnecting(false);
+    setPendingQuestions(null);
+    setQuestionSubmitting(false);
     streamingIdRef.current = null;
     setActiveChat(null);
     activeIdRef.current = null;
@@ -1251,6 +1357,7 @@ export default function App() {
         resetHistory(data);
         setTasks(data.tasks);
         setGoal(data.chat.goal || '');
+        setPendingQuestions(resolvePendingQuestions(data.pending_questions, data.messages));
         const chatModel = data.chat.model
           ? availableModels.find(
               (m) =>
@@ -1432,6 +1539,9 @@ export default function App() {
       created_at: new Date().toISOString(),
     };
     setMessages((previous) => [...previous, optimistic]);
+    // The composer is locked while questions are pending, so this is only a
+    // safety net: the backend supersedes the pending set on a plain send.
+    setPendingQuestions(null);
     setDraft('');
     setDraftAttachments([]);
     startStream(
@@ -1454,6 +1564,8 @@ export default function App() {
     // with no reply yet, a placeholder is appended instead.
     const last = messages[messages.length - 1];
     if (!last) return;
+    // Regenerating the asking reply discards its questions (backend too).
+    setPendingQuestions(null);
     setStreaming(true);
     startStream(
       activeChat.id,
@@ -1479,6 +1591,8 @@ export default function App() {
     const following = messages[index + 1];
     const followingAssistant =
       following?.role === 'assistant' ? following : undefined;
+    // Rewinding past the asking reply discards its questions.
+    setPendingQuestions(null);
     // Optimistic rewind: replace the prompt, drop everything after it, and
     // either clear the following reply row in place (the server reuses that
     // slot for the new branch reply) or let startStream append a placeholder.
@@ -1534,6 +1648,93 @@ export default function App() {
     );
   };
 
+  const answerQuestions = (answers: QuestionAnswer[]) => {
+    const pending = pendingQuestions;
+    const chat = activeChat;
+    if (!pending || !chat || streaming || questionSubmitting) return;
+    const setId = pending.id;
+    const localUserId = `local-u-${Date.now()}`;
+    const optimistic: Message = {
+      id: localUserId,
+      role: 'user',
+      content: formatOptimisticAnswers(pending.questions, answers),
+      reasoning: '',
+      tool_events: [],
+      attachments: [],
+      created_at: new Date().toISOString(),
+      answers,
+    };
+    setMessages((previous) => [
+      ...previous.map((message) =>
+        message.questions?.id === setId && message.questions
+          ? {
+              ...message,
+              questions: { ...message.questions, status: 'answered' as const, answers },
+              status: message.status === 'awaiting_user' ? ('complete' as const) : message.status,
+            }
+          : message
+      ),
+      optimistic,
+    ]);
+    setPendingQuestions(null);
+    setQuestionSubmitting(true);
+    startStream(
+      chat.id,
+      `/api/chats/${chat.id}/questions/${encodeURIComponent(setId)}/answer`,
+      'POST',
+      {
+        answers: answers.map((answer) => ({
+          question_id: answer.question_id,
+          selected_option_ids: answer.selected_option_ids,
+          free_text: answer.free_text,
+        })),
+        ...composerModelBody(),
+      },
+      localUserId
+    );
+    setQuestionSubmitting(false);
+  };
+
+  const discardQuestions = async () => {
+    const pending = pendingQuestions;
+    const chat = activeChat;
+    if (!pending || !chat) return;
+    const setId = pending.id;
+    setPendingQuestions(null);
+    setMessages((previous) =>
+      previous.map((message) =>
+        message.questions?.id === setId && message.questions
+          ? {
+              ...message,
+              questions: { ...message.questions, status: 'discarded' as const },
+              status: message.status === 'awaiting_user' ? ('complete' as const) : message.status,
+            }
+          : message
+      )
+    );
+    try {
+      await api(`/api/chats/${chat.id}/questions/${encodeURIComponent(setId)}/discard`, {
+        method: 'POST',
+      });
+    } catch (error) {
+      // Put the card back exactly as it was; the draft answers are still in
+      // session storage, so nothing the user tapped is lost.
+      setPendingQuestions(pending);
+      setMessages((previous) =>
+        previous.map((message) =>
+          message.questions?.id === setId && message.questions
+            ? {
+                ...message,
+                questions: { ...message.questions, status: 'pending' as const },
+                status: 'awaiting_user' as const,
+              }
+            : message
+        )
+      );
+      notify(error instanceof Error ? error.message : 'Could not dismiss the questions.');
+    }
+  };
+
   const handleSwitchBranch = async (_direction: 'next' | 'prev', nodeId: string) => {
     // Branch switching is disabled while a run is active (the switcher is
     // disabled too), so the returned path can simply replace the loaded one.
@@ -1543,6 +1744,7 @@ export default function App() {
         messages: Message[];
         next_before?: string | null;
         leaf_node_id?: string;
+        pending_questions?: PendingQuestions | null;
       }>(`/api/chats/${activeChat.id}/switch-branch`, {
         method: 'POST',
         body: JSON.stringify({
@@ -1556,6 +1758,7 @@ export default function App() {
         messages: data.messages ?? [],
         next_before: data.next_before ?? null,
       });
+      setPendingQuestions(resolvePendingQuestions(data.pending_questions, data.messages ?? []));
     } catch (error) {
       notify(error instanceof Error ? error.message : 'Could not switch branches.');
     }
@@ -1886,6 +2089,10 @@ export default function App() {
               onOpenFile={setPreview}
               onSwitchBranch={handleSwitchBranch}
               onContinue={continueMessage}
+              pendingQuestions={pendingQuestions}
+              questionSubmitting={questionSubmitting}
+              onAnswerQuestions={answerQuestions}
+              onDiscardQuestions={discardQuestions}
               onCloseBranchSwitchers={registerBranchSwitcherClose}
             />
             <div className="composer-dock">
@@ -1919,6 +2126,7 @@ export default function App() {
                 onOpenSettings={() => setSettingsOpen(true)}
                 inputRef={inputRef}
                 enterSends={ENTER_SENDS}
+                disabled={Boolean(pendingQuestions)}
               />
             </div>
           </>
@@ -1949,6 +2157,7 @@ export default function App() {
               onOpenSettings={() => setSettingsOpen(true)}
               inputRef={inputRef}
               enterSends={ENTER_SENDS}
+              disabled={Boolean(pendingQuestions)}
             />
           </div>
         )}

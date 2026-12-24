@@ -34,6 +34,8 @@ function visibleMessages(page: ChatPage): Message[] {
       message.tool_events?.length ||
       message.status === 'streaming' ||
       message.status === 'interrupted' ||
+      message.status === 'awaiting_user' ||
+      Boolean(message.questions) ||
       message.status === 'error'
   );
 }

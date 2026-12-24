@@ -64,12 +64,61 @@ export interface ToolEvent {
       status?: string;
     };
     tasks?: Array<{ id: string; title: string; detail?: string; status: string }>;
+    set_id?: string;
+    questions?: ClarifyingQuestion[];
+    awaiting_user?: boolean;
   };
   status?: 'running' | 'done';
 }
 
 export type VersionSource = 'original' | 'edit' | 'regenerate' | 'draft';
-export type VersionStatus = 'complete' | 'streaming' | 'error' | 'interrupted';
+export type VersionStatus = 'complete' | 'streaming' | 'error' | 'interrupted' | 'awaiting_user';
+
+/** One choice in a clarifying question. */
+export interface QuestionOption {
+  id: string;
+  label: string;
+  description?: string;
+}
+
+/** One question in an `ask_questions` set. */
+export interface ClarifyingQuestion {
+  id: string;
+  header?: string;
+  question: string;
+  options: QuestionOption[];
+  allow_multiple?: boolean;
+  allow_free_text?: boolean;
+  required?: boolean;
+}
+
+/** Structured answer to one clarifying question (labels are a snapshot). */
+export interface QuestionAnswer {
+  question_id: string;
+  selected_option_ids: string[];
+  selected_labels?: string[];
+  free_text: string;
+}
+
+export type QuestionSetStatus = 'pending' | 'answered' | 'discarded' | 'superseded';
+
+/** A clarifying-question set stored on the assistant reply that asked it. */
+export interface QuestionSet {
+  id: string;
+  status: QuestionSetStatus;
+  questions: ClarifyingQuestion[];
+  answers?: QuestionAnswer[];
+}
+
+/** The active branch's pending set, as returned by chat endpoints. */
+export interface PendingQuestions {
+  id: string;
+  set_id?: string;
+  message_id?: string;
+  node_id?: string;
+  status?: QuestionSetStatus;
+  questions: ClarifyingQuestion[];
+}
 
 export interface MessageVersion {
   id: string;
@@ -137,6 +186,10 @@ export interface Message {
   model_label?: string;
   finish_reason?: string;
   truncated?: boolean;
+  /** Clarifying-question set this reply asked, if any. */
+  questions?: QuestionSet | null;
+  /** Structured answers this user reply gave to a clarifying-question set. */
+  answers?: QuestionAnswer[] | null;
 }
 
 export interface RetryStatus {
@@ -296,4 +349,5 @@ export interface ChatPage {
   next_before?: string | null;
   active_run?: ActiveRun | null;
   leaf_node_id?: string;
+  pending_questions?: PendingQuestions | null;
 }

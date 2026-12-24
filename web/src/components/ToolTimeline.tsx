@@ -8,6 +8,7 @@ import {
   FileText,
   FolderTree,
   Globe2,
+  HelpCircle,
   Loader2,
   ListTodo,
   Search,
@@ -20,7 +21,16 @@ import { fileTargetFromHref, formatBytes, hostOf, type FileTarget } from '../api
 import { openExternal } from '../server';
 
 type GroupKind =
-  'goal' | 'tasks' | 'search' | 'fetch' | 'write' | 'read' | 'list' | 'code' | 'other';
+  | 'goal'
+  | 'tasks'
+  | 'search'
+  | 'fetch'
+  | 'write'
+  | 'read'
+  | 'list'
+  | 'code'
+  | 'questions'
+  | 'other';
 
 interface Group {
   key: string;
@@ -39,6 +49,7 @@ const KIND_ORDER: Record<string, GroupKind> = {
   read_file: 'read',
   list_files: 'list',
   sandbox: 'code',
+  ask_questions: 'questions',
 };
 
 function kindOf(event: ToolEvent): GroupKind {
@@ -63,6 +74,8 @@ function iconFor(kind: GroupKind) {
       return <FolderTree size={14} />;
     case 'code':
       return <TerminalSquare size={14} />;
+    case 'questions':
+      return <HelpCircle size={14} />;
     default:
       return <Wrench size={14} />;
   }
@@ -129,6 +142,8 @@ function groupTitle(group: Group): string {
       return count === 1 ? 'Listed files' : `Listed files ${count} times`;
     case 'code':
       return count === 1 ? 'Ran a command' : `Ran ${count} commands`;
+    case 'questions':
+      return count === 1 ? 'Asked clarifying questions' : `Asked questions ${count} times`;
     default: {
       const name = events[0]?.name ?? 'Tool';
       return count === 1 ? name : `${name} ×${count}`;
@@ -177,6 +192,12 @@ function groupPreview(group: Group): string {
       if (!command) return '';
       const line = command.split('\n').find((part) => part.trim()) ?? command;
       return line.slice(0, 110);
+    }
+    case 'questions': {
+      const list = (first?.data?.questions ?? first?.args?.questions) as
+        | Array<{ question?: string }>
+        | undefined;
+      return String(list?.[0]?.question ?? first?.summary ?? '').slice(0, 110);
     }
     default:
       return String(first?.summary ?? '').slice(0, 110);
@@ -431,6 +452,30 @@ function CodeBody({
   );
 }
 
+function QuestionsBody({ events }: { events: ToolEvent[] }) {
+  const lines: string[] = [];
+  for (const event of events) {
+    const list = (event.data?.questions ?? event.args?.questions) as
+      | Array<{ question?: string }>
+      | undefined;
+    for (const item of list ?? []) {
+      if (item?.question) lines.push(item.question);
+    }
+  }
+  if (!lines.length) {
+    return <div className="work-text muted">{events.map((e) => e.summary).join(' · ')}</div>;
+  }
+  return (
+    <ul className="work-tasks">
+      {lines.map((line, index) => (
+        <li key={index}>
+          <span className="work-task-title">{line}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 function GroupBody({
   group,
   onOpenFile,
@@ -473,6 +518,8 @@ function GroupBody({
     }
     case 'code':
       return <CodeBody events={group.events} onOpenFile={onOpenFile} />;
+    case 'questions':
+      return <QuestionsBody events={group.events} />;
     default:
       return (
         <div className="work-text muted">
@@ -579,6 +626,7 @@ export default function ToolTimeline({
       lists: 0,
       runs: 0,
       sandboxRuns: 0,
+      questions: 0,
       errors: 0,
     };
     const taskIds = new Set<string>();
@@ -616,6 +664,9 @@ export default function ToolTimeline({
           result.runs += 1;
           if (event.name === 'sandbox') result.sandboxRuns += 1;
           break;
+        case 'questions':
+          result.questions += 1;
+          break;
         default:
           break;
       }
@@ -645,6 +696,7 @@ export default function ToolTimeline({
         list.push(counts.runs === 1 ? 'Ran Python' : `Ran Python ×${counts.runs}`);
       }
     }
+    if (counts.questions) list.push('Asked questions');
     return list;
   }, [counts]);
 

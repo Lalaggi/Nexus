@@ -38,6 +38,7 @@ The model chooses which tools to call. Each tool returns structured output that 
 | `sandbox` | Run a shell command in an isolated Linux container (Python, git, curl, Node, compiler). |
 | `note_list` / `note_get` / `note_set` / `note_delete` | Read and save durable notes about the user (preferences, lasting facts). |
 | `task_create` / `task_update` / `task_list` / `set_goal` | Manage the conversation's visible goal and task list. |
+| `ask_questions` | Pause and ask structured clarifying questions (choices + free text) in an interactive card; the turn resumes with the answers as the next message. Used sparingly, only when a wrong guess would be costly. |
 
 ## Working style (system prompt)
 

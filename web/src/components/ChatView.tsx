@@ -17,7 +17,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { ArrowDown } from 'lucide-react';
-import type { Message } from '../types';
+import type { Message, PendingQuestions, QuestionAnswer } from '../types';
 import type { FileTarget } from '../api';
 import type { HistoryStatus } from '../useChatHistory';
 import MessageView from './MessageView';
@@ -38,6 +38,10 @@ export default function ChatView({
   onOpenFile,
   onSwitchBranch,
   onContinue,
+  pendingQuestions,
+  questionSubmitting,
+  onAnswerQuestions,
+  onDiscardQuestions,
   onCloseBranchSwitchers,
 }: {
   messages: Message[];
@@ -53,6 +57,11 @@ export default function ChatView({
   /** Called with the flip direction and the sibling node id to jump to. */
   onSwitchBranch: (direction: 'next' | 'prev', nodeId: string) => void;
   onContinue?: (messageId: string) => void;
+  /** The chat's active pending question set (null when none). */
+  pendingQuestions?: PendingQuestions | null;
+  questionSubmitting?: boolean;
+  onAnswerQuestions?: (answers: QuestionAnswer[]) => void | Promise<void>;
+  onDiscardQuestions?: () => void | Promise<void>;
   onCloseBranchSwitchers?: (close: () => void) => () => void;
 }) {
   const viewportRef = useRef<HTMLDivElement>(null);
@@ -216,6 +225,10 @@ export default function ChatView({
                       ? onContinue
                       : undefined
                   }
+                  pendingQuestions={pendingQuestions}
+                  questionSubmitting={questionSubmitting}
+                  onAnswerQuestions={onAnswerQuestions}
+                  onDiscardQuestions={onDiscardQuestions}
                   onCloseBranchSwitchers={onCloseBranchSwitchers}
                 />
               </div>

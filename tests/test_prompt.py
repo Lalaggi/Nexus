@@ -69,6 +69,17 @@ def test_prompt_requires_python_for_complex_math():
     assert "write and run a short script in the sandbox" in prompt
 
 
+def test_prompt_guides_clarifying_questions():
+    prompt = system_prompt()
+
+    assert "## Clarifying questions" in prompt
+    assert "ask_questions" in prompt
+    assert "wrong guess would be costly" in prompt
+    assert "Batch every related question into ONE call" in prompt
+    assert "do not also list them in your reply text" in prompt
+    assert "do not re-ask the same questions" in prompt
+
+
 def test_prompt_advertises_katex_math_support():
     prompt = system_prompt()
 

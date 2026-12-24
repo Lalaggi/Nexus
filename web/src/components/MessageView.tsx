@@ -28,10 +28,11 @@ import {
   RotateCcw,
   X,
 } from 'lucide-react';
-import type { Attachment, Message } from '../types';
+import type { Attachment, Message, PendingQuestions, QuestionAnswer } from '../types';
 import { attachmentKind, formatBytes, hostOf, uploadFile, type FileTarget } from '../api';
 import { copyText } from '../clipboard';
 import Markdown from './Markdown';
+import QuestionCard from './QuestionCard';
 import ToolTimeline, { sourceList } from './ToolTimeline';
 import BranchSwitcher from './BranchSwitcher';
 import { Brandmark } from './Brandmark';
@@ -390,6 +391,10 @@ export default memo(function MessageView({
   reconnecting,
   isLast,
   busy,
+  pendingQuestions,
+  questionSubmitting,
+  onAnswerQuestions,
+  onDiscardQuestions,
   onRegenerate,
   onEditResend,
   onOpenFile,
@@ -404,6 +409,11 @@ export default memo(function MessageView({
   isLast?: boolean;
   /** A run is active somewhere in this chat; branch actions are disabled. */
   busy?: boolean;
+  /** The chat's active pending question set, if any (drives the live card). */
+  pendingQuestions?: PendingQuestions | null;
+  questionSubmitting?: boolean;
+  onAnswerQuestions?: (answers: QuestionAnswer[]) => void | Promise<void>;
+  onDiscardQuestions?: () => void | Promise<void>;
   onRegenerate?: () => void;
   onEditResend?: (message: Message, content: string, attachments: Attachment[]) => void;
   onOpenFile?: (file: FileTarget) => void;
@@ -554,6 +564,24 @@ export default memo(function MessageView({
         ) : null}
 
         {streaming && hasVisibleContent && <span className="stream-cursor" />}
+
+        {message.questions && message.questions.questions?.length > 0 && (
+          <QuestionCard
+            key={message.questions.id}
+            setId={message.questions.id}
+            questions={message.questions.questions}
+            status={message.questions.status}
+            answers={message.questions.answers}
+            interactive={
+              message.questions.status === 'pending' &&
+              (!pendingQuestions || pendingQuestions.id === message.questions.id) &&
+              Boolean(onAnswerQuestions)
+            }
+            submitting={questionSubmitting}
+            onSubmit={onAnswerQuestions}
+            onDiscard={onDiscardQuestions}
+          />
+        )}
 
         {!streaming && hasVisibleContent && (
           <SourcesBubble

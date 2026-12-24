@@ -29,6 +29,7 @@ export default function Composer({
   onOpenSettings,
   inputRef,
   enterSends = true,
+  disabled = false,
 }: {
   value: string;
   onChange: (value: string) => void;
@@ -61,6 +62,8 @@ export default function Composer({
    * multi-line messages; sending happens through the send button only.
    */
   enterSends?: boolean;
+  /** Questions are pending: lock the composer until answered or dismissed. */
+  disabled?: boolean;
 }) {
   const fileRef = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
@@ -72,7 +75,8 @@ export default function Composer({
     node.style.height = `${Math.min(220, node.scrollHeight)}px`;
   }, [value, inputRef]);
 
-  const canSend = Boolean(value.trim() || attachments.length) && !uploading && !streaming;
+  const canSend =
+    !disabled && Boolean(value.trim() || attachments.length) && !uploading && !streaming;
 
   return (
     <div className="composer-wrap">
@@ -85,8 +89,9 @@ export default function Composer({
       )}
 
       <div
-        className={`composer ${dragging ? 'is-dragging' : ''}`}
+        className={`composer ${dragging ? 'is-dragging' : ''}${disabled ? ' is-disabled' : ''}`}
         onDragOver={(event) => {
+          if (disabled) return;
           if (event.dataTransfer?.types.includes('Files')) {
             event.preventDefault();
             setDragging(true);
@@ -128,7 +133,9 @@ export default function Composer({
           ref={inputRef}
           value={value}
           rows={1}
-          placeholder="Message Nexus"
+          disabled={disabled}
+          placeholder={disabled ? 'Answer the questions above to continue' : 'Message Nexus'}
+          aria-disabled={disabled || undefined}
           onChange={(event) => onChange(event.target.value)}
           onKeyDown={(event) => {
             if (!enterSends) return;
@@ -155,6 +162,7 @@ export default function Composer({
               onClick={() => fileRef.current?.click()}
               title="Attach files"
               aria-label="Attach files"
+              disabled={disabled}
             >
               <Paperclip size={18} />
             </button>
@@ -162,7 +170,7 @@ export default function Composer({
               className="model-pill"
               value={selectedModel?.id ?? ''}
               onChange={(event) => onModelChange(event.target.value)}
-              disabled={!providerReady}
+              disabled={disabled || !providerReady}
               title="Select model"
             >
               {models.map((model) => (

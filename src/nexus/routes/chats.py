@@ -31,6 +31,7 @@ from ..config import CONFIG
 from ..db import Database
 from ..providers import ProviderError, resolve_provider, resolve_selection
 from ..runs import Run, RunConflict, RunRegistry
+from ..tools.clarify import format_answers_text, validate_answers
 from ..tools.files import unique_filename
 
 logger = logging.getLogger(__name__)
@@ -118,6 +119,18 @@ class SwitchBranchBody(BaseModel):
     limit: int | None = Field(default=None, ge=1, le=100)
 
 
+class QuestionAnswerBody(BaseModel):
+    question_id: str
+    selected_option_ids: list[str] = Field(default_factory=list)
+    free_text: str = ""
+
+
+class AnswerQuestionsBody(BaseModel):
+    answers: list[QuestionAnswerBody] = Field(default_factory=list)
+    model: str | None = None
+    provider: str | None = None
+
+
 class TaskPatch(BaseModel):
     status: str | None = None
     title: str | None = None
@@ -166,6 +179,7 @@ async def get_chat(
         "tasks": await db.list_tasks(chat_id),
         "model_available": model_available,
         "active_run": _active_run_payload(runs_of(request), chat_id),
+        "pending_questions": await db.get_pending_questions(chat_id),
     }
     if limit is None and before is None:
         messages = await db.get_path_messages(chat_id)
@@ -398,6 +412,11 @@ async def send_message(request: Request, chat_id: str, body: SendMessage):
     except ProviderError as exc:
         raise HTTPException(400, str(exc)) from exc
 
+    # A plain composer message sent while questions are pending (the UI
+    # normally disables the composer instead) supersedes them: the model
+    # treats the message as the user moving on without answering.
+    await db.discard_pending_questions(chat_id, status="superseded")
+
     previous_leaf_id = chat.get("active_leaf_version_id") or ""
     user_message = await db.add_message(
         chat_id, "user", body.content.strip(), attachments=attachments
@@ -496,6 +515,10 @@ async def regenerate(request: Request, chat_id: str, body: RegenerateBody | None
         db, chat, body.model if body else None, body.provider if body else None
     )
 
+    # Regenerating the reply that asked questions discards them: the new
+    # sibling reply replaces the turn those questions belonged to.
+    await db.discard_pending_questions(chat_id, status="discarded")
+
     # Regeneration is leaf-only by design: it appends a sibling reply at the
     # tip of the active branch. Retrying an older reply would rewind the
     # visible path, which the edit flow already covers via the prompt.
@@ -562,6 +585,9 @@ async def edit_resend(
     _provider, selected_model, resolved = await _resolve_generation(
         db, chat, body.model, body.provider
     )
+    # Rewinding past the reply that asked questions discards them; the old
+    # branch keeps them (marked discarded) if the user switches back.
+    await db.discard_pending_questions(chat_id, status="discarded")
     user_node, assistant_node = await db.create_edit_resend(
         chat_id,
         node_id,
@@ -600,6 +626,116 @@ async def edit_resend(
     )
 
 
+@router.post("/chats/{chat_id}/questions/{set_id}/answer")
+async def answer_questions(
+    request: Request, chat_id: str, set_id: str, body: AnswerQuestionsBody
+):
+    """Answer a pending clarifying-question set and start the next turn.
+
+    The answers become a normal user message (readable Q/A text) carrying
+    structured ``answers`` metadata, and a fresh assistant reply streams
+    back over SSE exactly like a composer send.
+    """
+    db = db_of(request)
+    chat = await db.get_chat(chat_id)
+    if chat is None:
+        raise HTTPException(404, "Chat not found")
+    if runs_of(request).active_for_chat(chat_id) is not None:
+        raise HTTPException(409, "This conversation is already generating a response.")
+    pending = await db.get_pending_questions(chat_id)
+    if pending is None or pending["id"] != set_id:
+        raise HTTPException(409, "These questions are no longer pending.")
+    normalized, error = validate_answers(
+        pending["questions"], [answer.model_dump() for answer in body.answers]
+    )
+    if error or normalized is None:
+        raise HTTPException(400, error or "Invalid answers.")
+
+    # The composer selection wins, like a normal send, and is persisted
+    # back to the chat.
+    model_hint = (body.model or "").strip() or chat.get("model")
+    provider_hint = body.provider or chat.get("provider")
+    selected_provider, selected_model = await resolve_selection(
+        db,
+        provider_hint,
+        model_hint,
+        prefer_model=bool((body.model or "").strip()) and not body.provider,
+    )
+    if selected_model != chat.get("model") or selected_provider != chat.get("provider"):
+        await db.update_chat(chat_id, model=selected_model, provider=selected_provider)
+    try:
+        resolved = await resolve_provider(db, selected_provider, selected_model)
+    except ProviderError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    content = format_answers_text(pending["questions"], normalized)
+    previous_leaf_id = chat.get("active_leaf_version_id") or ""
+    # Mark answered before creating the turn so a concurrent send cannot
+    # also answer (or supersede) the same set; reverted on the race below.
+    await db.set_questions_status(pending["node_id"], "answered", answers=normalized)
+    user_message = await db.add_message(
+        chat_id, "user", content, answers=normalized
+    )
+    nexus = await db.add_message(
+        chat_id,
+        "assistant",
+        "",
+        reply_to_version_id=user_message.get("active_version_id", ""),
+        status="streaming",
+        model=resolved.model_id,
+        provider=resolved.provider.id,
+        model_label=resolved.name,
+    )
+    user_entry = await db.get_node_message(user_message.get("active_version_id", ""))
+    first_event = {
+        "type": "user_message",
+        "message": _public_message(user_entry) if user_entry else user_message,
+        "chat": chat,
+        "provider": resolved.provider.id,
+        "provider_label": resolved.provider.label,
+        "account": resolved.account_label,
+        "account_id": resolved.account_id,
+        "model": resolved.name,
+        "model_id": resolved.model_id,
+    }
+    try:
+        run = await _begin_run(
+            request,
+            chat_id,
+            nexus["id"],
+            model_id=selected_model,
+            first_event=first_event,
+            node_id=nexus.get("active_version_id", ""),
+        )
+    except HTTPException:
+        await db.delete_message(nexus["id"])
+        await db.delete_message(user_message["id"])
+        await db.set_active_leaf(chat_id, previous_leaf_id)
+        await db.set_questions_status(pending["node_id"], "pending")
+        raise
+    after = int((run.first_event or {}).get("seq") or 0)
+    return _sse_response(
+        request,
+        run,
+        after=after,
+        prefix=[run.first_event] if run.first_event is not None else [first_event],
+    )
+
+
+@router.post("/chats/{chat_id}/questions/{set_id}/discard")
+async def discard_questions(request: Request, chat_id: str, set_id: str):
+    """Dismiss a pending question set without starting a turn."""
+    db = db_of(request)
+    chat = await db.get_chat(chat_id)
+    if chat is None:
+        raise HTTPException(404, "Chat not found")
+    pending = await db.get_pending_questions(chat_id)
+    if pending is None or pending["id"] != set_id:
+        raise HTTPException(409, "These questions are no longer pending.")
+    updated = await db.set_questions_status(pending["node_id"], "discarded")
+    return {"ok": True, "questions": updated, "pending_questions": None}
+
+
 @router.post("/chats/{chat_id}/switch-branch")
 async def switch_branch(request: Request, chat_id: str, body: SwitchBranchBody):
     """Jump the visible branch to a sibling subtree and return the new path page."""
@@ -620,6 +756,9 @@ async def switch_branch(request: Request, chat_id: str, body: SwitchBranchBody):
         "messages": [_public_message(message) for message in messages],
         "next_before": token,
         "leaf_node_id": new_leaf,
+        # Branch memory: questions pending on the branch switched to (or
+        # away from) follow the visible path, like everything else.
+        "pending_questions": await db.get_pending_questions(chat_id),
     }
 
 

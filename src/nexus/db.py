@@ -52,6 +52,8 @@ CREATE TABLE IF NOT EXISTS messages (
     reasoning_steps TEXT NOT NULL DEFAULT '',
     tool_events TEXT NOT NULL DEFAULT '[]',
     attachments TEXT NOT NULL DEFAULT '[]',
+    questions TEXT NOT NULL DEFAULT '',
+    answers TEXT NOT NULL DEFAULT '',
     duration_ms INTEGER NOT NULL DEFAULT 0,
     model TEXT NOT NULL DEFAULT '',
     provider TEXT NOT NULL DEFAULT '',
@@ -73,6 +75,8 @@ CREATE TABLE IF NOT EXISTS message_versions (
     reasoning_steps TEXT NOT NULL DEFAULT '',
     tool_events TEXT NOT NULL DEFAULT '[]',
     attachments TEXT NOT NULL DEFAULT '[]',
+    questions TEXT NOT NULL DEFAULT '',
+    answers TEXT NOT NULL DEFAULT '',
     duration_ms INTEGER NOT NULL DEFAULT 0,
     model TEXT NOT NULL DEFAULT '',
     provider TEXT NOT NULL DEFAULT '',
@@ -292,6 +296,11 @@ class Database:
                 "model_label": "TEXT NOT NULL DEFAULT ''",
                 "finish_reason": "TEXT NOT NULL DEFAULT ''",
                 "truncated": "INTEGER NOT NULL DEFAULT 0",
+                # Clarifying-question set asked by an assistant reply, and the
+                # structured answers carried by the user reply that answered
+                # it. Both are JSON, encrypted like the other sensitive fields.
+                "questions": "TEXT NOT NULL DEFAULT ''",
+                "answers": "TEXT NOT NULL DEFAULT ''",
             },
         )
         await self._ensure_columns(
@@ -299,6 +308,8 @@ class Database:
             "message_versions",
             {
                 "reasoning_steps": "TEXT NOT NULL DEFAULT ''",
+                "questions": "TEXT NOT NULL DEFAULT ''",
+                "answers": "TEXT NOT NULL DEFAULT ''",
                 "model": "TEXT NOT NULL DEFAULT ''",
                 "provider": "TEXT NOT NULL DEFAULT ''",
                 "model_label": "TEXT NOT NULL DEFAULT ''",
@@ -746,13 +757,23 @@ class Database:
         """
         targets = {
             "chats": ("title", "goal"),
-            "messages": ("content", "reasoning", "reasoning_steps", "tool_events", "attachments"),
+            "messages": (
+                "content",
+                "reasoning",
+                "reasoning_steps",
+                "tool_events",
+                "attachments",
+                "questions",
+                "answers",
+            ),
             "message_versions": (
                 "content",
                 "reasoning",
                 "reasoning_steps",
                 "tool_events",
                 "attachments",
+                "questions",
+                "answers",
             ),
             "tasks": ("title", "detail"),
             "uploads": ("filename", "text_excerpt"),
@@ -910,6 +931,8 @@ class Database:
                 row["reasoning_steps"] = _loads(self._decrypt(row.get("reasoning_steps")), [])
             row["tool_events"] = _loads(self._decrypt(row.get("tool_events")), [])
             row["attachments"] = _loads(self._decrypt(row.get("attachments")), [])
+            row["questions"] = _loads(self._decrypt(row.get("questions")), None)
+            row["answers"] = _loads(self._decrypt(row.get("answers")), None)
             row["truncated"] = bool(row.get("truncated") or 0)
             row.setdefault("versions", [])
             row.setdefault("active_version_id", "")
@@ -923,6 +946,8 @@ class Database:
                 row["reasoning_steps"] = _loads(self._decrypt(row.get("reasoning_steps")), [])
             row["tool_events"] = _loads(self._decrypt(row.get("tool_events")), [])
             row["attachments"] = _loads(self._decrypt(row.get("attachments")), [])
+            row["questions"] = _loads(self._decrypt(row.get("questions")), None)
+            row["answers"] = _loads(self._decrypt(row.get("answers")), None)
             row["truncated"] = bool(row.get("truncated") or 0)
         return row
 
@@ -1008,6 +1033,8 @@ class Database:
         provider: str = "",
         model_label: str = "",
         parent_version_id: str | None = None,
+        questions: dict | None = None,
+        answers: list | None = None,
     ) -> dict:
         # Tree parent: explicit > the user version this replies to > the
         # chat's current leaf > root. New nodes become the leaf (callers add
@@ -1035,13 +1062,16 @@ class Database:
         stamp = now()
         if source not in {"original", "edit", "regenerate", "draft"}:
             source = "original"
-        if status not in {"complete", "streaming", "error", "interrupted"}:
+        if status not in {"complete", "streaming", "error", "interrupted", "awaiting_user"}:
             status = "complete"
+        encrypted_questions = self._encrypt(_json(questions) if questions else "")
+        encrypted_answers = self._encrypt(_json(answers) if answers else "")
         await self.conn.execute(
             """INSERT INTO messages
                (id,chat_id,role,content,reasoning,reasoning_steps,tool_events,attachments,
-                duration_ms,model,provider,model_label,seq,created_at,active_version_id)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                questions,answers,duration_ms,model,provider,model_label,seq,created_at,
+                active_version_id)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 message_id,
                 chat_id,
@@ -1051,6 +1081,8 @@ class Database:
                 self._encrypt(_json(reasoning_steps or [])),
                 self._encrypt(_json(tool_events or [])),
                 self._encrypt(_json(attachments or [])),
+                encrypted_questions,
+                encrypted_answers,
                 0,
                 model,
                 provider,
@@ -1063,9 +1095,9 @@ class Database:
         await self.conn.execute(
             """INSERT INTO message_versions
                (id,message_id,version,content,reasoning,reasoning_steps,tool_events,attachments,
-                duration_ms,model,provider,model_label,status,source,reply_to_version_id,
-                parent_version_id,depth,created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                questions,answers,duration_ms,model,provider,model_label,status,source,
+                reply_to_version_id,parent_version_id,depth,created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 version_id,
                 message_id,
@@ -1075,6 +1107,8 @@ class Database:
                 self._encrypt(_json(reasoning_steps or [])),
                 self._encrypt(_json(tool_events or [])),
                 self._encrypt(_json(attachments or [])),
+                encrypted_questions,
+                encrypted_answers,
                 0,
                 model,
                 provider,
@@ -1108,13 +1142,14 @@ class Database:
         status: str = "complete",
         version_id: str | None = None,
         reasoning_steps: list[dict] | None = None,
+        questions: dict | None = None,
     ) -> None:
         """Write the finished turn into the message's active version.
 
-        ``reasoning_steps=None`` leaves the stored steps untouched; pass a
-        list (even empty) to replace them.
+        ``reasoning_steps=None`` and ``questions=None`` leave the stored
+        values untouched; pass a value to replace them.
         """
-        if status not in {"complete", "streaming", "error", "interrupted"}:
+        if status not in {"complete", "streaming", "error", "interrupted", "awaiting_user"}:
             status = "complete"
         if version_id is None:
             row = await self._fetchone(
@@ -1145,6 +1180,9 @@ class Database:
         if reasoning_steps is not None:
             extra.append("reasoning_steps = ?")
             extra_values.append(self._encrypt(_json(reasoning_steps)))
+        if questions is not None:
+            extra.append("questions = ?")
+            extra_values.append(self._encrypt(_json(questions)))
         extra_sql = (", " + ", ".join(extra)) if extra else ""
 
         if version_id:
@@ -1239,7 +1277,7 @@ class Database:
         self, message_id: str, status: str, version_id: str | None = None
     ) -> None:
         """Update only the active version's status."""
-        if status not in {"complete", "streaming", "error", "interrupted"}:
+        if status not in {"complete", "streaming", "error", "interrupted", "awaiting_user"}:
             return
         if version_id is None:
             row = await self._fetchone(
@@ -1255,12 +1293,85 @@ class Database:
 
     async def set_node_status(self, version_id: str, status: str) -> None:
         """Update one tree node's status (used when a run fails to start)."""
-        if status not in {"complete", "streaming", "error", "interrupted"}:
+        if status not in {"complete", "streaming", "error", "interrupted", "awaiting_user"}:
             return
         await self.conn.execute(
             "UPDATE message_versions SET status = ? WHERE id = ?", (status, version_id)
         )
         await self.conn.commit()
+
+    # ------------------------------------------------------- clarifying questions
+    async def set_questions(self, version_id: str, questions: dict) -> None:
+        """Store a pending question set on one version node (and its slot mirror)."""
+        encrypted = self._encrypt(_json(questions))
+        await self.conn.execute(
+            "UPDATE message_versions SET questions = ? WHERE id = ?", (encrypted, version_id)
+        )
+        await self.conn.execute(
+            "UPDATE messages SET questions = ? WHERE id = ? AND active_version_id = ?",
+            (encrypted, version_id, version_id),
+        )
+        await self.conn.commit()
+
+    async def set_questions_status(
+        self, version_id: str, status: str, answers: list | None = None
+    ) -> dict | None:
+        """Move a stored question set to answered/discarded/superseded/pending.
+
+        Returns the updated set, or ``None`` when the node has no questions.
+        Mirroring only happens when the node is still its slot's active
+        version, so updating a superseded branch never clobbers the mirror
+        of the branch now in view.
+        """
+        if status not in {"pending", "answered", "discarded", "superseded"}:
+            return None
+        node = await self.get_message_version(version_id)
+        if node is None:
+            return None
+        current = node.get("questions")
+        if not isinstance(current, dict) or not current.get("questions"):
+            return None
+        updated = {**current, "status": status}
+        if status == "answered" and answers is not None:
+            updated["answers"] = answers
+        elif status == "pending":
+            updated.pop("answers", None)
+        encrypted = self._encrypt(_json(updated))
+        await self.conn.execute(
+            "UPDATE message_versions SET questions = ? WHERE id = ?", (encrypted, version_id)
+        )
+        await self.conn.execute(
+            "UPDATE messages SET questions = ? WHERE id = ? AND active_version_id = ?",
+            (encrypted, node.get("message_id") or "", version_id),
+        )
+        await self.conn.commit()
+        return updated
+
+    async def get_pending_questions(self, chat_id: str) -> dict | None:
+        """The active branch's pending question set, if any (newest wins)."""
+        for node in reversed(await self.path_nodes(chat_id)):
+            if node.get("role") != "assistant":
+                continue
+            questions = node.get("questions")
+            if isinstance(questions, dict) and questions.get("status") == "pending":
+                return {
+                    "id": questions.get("id") or "",
+                    "set_id": questions.get("id") or "",
+                    "message_id": node.get("message_id") or "",
+                    "node_id": node.get("id") or "",
+                    "status": "pending",
+                    "questions": questions.get("questions") or [],
+                }
+        return None
+
+    async def discard_pending_questions(self, chat_id: str, status: str = "discarded") -> bool:
+        """End the active branch's pending set without answers (no-op if none)."""
+        pending = await self.get_pending_questions(chat_id)
+        if pending is None:
+            return False
+        return (
+            await self.set_questions_status(pending["node_id"], status) is not None
+        )
 
     async def set_message_content(self, message_id: str, content: str) -> None:
         row = await self._fetchone(
@@ -1298,6 +1409,8 @@ class Database:
         reply_to_version_id: str = "",
         parent_version_id: str = "",
         depth: int = 0,
+        questions: dict | None = None,
+        answers: list | None = None,
     ) -> str:
         """Insert the next version row for a slot and return its id (no commit)."""
         version_id = new_id("v")
@@ -1309,12 +1422,12 @@ class Database:
         await self.conn.execute(
             """INSERT INTO message_versions
                (id,message_id,version,content,reasoning,reasoning_steps,tool_events,attachments,
-                duration_ms,model,provider,model_label,finish_reason,truncated,
+                questions,answers,duration_ms,model,provider,model_label,finish_reason,truncated,
                 status,source,reply_to_version_id,parent_version_id,depth,created_at)
                SELECT ?, ?,
                       COALESCE((SELECT MAX(version) FROM message_versions
                                 WHERE message_id = ?), 0) + 1,
-                      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?""",
+                      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?""",
             (
                 version_id,
                 message_id,
@@ -1324,6 +1437,8 @@ class Database:
                 self._encrypt(_json(reasoning_steps or [])),
                 self._encrypt(_json(tool_events or [])),
                 self._encrypt(_json(attachments or [])),
+                self._encrypt(_json(questions) if questions else ""),
+                self._encrypt(_json(answers) if answers else ""),
                 duration_ms,
                 model,
                 provider,
@@ -1356,14 +1471,16 @@ class Database:
         model_label: str = "",
         finish_reason: str = "",
         truncated: bool = False,
+        questions: dict | None = None,
+        answers: list | None = None,
     ) -> None:
         """Point a slot's legacy mirror columns at one of its versions (no commit)."""
         await self.conn.execute(
             """UPDATE messages SET content = ?, reasoning = ?, reasoning_steps = ?,
                    tool_events = ?,
-                   attachments = ?, duration_ms = ?, model = ?, provider = ?,
-                   model_label = ?, finish_reason = ?, truncated = ?,
-                   active_version_id = ?
+                   attachments = ?, questions = ?, answers = ?, duration_ms = ?,
+                   model = ?, provider = ?, model_label = ?, finish_reason = ?,
+                   truncated = ?, active_version_id = ?
                WHERE id = ?""",
             (
                 self._encrypt(content),
@@ -1371,6 +1488,8 @@ class Database:
                 self._encrypt(_json(reasoning_steps or [])),
                 self._encrypt(_json(tool_events or [])),
                 self._encrypt(_json(attachments or [])),
+                self._encrypt(_json(questions) if questions else ""),
+                self._encrypt(_json(answers) if answers else ""),
                 duration_ms,
                 model,
                 provider,
@@ -1400,6 +1519,8 @@ class Database:
         model_label: str | None = None,
         finish_reason: str | None = None,
         truncated: bool | None = None,
+        questions: dict | None = None,
+        answers: list | None = None,
     ) -> dict | None:
         """Append a new version to a message and optionally make it active.
 
@@ -1419,9 +1540,11 @@ class Database:
             reasoning_steps = message.get("reasoning_steps") or []
         if tool_events is None:
             tool_events = message.get("tool_events") or []
+        questions = message.get("questions") if questions is None else questions
+        answers = message.get("answers") if answers is None else answers
         if source not in {"original", "edit", "regenerate", "draft"}:
             source = "edit"
-        if status not in {"complete", "streaming", "error", "interrupted"}:
+        if status not in {"complete", "streaming", "error", "interrupted", "awaiting_user"}:
             status = "complete"
         # An edit keeps the provenance of the message it edits; a regenerate
         # can pass the model that actually produced the new version.
@@ -1464,6 +1587,8 @@ class Database:
             reply_to_version_id=reply_to_version_id,
             parent_version_id=parent_version_id,
             depth=depth,
+            questions=questions,
+            answers=answers,
         )
         if activate:
             await self._mirror_slot(
@@ -1480,6 +1605,8 @@ class Database:
                 model_label=model_label,
                 finish_reason=finish_reason,
                 truncated=truncated_flag,
+                questions=questions,
+                answers=answers,
             )
         await self.conn.commit()
         if activate:
@@ -1495,9 +1622,9 @@ class Database:
         await self.conn.execute(
             """UPDATE messages SET content = ?, reasoning = ?, reasoning_steps = ?,
                    tool_events = ?,
-                   attachments = ?, duration_ms = ?, model = ?, provider = ?,
-                   model_label = ?, finish_reason = ?, truncated = ?,
-                   active_version_id = ?
+                   attachments = ?, questions = ?, answers = ?, duration_ms = ?,
+                   model = ?, provider = ?, model_label = ?, finish_reason = ?,
+                   truncated = ?, active_version_id = ?
                WHERE id = ?""",
             (
                 self._encrypt(version.get("content") or ""),
@@ -1505,6 +1632,8 @@ class Database:
                 self._encrypt(_json(version.get("reasoning_steps") or [])),
                 self._encrypt(_json(version.get("tool_events") or [])),
                 self._encrypt(_json(version.get("attachments") or [])),
+                self._encrypt(_json(version.get("questions")) if version.get("questions") else ""),
+                self._encrypt(_json(version.get("answers")) if version.get("answers") else ""),
                 version.get("duration_ms") or 0,
                 version.get("model") or "",
                 version.get("provider") or "",
@@ -1572,6 +1701,8 @@ class Database:
 
     @staticmethod
     def _sibling_preview(node: dict) -> str:
+        if isinstance(node.get("questions"), dict) and node["questions"].get("questions"):
+            return "Asked clarifying questions"
         for text in (node.get("content") or "", node.get("reasoning") or ""):
             collapsed = " ".join(str(text).split())
             if collapsed:
@@ -1631,6 +1762,8 @@ class Database:
                     "reasoning": node.get("reasoning") or "",
                     "tool_events": node.get("tool_events") or [],
                     "attachments": node.get("attachments") or [],
+                    "questions": node.get("questions"),
+                    "answers": node.get("answers"),
                     "duration_ms": node.get("duration_ms") or 0,
                     "model": node.get("model") or "",
                     "provider": node.get("provider") or "",
