@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
@@ -9,6 +9,7 @@ import { fileTargetFromHref, type FileTarget } from '../api';
 import { copyText } from '../clipboard';
 import { openExternal } from '../server';
 import { normalizeMathDelimiters } from '../mathDelimiters';
+import { recordRender } from '../perf';
 
 function hastText(node: any): string {
   if (!node) return '';
@@ -87,7 +88,8 @@ function isCitationLink(href: string | undefined, children: ReactNode): boolean 
   return false;
 }
 
-export default function Markdown({ content, onOpenFile }: MarkdownProps) {
+function Markdown({ content, onOpenFile }: MarkdownProps) {
+  recordRender('Markdown');
   const source = normalizeMathDelimiters(content);
   return (
     <div className="markdown">
@@ -215,6 +217,13 @@ export default function Markdown({ content, onOpenFile }: MarkdownProps) {
     </div>
   );
 }
+
+// Memoised: parsing (react-markdown + highlight + KaTeX) is the expensive
+// part of rendering a message, and the same content string arrives on every
+// parent re-render (e.g. per composer keystroke). Bail out when content and
+// the file-open handler are unchanged; streaming still re-renders because
+// its content changes per token.
+export default memo(Markdown);
 
 export function InlineMarkdown({ children }: { children: ReactNode }) {
   return <div className="markdown inline">{children}</div>;

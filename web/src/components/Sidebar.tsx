@@ -1,4 +1,4 @@
-import { forwardRef, type ForwardedRef, useMemo, useRef, useState } from 'react';
+import { forwardRef, memo, type ForwardedRef, useMemo, useRef, useState } from 'react';
 import { MessageSquare, Plus, RefreshCw, Search, Settings, Trash2, X } from 'lucide-react';
 import type { Chat, SettingsSnapshot } from '../types';
 import { relativeTime } from '../api';
@@ -15,7 +15,7 @@ function initials(name: string): string {
   );
 }
 
-export default forwardRef<
+const Sidebar = forwardRef<
   HTMLDivElement,
   {
     chats: Chat[];
@@ -197,3 +197,7 @@ export default forwardRef<
     </aside>
   );
 });
+
+// Memoised for the same reason as ChatView: App re-renders per composer
+// keystroke, and with stable callbacks the chat list bails out of those.
+export default memo(Sidebar);

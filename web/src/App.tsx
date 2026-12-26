@@ -57,6 +57,7 @@ import { Brandmark } from './components/Brandmark';
 import { NexusLogo, SidebarToggleIcon } from './components/NexusIcons';
 import useChatHistory, { fetchChatPage } from './useChatHistory';
 import { useDrag } from './useGesture';
+import { PerfWrap, installNexusPerf, perfEnabled } from './perf';
 
 type Boot = 'loading' | 'login' | 'ready' | 'error';
 
@@ -279,6 +280,12 @@ export default function App() {
   const reconnectInFlightRef = useRef(false);
   const chatLoadRef = useRef(0);
   const branchSwitcherCloseFnsRef = useRef(new Set<() => void>());
+
+  // Perf harness (TODO item 6): collectors stay off unless ?perf=1 /
+  // localStorage nexus.perf=1; see web/src/perf.ts.
+  useEffect(() => {
+    if (perfEnabled()) installNexusPerf();
+  }, []);
 
   const registerBranchSwitcherClose = useCallback((closeFn: () => void) => {
     const closeFns = branchSwitcherCloseFnsRef.current;
@@ -1921,6 +1928,73 @@ export default function App() {
     }, 40);
   };
 
+  // Stable delegates for the memoised ChatView/Sidebar subtrees. The draft
+  // lives in App state, so every keystroke re-renders App; the closures
+  // above are recreated each render and would defeat MessageView's memo
+  // (measured: every mounted message re-rendered and re-parsed its Markdown
+  // on every keystroke — see TODO item 6). These wrappers keep one identity
+  // per mount and always call the latest closure, the same ref-mirror
+  // pattern as loadChatRef/beginStreamRef above.
+  const latestActionsRef = useRef({
+    regenerate,
+    editResend,
+    continueMessage,
+    answerQuestions,
+    discardQuestions,
+    handleSwitchBranch,
+    deleteChat,
+  });
+  latestActionsRef.current = {
+    regenerate,
+    editResend,
+    continueMessage,
+    answerQuestions,
+    discardQuestions,
+    handleSwitchBranch,
+    deleteChat,
+  };
+  const stableRegenerate = useCallback(() => latestActionsRef.current.regenerate(), []);
+  const stableEditResend = useCallback(
+    (message: Message, content: string, attachments: Attachment[]) =>
+      latestActionsRef.current.editResend(message, content, attachments),
+    []
+  );
+  const stableContinueMessage = useCallback(
+    (messageId: string) => latestActionsRef.current.continueMessage(messageId),
+    []
+  );
+  const stableAnswerQuestions = useCallback(
+    (answers: QuestionAnswer[]) => latestActionsRef.current.answerQuestions(answers),
+    []
+  );
+  const stableDiscardQuestions = useCallback(
+    () => latestActionsRef.current.discardQuestions(),
+    []
+  );
+  const stableSwitchBranch = useCallback(
+    (direction: 'next' | 'prev', nodeId: string) => {
+      void latestActionsRef.current.handleSwitchBranch(direction, nodeId);
+    },
+    []
+  );
+  const stableDeleteChat = useCallback(
+    (id: string) => {
+      void latestActionsRef.current.deleteChat(id);
+    },
+    []
+  );
+  const stableLoadChat = useCallback(
+    (id: string) => {
+      void loadChat(id);
+    },
+    [loadChat]
+  );
+  const stableRefreshChats = useCallback(() => {
+    void refreshChats();
+  }, [refreshChats]);
+  const stableOpenSettings = useCallback(() => setSettingsOpen(true), []);
+  const stableCloseSidebar = useCallback(() => setSidebarOpen(false), []);
+
   if (IS_NATIVE && connected === false) {
     return <Connect initialUrl={getServerUrl() || ''} onConnect={handleConnect} />;
   }
@@ -1961,18 +2035,20 @@ export default function App() {
       }`}
       ref={appRef}
     >
-      <Sidebar
-        ref={sidebarRef}
-        chats={chats}
-        activeId={activeChat?.id ?? null}
-        settings={settings}
-        onSelect={(id) => void loadChat(id)}
-        onNew={resetToNew}
-        onDelete={(id) => void deleteChat(id)}
-        onRefresh={() => void refreshChats()}
-        onSettings={() => setSettingsOpen(true)}
-        onCollapse={() => setSidebarOpen(false)}
-      />
+      <PerfWrap id="Sidebar">
+        <Sidebar
+          ref={sidebarRef}
+          chats={chats}
+          activeId={activeChat?.id ?? null}
+          settings={settings}
+          onSelect={stableLoadChat}
+          onNew={resetToNew}
+          onDelete={stableDeleteChat}
+          onRefresh={stableRefreshChats}
+          onSettings={stableOpenSettings}
+          onCollapse={stableCloseSidebar}
+        />
+      </PerfWrap>
       <div className="sidebar-backdrop" onClick={() => setSidebarOpen(false)} />
 
       <main className="main">
@@ -2075,26 +2151,28 @@ export default function App() {
 
         {hasMessages ? (
           <>
-            <ChatView
-              key={activeChat?.id}
-              messages={messages}
-              streaming={streaming}
-              reconnecting={reconnecting}
-              streamingMessageId={streamingIdRef.current}
-              historyBefore={historyBefore}
-              historyStatus={historyStatus}
-              onLoadOlder={loadOlder}
-              onRegenerate={regenerate}
-              onEditResend={editResend}
-              onOpenFile={setPreview}
-              onSwitchBranch={handleSwitchBranch}
-              onContinue={continueMessage}
-              pendingQuestions={pendingQuestions}
-              questionSubmitting={questionSubmitting}
-              onAnswerQuestions={answerQuestions}
-              onDiscardQuestions={discardQuestions}
-              onCloseBranchSwitchers={registerBranchSwitcherClose}
-            />
+            <PerfWrap id="ChatView">
+              <ChatView
+                key={activeChat?.id}
+                messages={messages}
+                streaming={streaming}
+                reconnecting={reconnecting}
+                streamingMessageId={streamingIdRef.current}
+                historyBefore={historyBefore}
+                historyStatus={historyStatus}
+                onLoadOlder={loadOlder}
+                onRegenerate={stableRegenerate}
+                onEditResend={stableEditResend}
+                onOpenFile={setPreview}
+                onSwitchBranch={stableSwitchBranch}
+                onContinue={stableContinueMessage}
+                pendingQuestions={pendingQuestions}
+                questionSubmitting={questionSubmitting}
+                onAnswerQuestions={stableAnswerQuestions}
+                onDiscardQuestions={stableDiscardQuestions}
+                onCloseBranchSwitchers={registerBranchSwitcherClose}
+              />
+            </PerfWrap>
             <div className="composer-dock">
               {staleModelNotice && (
                 <div className="composer-warning" role="status">
@@ -2102,6 +2180,40 @@ export default function App() {
                   <span>{staleModelNotice}</span>
                 </div>
               )}
+              <PerfWrap id="Composer">
+                <Composer
+                  value={draft}
+                  onChange={setDraft}
+                  attachments={draftAttachments}
+                  uploading={uploading}
+                  streaming={streaming}
+                  providerReady={providerReady}
+                  models={availableModels}
+                  selectedModel={selectedModel}
+                  onModelChange={(key) => {
+                    const m = availableModels.find((m) => m.id === key);
+                    setSelectedModel(m ?? null);
+                  }}
+                  onSend={() => void send()}
+                  onStop={stopStream}
+                  onUpload={(files) => void upload(files)}
+                  onRemoveAttachment={(id) =>
+                    setDraftAttachments((previous) =>
+                      previous.filter((attachment) => attachment.id !== id)
+                    )
+                  }
+                  onOpenSettings={() => setSettingsOpen(true)}
+                  inputRef={inputRef}
+                  enterSends={ENTER_SENDS}
+                  disabled={Boolean(pendingQuestions)}
+                />
+              </PerfWrap>
+            </div>
+          </>
+        ) : (
+          <div className="landing">
+            <Welcome userName={settings?.user_name || 'there'} onPick={pickSuggestion} />
+            <PerfWrap id="Composer">
               <Composer
                 value={draft}
                 onChange={setDraft}
@@ -2128,37 +2240,7 @@ export default function App() {
                 enterSends={ENTER_SENDS}
                 disabled={Boolean(pendingQuestions)}
               />
-            </div>
-          </>
-        ) : (
-          <div className="landing">
-            <Welcome userName={settings?.user_name || 'there'} onPick={pickSuggestion} />
-            <Composer
-              value={draft}
-              onChange={setDraft}
-              attachments={draftAttachments}
-              uploading={uploading}
-              streaming={streaming}
-              providerReady={providerReady}
-              models={availableModels}
-              selectedModel={selectedModel}
-              onModelChange={(key) => {
-                const m = availableModels.find((m) => m.id === key);
-                setSelectedModel(m ?? null);
-              }}
-              onSend={() => void send()}
-              onStop={stopStream}
-              onUpload={(files) => void upload(files)}
-              onRemoveAttachment={(id) =>
-                setDraftAttachments((previous) =>
-                  previous.filter((attachment) => attachment.id !== id)
-                )
-              }
-              onOpenSettings={() => setSettingsOpen(true)}
-              inputRef={inputRef}
-              enterSends={ENTER_SENDS}
-              disabled={Boolean(pendingQuestions)}
-            />
+            </PerfWrap>
           </div>
         )}
       </main>

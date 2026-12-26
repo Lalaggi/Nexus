@@ -19,11 +19,27 @@ function fenceAt(source: string, i: number): string {
 
 /**
  * `$5 and $10` is prose about money, but remark-math happily reads it as the
- * equation "5 and". A dollar span whose body ends in whitespace is never
- * valid maths, so escape that opening `$` and let the rest stay literal.
+ * equation "5 and". A candidate span is prose, not maths, when it cannot be
+ * a well-formed inline equation:
+ *
+ * - its body ends in whitespace (`$5 and $10`), or
+ * - its would-be closing `$` is itself followed by a digit, i.e. it opens
+ *   another amount (`$15m in bonuses [!1](…) … **$1 salary**`, `$5-$10`), or
+ * - its body crosses a paragraph break or a Markdown link destination
+ *   (`](url)`), neither of which occurs inside an inline equation.
+ *
+ * The opening `$` is then escaped and left as literal text.
  */
-function isCurrencySpan(body: string): boolean {
-  return body.length > 0 && body.trimEnd() !== body;
+function isCurrencySpan(source: string, start: number, end: number): boolean {
+  const body = source.slice(start + 1, end);
+  const after = source[end + 1];
+  return (
+    body.length > 0 &&
+    (body.trimEnd() !== body ||
+      (after !== undefined && after >= '0' && after <= '9') ||
+      /\n[^\S\n]*\n/.test(body) ||
+      body.includes(']('))
+  );
 }
 
 export function normalizeMathDelimiters(source: string): string {
@@ -80,7 +96,7 @@ export function normalizeMathDelimiters(source: string): string {
       const end = source.indexOf('$', i + 1);
       if (end !== -1) {
         const body = source.slice(i + 1, end);
-        if (isCurrencySpan(body)) {
+        if (isCurrencySpan(source, i, end)) {
           out += '\\$';
           i += 1;
           continue;
@@ -92,6 +108,12 @@ export function normalizeMathDelimiters(source: string): string {
           i = end + 1;
           continue;
         }
+      } else if (source[i + 1] !== undefined && source[i + 1] >= '0' && source[i + 1] <= '9') {
+        // No closing `$` in the source, but one converted from `\(…\)` below
+        // could pair with this amount once normalised, so escape it anyway.
+        out += '\\$';
+        i += 1;
+        continue;
       }
     }
 

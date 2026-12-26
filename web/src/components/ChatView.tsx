@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { ArrowDown } from 'lucide-react';
 import type { Message, PendingQuestions, QuestionAnswer } from '../types';
@@ -25,7 +25,7 @@ import MessageView from './MessageView';
 const LOAD_OLDER_DISTANCE = 320;
 const BOTTOM_THRESHOLD = 4;
 
-export default function ChatView({
+function ChatView({
   messages,
   streaming,
   reconnecting,
@@ -251,3 +251,10 @@ export default function ChatView({
     </div>
   );
 }
+
+// Memoised: the draft lives in App, so App re-renders per keystroke. With
+// stable callbacks from App (see latestActionsRef in App.tsx) and stable
+// message objects, the whole thread bails out of those renders instead of
+// re-rendering every mounted MessageView. Internal state (scroll following,
+// virtualizer) still updates normally — memo only gates parent-driven props.
+export default memo(ChatView);

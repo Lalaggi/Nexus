@@ -37,6 +37,7 @@ import ToolTimeline, { sourceList } from './ToolTimeline';
 import BranchSwitcher from './BranchSwitcher';
 import { Brandmark } from './Brandmark';
 import { openExternal } from '../server';
+import { recordRender } from '../perf';
 
 /** Extract [!N](url) citations from message content, deduplicated by URL, in citation order. */
 function extractCitations(content: string): Array<{ number: number; url: string }> {
@@ -423,6 +424,7 @@ export default memo(function MessageView({
   /** Registers an open branch menu with the system back handler. */
   onCloseBranchSwitchers?: (close: () => void) => () => void;
 }) {
+  recordRender('MessageView');
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'error'>('idle');
   const [editing, setEditing] = useState(false);
   const copyTimer = useRef<number | null>(null);

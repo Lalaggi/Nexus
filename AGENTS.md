@@ -169,7 +169,8 @@ src/nexus/          backend (FastAPI)
 web/src/            frontend (React + TypeScript + Vite)
 web/android/        Capacitor Android app
 sandbox/            sandbox Containerfile
-scripts/            setup-sandbox-user.sh, build-sandbox.sh, test-sandbox.sh
+scripts/            setup-sandbox-user.sh, build-sandbox.sh, test-sandbox.sh,
+                    perf-fixture.py + perf-drive.mjs (Android perf harness, TODO item 6)
 android-sdk/        vendored Android SDK
 tests/              pytest tests
 docs/               detailed reference and operational guides

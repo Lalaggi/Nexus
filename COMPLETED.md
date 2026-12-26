@@ -2,6 +2,17 @@
 
 Canonical record of features and polish items that have been implemented and shipped. Items here were previously tracked in `FUTURE_PLANS.md`, `MOBILE_APP_PLANS.md`, or the git history, and are marked "Done".
 
+## Performance (Android / WebView)
+
+### Android typing lag in long chats (TODO item 6) ✅
+Measured first on a real phone (CPH2663, Android 16, WebView 159) against an isolated local test server (`adb reverse` to 127.0.0.1:8849, throwaway DB — never the homeserver deployment), then fixed only what the numbers indicted.
+- **Harness (dev-gated, inert normally):** `web/src/perf.ts` — enabled only by `?perf=1` / localStorage `nexus.perf=1`; collects longtask/event timings, per-keystroke handler cost, scroll frame times, DOM/heap, and render counts (`window.__nexusPerf`). React `<Profiler>` does not fire in production builds, so render counting is done by in-body counters (`recordRender`) behind the same gate.
+- **Fixture + driver:** `scripts/perf-fixture.py` seeds two deterministic chats (150 short turns; 12 turns with ~6.7k-char Markdown/tool replies) into an isolated data dir and refuses to run without one. `scripts/perf-drive.mjs` drives the harness over raw CDP with Node built-ins only (fetch + WebSocket — no Playwright dependency, so it works on deployments without it): synthetic typing, real `Input.dispatchKeyEvent` keys, typing with a long draft present, and driven scrolling. Prerequisite discovered the hard way: the WebView DevTools socket only appears for **debuggable** builds, so measure with a debug build re-signed with the release key (data-preserving install).
+- **Baseline (few-long fixture):** every keystroke re-rendered the whole chat — 408 keys produced 408 longtasks (29.3s total), mean handler+commit cost 66.5ms (p95 86ms), real keydown-to-paint 92ms. Render counts: ChatView 408, MessageView 2040 (5 mounted × every key — memo defeated by recreated callbacks from `App`, where draft state lives), Markdown 1224 (3 replies re-parsed per key: react-markdown + highlight + KaTeX). Many-short showed the same storm cheaper (10.1ms mean). Exonerated: long-draft typing cost identical to empty-draft (composer auto-grow layout read is not the bottleneck here); scrolling already at 16.6ms median frames with no slow frames.
+- **Fix:** stable delegates for App→ChatView/Sidebar callbacks (`latestActionsRef` mirror in `App.tsx`, same pattern as `loadChatRef`), `memo` on `ChatView`, `Sidebar`, and `Markdown`. Streaming still re-renders correctly (content changes per token).
+- **After (same fixture + device + harness):** few-long driven keys 66.5ms → **3.6ms mean** (p95 86→4.5ms, max 120→12ms), longtasks 408 → **0**, MessageView/Markdown renders per 408 keys 2040/1224 → **0**, real-key latency 92ms → 24ms (the two-frame paint floor, now equal across both fixtures). Many-short driven keys 10.1ms → 4.1ms. Scroll unchanged (16.6ms median, 0–1 slow frames).
+- Files: `web/src/perf.ts`, `web/src/App.tsx`, `web/src/components/ChatView.tsx`, `web/src/components/Sidebar.tsx`, `web/src/components/Markdown.tsx`, `web/src/components/MessageView.tsx` (counter only), `scripts/perf-fixture.py`, `scripts/perf-drive.mjs`.
+
 ## Core features
 
 ### Clarifying questions / `ask_questions` ✅
@@ -57,7 +68,7 @@ The model can pause a turn and ask structured questions in an interactive card i
 Assistant replies and Markdown file previews render LaTeX with KaTeX instead of showing raw `$…$` source.
 - `web/src/components/Markdown.tsx` adds `remark-math` + `rehype-katex` to the ReactMarkdown pipeline; KaTeX errors render inline in `--error` rather than throwing mid-stream.
 - `web/src/mathDelimiters.ts` normalises `\(…\)` → `$…$` and `\[…\]` → `$$…$$` before parsing, skipping fenced code blocks and inline code spans.
-- Currency heuristic: a `$…$` span whose body ends in whitespace (`$5 and $10`) is escaped as literal text instead of parsed as an equation; well-formed spans are copied whole so a closing `$` is never mistaken for an opener.
+- Currency heuristic: a candidate `$…$` span is escaped as literal text instead of parsed as an equation when its body ends in whitespace (`$5 and $10`), its would-be closing `$` is followed by a digit opening another amount (`$15m … **$1 salary**`, `$5-$10`), or its body crosses a paragraph break or a Markdown link destination; well-formed spans are copied whole so a closing `$` is never mistaken for an opener.
 - `web/src/main.tsx` imports `katex/dist/katex.min.css`; `web/src/styles.css` sizes maths to the message typography and lets wide display equations scroll horizontally.
 - Dependencies: `katex`, `remark-math`, `rehype-katex`.
 
