@@ -21,6 +21,33 @@ Run `sudo ./scripts/setup-sandbox-user.sh`. It creates:
 
 The script is idempotent and records every artifact it creates in `/var/lib/nexus-sandbox/manifest`. `--dry-run` prints the plan without changes or root. The host nftables egress guard is **off by default** (a UID-keyed host-wide table conflicts with ufw/iptables-nft and Podman's network helpers); pass `--with-firewall` to install it explicitly. Undo everything recorded with `sudo ./scripts/teardown-sandbox-user.sh --yes` (dry-run by default; data is kept unless `--purge-data` is passed; pre-existing users/files the script did not create are never removed). Upgrades from older script versions with an existing disk image but no manifest require `--adopt-existing` on re-run.
 
+Prerequisites: rootless Podman, and the tools the script checks for — `truncate`, `mkfs.ext4` (e2fsprogs), `mount`/`findmnt` (util-linux), `setfacl` (the `acl` package — often not installed by default), `useradd`/`usermod` (shadow), `visudo` (sudo), and `loginctl` (systemd). On Debian/Ubuntu: `sudo apt-get install -y --no-install-recommends acl e2fsprogs podman`. A pre-existing `sandbox` account is adopted, not replaced (its home moves onto the capped filesystem; set its shell to `/usr/sbin/nologin` yourself if it had a login shell).
+
+Two behaviors worth knowing after setup:
+
+- **The app invokes the wrapper from `/`.** `sudo -u sandbox` runs the wrapper in the caller's working directory and refuses with `cannot chdir` when the target account cannot traverse it — the app lives inside the app user's 0700 home, so this is mandatory for the probes and every tool call. The helper scripts do the same.
+- **The first sandbox run per user-namespace mapping is slow** (minutes): rootless Podman re-chowns the whole image layer for each distinct `--userns=keep-id` mapping (`storage-chown-by-maps`), once per mapping. Runs with the warmed mapping then start in about a second. A first run can outlast the default 90s tool timeout — retry the call once the warm-up finishes. `test-sandbox.sh` uses the app's exact mapping (the dedicated account's uid/gid), so testing never flips the layer back. The re-chown burst also shows as maxed I/O on both the root disk and the loop device in monitors such as btop: the loop image file physically lives on the root filesystem, so it is one underlying burst counted against both.
+
+## Migrating existing data into the capped filesystem
+
+If the app ran in development/partial mode before setup, uploads, outputs, and workspaces live in `data/home/`. The database stores only metadata (no absolute paths), so moving the files is safe. With the app stopped:
+
+```bash
+systemctl --user stop nexus.service
+rsync -a data/home/ /home/nexus/          # then verify: rsync -an --stats data/home/ /home/nexus/
+# Re-apply the sandbox ACLs the setup script would have created fresh dirs with:
+setfacl -m u:sandbox:x /home/nexus
+setfacl -R -m u:sandbox:rX /home/nexus/useruploads
+find /home/nexus/useruploads -type d -exec setfacl -d -m u:sandbox:rX {} +
+for writable in /home/nexus/outputs /home/nexus/.workspaces; do
+  setfacl -R -m u:sandbox:rwX -m u:server:rwX "$writable"
+  find "$writable" -type d -exec setfacl -d -m u:sandbox:rwX -m u:server:rwX {} +
+done
+systemctl --user start nexus.service
+```
+
+`data/home/` is deliberately left in place afterwards: it costs ~5 GB, still works as the app's fallback location if the loop mount ever fails to come up, and can be deleted once you are confident everything moved.
+
 ## Per-call isolation
 
 Each `sandbox` call is an ephemeral container (`--rm`):

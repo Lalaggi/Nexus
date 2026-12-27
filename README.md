@@ -26,10 +26,10 @@ A self-hosted, single-user ChatGPT replacement built around **NVIDIA Nemotron 3.
 - A SearXNG instance (default `http://127.0.0.1:8888`).
 - An NVIDIA NIM or OpenRouter API key.
 
-Install the sandbox host tools on Arch:
+Install the sandbox host tools on Arch (`sudo pacman -S podman nftables acl e2fsprogs shadow util-linux`) or Debian/Ubuntu:
 
 ```bash
-sudo pacman -S podman nftables acl e2fsprogs shadow util-linux
+sudo apt-get install -y --no-install-recommends podman acl e2fsprogs
 ```
 
 ## Quick start

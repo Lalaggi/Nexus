@@ -184,6 +184,66 @@ def _fake_run_ok(*_args, **_kwargs):
     return SimpleNamespace(returncode=0, stdout="podman version 5.0\n")
 
 
+def test_status_runs_podman_from_root_dir(monkeypatch):
+    """Podman must be invoked from / — sudo -u cannot chdir into the app
+    user's 0700 home, so the inherited working directory breaks the
+    dedicated wrapper with "cannot chdir" before podman even starts."""
+    seen: list[dict[str, object]] = []
+
+    def fake_run(args, **kwargs):
+        seen.append({"args": args, "cwd": kwargs.get("cwd")})
+        return SimpleNamespace(returncode=0, stdout="podman version 5.0\n")
+
+    monkeypatch.setattr(sandbox_module, "podman_command", lambda: ["podman"])
+    monkeypatch.setattr(sandbox_module, "sandbox_account", lambda: None)
+    monkeypatch.setattr("subprocess.run", fake_run)
+
+    status = sandbox_module._sandbox_status_uncached()
+
+    assert status["isolation"] == "development"
+    assert len(seen) == 2  # `image exists` probe + `--version`
+    assert {tuple(c["args"][:2]) for c in seen} == {("podman", "image"), ("podman", "--version")}
+    assert all(c["cwd"] == "/" for c in seen)
+
+
+class _FakeProc:
+    def __init__(self) -> None:
+        self.returncode = 0
+
+    async def communicate(self):
+        return b"hello\n", b""
+
+    def kill(self) -> None:
+        pass
+
+    async def wait(self) -> None:
+        return None
+
+
+async def test_run_sandbox_invokes_podman_from_root_dir(ctx, monkeypatch):
+    monkeypatch.setattr(sandbox_module, "podman_command", lambda: ["podman"])
+
+    async def fake_status():
+        return {"available": True, "image": True}
+
+    monkeypatch.setattr(sandbox_module, "sandbox_status", fake_status)
+    ctx.db = _FakeDb()
+    seen: dict[str, object] = {}
+
+    async def fake_exec(*args, **kwargs):
+        seen["args"] = args
+        seen["cwd"] = kwargs.get("cwd")
+        return _FakeProc()
+
+    monkeypatch.setattr(sandbox_module.asyncio, "create_subprocess_exec", fake_exec)
+
+    result = await sandbox_module.run_sandbox(ctx, {"command": "echo hi"})
+
+    assert result.ok is True
+    assert seen["cwd"] == "/"
+    assert seen["args"][0] == "podman"
+
+
 def test_status_dedicated_mode(monkeypatch):
     monkeypatch.setattr(
         sandbox_module,
