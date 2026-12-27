@@ -52,6 +52,34 @@ class Config(BaseSettings):
     sandbox_network_driver: str = ""
     sandbox_block_private_ips: bool = True
 
+    # Headless browser (`browser_*` tools, see BROWSER_PLAN.md). The browser
+    # itself runs in its own long-lived Podman container (browser/Containerfile);
+    # this process only holds the Playwright client and talks CDP over a
+    # loopback-published port. Off by default: registering the tools and
+    # starting the container are both opt-in.
+    browser_enabled: bool = False
+    browser_image: str = "localhost/nexus-browser:latest"
+    browser_cdp_port: int = 9223
+    browser_memory: str = "2g"
+    browser_cpus: str = "1.0"
+    browser_max_sessions: int = 2
+    browser_idle_ttl_s: int = 1200
+    browser_nav_timeout_s: int = 30
+    browser_snapshot_max_chars: int = 12_000
+    browser_block_private_egress: bool = True
+    # Pass --no-sandbox to Chromium inside its container. Needed on hosts
+    # whose kernel/AppArmor policy forbids nested unprivileged user
+    # namespaces (Chromium then dies in its zygote). The container remains
+    # the isolation boundary (dropped caps, read-only root, no mounts,
+    # dedicated user), but Chromium's own sandbox is defence-in-depth —
+    # leave off unless the browser fails to start.
+    browser_no_sandbox: bool = False
+    # Test-only escape hatch: allow private/loopback targets ONLY for the
+    # exact fixture origins in browser_test_origins, and only under pytest
+    # (PYTEST_CURRENT_TEST set). Both must be set; production is unaffected.
+    browser_allow_private_for_tests: bool = False
+    browser_test_origins: str = ""
+
     max_tool_steps: int = 50
     # Total characters of tool output kept in one turn's model context. The
     # newest results stay intact; older ones collapse to one-line stubs so a

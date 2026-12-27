@@ -44,6 +44,39 @@ Read a public page and extract its readable text as Markdown.
 - Truncated results report the window (`Showing characters X–Y of Z. Call web_fetch again with start_char=Y to continue.`) and carry `start_char`/`end_char`/`total_chars`/`truncated` in `data`; those offsets are preserved in compacted conversation history so later turns can resume mid-page.
 - If `section`/`query` does not match, the error returns the page's heading outline with character offsets so the model can pick a valid target in one more call. A `start_char` at or past the end of the page is an error.
 
+## Headless browser — `browser_open` / `browser_snapshot` / `browser_read_page` / …
+
+Drive a real (headless Chromium) browser for pages `web_fetch` cannot read: JS-rendered SPAs, lazy/infinite-scroll content, and click-to-reveal content. **Opt-in:** tools are registered only when `ASSISTANT_BROWSER_ENABLED=true` and the browser image exists (`./scripts/build-browser.sh`); see `BROWSER_PLAN.md` for the full design.
+
+The browser is its **own long-lived Podman container** (`nexus-browser`, from `browser/Containerfile`) — not the code sandbox. It has no host mounts, runs as the dedicated sandbox account through the same Podman path, and is reached over CDP published on loopback only. Each session is an ephemeral browser context: no persistent profile, no logins, cookies destroyed on close.
+
+**Parameters (per tool)**
+
+| Tool | Key parameters |
+|------|----------------|
+| `browser_open` | `url` (required, public http(s)), `wait_until` (`load`/`domcontentloaded`/`networkidle`) → `session_id` + first snapshot |
+| `browser_snapshot` | `session_id`, `find`/`find_regex` (locate one element cheaply), `target` (ref subtree), `depth` |
+| `browser_read_page` | `session_id`, `max_chars`, `start_char`, `section`, `query` — same paging contract as `web_fetch`, on the rendered DOM |
+| `browser_click` / `browser_fill` / `browser_type` | `session_id`, `ref`, (`text`, `submit` for fill) |
+| `browser_fill_form` | `session_id`, `fields: [{ref, value}]` — batch fill in one call |
+| `browser_select_option` | `session_id`, `ref`, exactly one of `value`/`label` |
+| `browser_press_key` | `session_id`, `key` (e.g. `Enter`, `Control+A`) |
+| `browser_scroll` | `session_id`, `direction`+`amount`/`pages`, or `to_ref` |
+| `browser_wait_for` | `session_id`, exactly one of `text`/`ref`, `timeout_s` ≤ 60 |
+| `browser_navigate` | `session_id`, `action` (`url`/`back`/`forward`/`reload`) |
+| `browser_close` | `session_id` |
+
+Most action tools also accept `include_snapshot` (default false — snapshots are token-expensive).
+
+**Behavior**
+
+- Elements are addressed by snapshot **refs** (`e12`) from the accessibility tree — never selectors or coordinates invented by the model. Refs go stale on navigation/re-snapshot; a stale ref is a hard error telling the model to snapshot again.
+- Snapshots are character-capped (`ASSISTANT_BROWSER_SNAPSHOT_MAX_CHARS`, default 12,000) with pruning first and an explicit truncation footer pointing at `find=`/`target=`/`depth=`.
+- Page text is framed as untrusted data, same posture as `web_fetch`. Bot walls/CAPTCHAs and login walls are reported and left alone — never solved.
+- **Egress guard:** initial URLs are validated like `web_fetch`, and *every* request the page makes (subresources, redirects, JS `fetch`, WebSockets, service-worker fetches) is intercepted and aborted unless its host resolves only to globally routable addresses. Private/loopback/link-local/`.local` targets are unreachable from inside the browser.
+- No `browser_evaluate` (model-supplied JS), tabs/popups (blocked), downloads (blocked), or file uploads in v1. Sessions expire after `ASSISTANT_BROWSER_IDLE_TTL_S` idle (reaped lazily on browser calls) and are capped by `ASSISTANT_BROWSER_MAX_SESSIONS`.
+- Health/status mirrors the sandbox in Settings → Stats (`browser_status()`), and the tool timeline groups `browser_*` events under a browser group with page title/host.
+
 ## Write file — `write_file`
 
 Create or overwrite a UTF-8 file in this chat's user-visible outputs folder.

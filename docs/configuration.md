@@ -74,6 +74,23 @@ Sensitive chat content, notes, tasks, upload metadata, and stored API keys are e
 | `ASSISTANT_SANDBOX_NETWORK` | `true` | Allow public internet in containers |
 | `ASSISTANT_SANDBOX_DNS` | `1.1.1.1,9.9.9.9` | Resolvers used in containers |
 
+### Headless browser (`browser_*` tools)
+
+The browser runs in its own long-lived container (`browser/Containerfile`, built by `./scripts/build-browser.sh`), separate from the code sandbox. All of these are off/optional until `ASSISTANT_BROWSER_ENABLED=true`.
+
+| Variable | Default | Notes |
+|----------|---------|-------|
+| `ASSISTANT_BROWSER_ENABLED` | `false` | Register `browser_*` tools and allow the container to start |
+| `ASSISTANT_BROWSER_IMAGE` | `localhost/nexus-browser:latest` | Browser Podman image name |
+| `ASSISTANT_BROWSER_CDP_PORT` | `9223` | **Loopback** host port publishing the container's CDP. Anyone who can reach it owns the browser — never bind it beyond loopback |
+| `ASSISTANT_BROWSER_MEMORY` / `ASSISTANT_BROWSER_CPUS` | `2g` / `1.0` | Browser container limits |
+| `ASSISTANT_BROWSER_MAX_SESSIONS` | `2` | Concurrent ephemeral browser contexts |
+| `ASSISTANT_BROWSER_IDLE_TTL_S` | `1200` | Close idle sessions after this many seconds |
+| `ASSISTANT_BROWSER_NAV_TIMEOUT_S` | `30` | Navigation/action timeout ceiling |
+| `ASSISTANT_BROWSER_SNAPSHOT_MAX_CHARS` | `12000` | Returned-snapshot character cap |
+| `ASSISTANT_BROWSER_BLOCK_PRIVATE_EGRESS` | `true` | Per-request egress guard (private/loopback blocked). Leave on |
+| `ASSISTANT_BROWSER_NO_SANDBOX` | `false` | Pass `--no-sandbox` to Chromium in its container. Needed only where the kernel forbids nested unprivileged user namespaces (Chromium otherwise dies in its zygote); the container remains the isolation boundary |
+
 ## Search
 
 | Variable | Default | Notes |

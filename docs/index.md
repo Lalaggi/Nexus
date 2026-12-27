@@ -36,6 +36,7 @@ Welcome to the Nexus documentation. Nexus is a self-hosted, single-user ChatGPT 
 | [CHANGELOG.md](../CHANGELOG.md) | Versioned release notes |
 | [COMPLETED.md](../COMPLETED.md) | Implemented features |
 | [TODO.md](../TODO.md) | Backlog and planned work |
+| [BROWSER_PLAN.md](../BROWSER_PLAN.md) | Headless-browser design plan (implemented Phases 0–2; Phase 3 optional) |
 
 ## How this documentation is organized
 

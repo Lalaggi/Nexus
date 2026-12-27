@@ -41,6 +41,15 @@ Uploaded and generated files are served under `/api/files/...`. Active content (
 
 `web_fetch` resolves each hostname once and pins the connection to the validated public IP, while keeping the original hostname for `Host`, SNI, and certificate checks. Private, loopback, link-local, and `.local` addresses are blocked. This closes the DNS-rebinding window between validation and connection.
 
+## Headless browser
+
+The `browser_*` tools (opt-in, see `docs/tools.md`) drive Chromium in its **own** long-lived Podman container — not the code sandbox and never in the app process. The container runs as the dedicated `sandbox` account with dropped capabilities, a read-only root filesystem, and **no bind mounts**; the database and encryption key are unreachable from it.
+
+- **Egress is guarded per-request, not just per-URL.** Model-supplied URLs pass the same validation as `web_fetch`, and a route-intercepts-every-request handler resolves each host the *page* connects to (main frame, subresources, redirects, JS `fetch`/XHR, WebSocket handshakes, and service-worker fetches — all verified in the Phase 0 spike) and aborts the request unless every resolved address is globally routable. Private, loopback, link-local, reserved, and `.local` targets are blocked. Turning this off (`ASSISTANT_BROWSER_BLOCK_PRIVATE_EGRESS=false`) removes that protection; don't.
+- **CDP is a credential.** Chromium's DevTools endpoint is published on **host loopback only** (`127.0.0.1:ASSISTANT_BROWSER_CDP_PORT`, default 9223) via a forwarder inside the container (current Chromium binds CDP to container-loopback only). Anyone who can reach that port controls the browser. Never publish it beyond loopback, and treat a forwarded/remote deployment accordingly.
+- Sessions are ephemeral contexts: no persistent profile, no stored credentials, no logged-in browsing in v1. There is no model-supplied JavaScript execution (`browser_evaluate` does not exist), downloads are blocked, popups are closed, and page text is treated as untrusted data (prompt-injection posture identical to `web_fetch`).
+- `ASSISTANT_BROWSER_NO_SANDBOX=true` additionally drops Chromium's *own* sandbox inside the container. It is only needed on hosts that forbid nested unprivileged user namespaces; the container limits above remain the boundary. Leave it off where Chromium starts without it.
+
 ## Tool output limits
 
 Tool output in a turn is capped at `ASSISTANT_MAX_TOOL_OUTPUT_CHARS` (default 80,000 characters). Once exceeded, older results in the live prompt become one-line stubs so a few large reads or fetches do not crowd out the conversation.

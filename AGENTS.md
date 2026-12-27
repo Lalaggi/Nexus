@@ -77,6 +77,8 @@ React UI (web/src)  <== HTTP/SSE /api ==>  FastAPI backend (src/nexus)
 | `tools/clarify.py` | `ask_questions`: validates question sets/answers, formats answer text |
 | `tools/files.py` | `write_file`, `read_file`, `list_files` |
 | `tools/sandbox.py` | Isolated Podman container execution |
+| `browser_container.py` / `browser_sessions.py` | Long-lived Chromium container lifecycle (own container, loopback CDP, no mounts) + session registry, aria snapshots/refs, per-request egress guard |
+| `tools/browser.py` | `browser_*` tools (registered only when `ASSISTANT_BROWSER_ENABLED`); see `BROWSER_PLAN.md` |
 | `tools/search.py` | SearXNG web search |
 | `tools/tasks.py` | Goal/task tools |
 | `tools/notes.py` | User notes tools |
@@ -89,14 +91,16 @@ React + TypeScript + Vite, packaged with Capacitor for Android
 
 | File | Responsibility |
 |------|----------------|
-| `App.tsx` | Composition root: boot/auth, chat loading, streaming, settings wiring |
+| `App.tsx` | Composition root: boot/auth, cross-cutting actions, panel state, rendering wiring (hooks below own chat/stream/file state) |
+| `useStream.ts` / `useChats.ts` / `useFiles.ts` / `useAvailableModels.ts` / `useToast.ts` / `useSidebarDrag.ts` | Stream/SSE+reconnect, chat list/load, file listing, model selection, toast, sidebar drag — extracted from `App.tsx` |
+| `streamHelpers.ts` | Pure stream helpers/types extracted from `App.tsx` |
 | `api.ts` | API client (`streamRequest`, `uploadFile`, fetch helpers) |
 | `server.ts` | Server URL/token storage (native + web) |
 | `useChatHistory.ts` | Load the latest chat page and prepend older pages on scroll |
 | `useGesture.ts` | Drag-follow touch gesture hook |
 | `types.ts` | TypeScript interfaces (Chat, Message, ToolEvent, SettingsSnapshot, …) |
 | `styles.css` | Global styles |
-| `components/` | `ChatView`, `MessageView`, `Composer`, `Sidebar`, `SettingsDialog`, `TasksPanel`, `ToolTimeline`, `BranchSwitcher`, `FilePreview`, `Markdown`, `QuestionCard`, `Connect`, `Login`, `Welcome`, `Brandmark` |
+| `components/` | `ChatView`, `MessageView`, `Composer`, `Sidebar`, `ChatHeader`, `ComposerDock`, `SettingsDialog` (+ `ProviderPanel`/`PersonalisationPanel`/`NotesPanel`/`StatsPanel`/`IntegrationsPanel`), `TasksPanel`, `ToolTimeline` (+ `toolTimeline/grouping`, `toolTimeline/bodies`), `BranchSwitcher`, `FilePreview`, `Markdown`, `QuestionCard`, `Connect`, `Login`, `Welcome`, `Brandmark` |
 
 `ChatView` renders a measured window of messages and requests older pages as the user approaches the top of the loaded transcript. The chat detail endpoint still returns the full transcript for callers that omit paging parameters.
 

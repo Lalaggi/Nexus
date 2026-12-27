@@ -186,6 +186,120 @@ def _extract_html(raw: str, final_url: str) -> tuple[str, str]:
     return title, text.strip()
 
 
+def windowed_text(
+    text: str,
+    title: str,
+    url: str,
+    args: dict,
+    *,
+    max_chars: int = 20_000,
+    again_label: str = "web_fetch",
+    truncated: bool = False,
+) -> ToolResult:
+    """Slice extracted text into one reading window (section > query > start_char).
+
+    Shared by `web_fetch` and the browser's `browser_read_page` so both tools
+    page identically: offsets are stable for a given page version and the
+    truncation suffix tells the model how to continue. Pure; no fetching.
+    """
+    total = len(text)
+    section_arg = str(args.get("section") or "").strip()
+    query_arg = str(args.get("query") or "").strip()
+
+    def _find_heading(needle: str) -> int | None:
+        lowered = needle.lower()
+        for match in re.finditer(r"(?m)^#{1,6}\s+(.+)$", text):
+            if lowered in match.group(1).lower():
+                return match.start()
+        return None
+
+    def _find_phrase(needle: str) -> int | None:
+        idx = text.lower().find(needle.lower())
+        return idx if idx >= 0 else None
+
+    start = 0
+    matched: str | None = None
+    if section_arg:
+        hit = _find_heading(section_arg)
+        if hit is None:
+            hit = _find_phrase(section_arg)
+        if hit is None:
+            outline = _outline(text)
+            return ToolResult(
+                content=(
+                    f"No section or phrase matching {section_arg!r} was found on this page "
+                    f"({total:,} characters). Headings on the page:\n{outline}"
+                ),
+                ok=False,
+                summary="Section not found",
+                data={"url": url, "title": title, "total_chars": total},
+            )
+        start = hit
+        matched = section_arg
+    elif query_arg:
+        hit = _find_phrase(query_arg)
+        if hit is None:
+            outline = _outline(text)
+            return ToolResult(
+                content=(
+                    f"No match for {query_arg!r} on this page ({total:,} characters). "
+                    f"Headings on the page:\n{outline}"
+                ),
+                ok=False,
+                summary="Query not found",
+                data={"url": url, "title": title, "total_chars": total},
+            )
+        start = max(0, hit - 500)
+        boundary = text.rfind("\n\n", 0, hit)
+        if boundary >= start:
+            start = boundary + 2
+        matched = query_arg
+    else:
+        try:
+            start = max(0, int(args.get("start_char") or 0))
+        except (TypeError, ValueError):
+            start = 0
+
+    if start >= total:
+        return ToolResult(
+            content=(
+                f"start_char {start:,} is at or past the end of this page ({total:,} characters)."
+            ),
+            ok=False,
+            summary="Past end of page",
+            data={"url": url, "title": title, "total_chars": total},
+        )
+
+    clipped = text[start : start + max_chars]
+    end = start + len(clipped)
+    suffix = ""
+    if end < total:
+        suffix = (
+            f"\n\n[Showing characters {start:,}–{end:,} of {total:,}. "
+            f"Call {again_label} again with start_char={end} to continue"
+            + (f", section={matched!r} to re-read this section" if matched else "")
+            + ".]"
+        )
+    if truncated:
+        suffix += "\n[Response body was larger than 3 MB and was cut off.]"
+    if start > 0 and not matched:
+        suffix += f"\n[Window starts at character {start:,} of {total:,}.]"
+    body = f"# {title or 'Fetched page'}\nURL: {url}\n\n{clipped}{suffix}"
+    return ToolResult(
+        content=body,
+        summary=f"{len(clipped):,} chars from {urlparse(url).hostname}",
+        data={
+            "url": url,
+            "title": title,
+            "content": clipped[:4000],
+            "start_char": start,
+            "end_char": end,
+            "total_chars": total,
+            "truncated": end < total,
+        },
+    )
+
+
 async def webfetch(ctx: ToolContext, args: dict) -> ToolResult:
     url = str(args.get("url", "")).strip()
     try:
@@ -282,112 +396,9 @@ async def webfetch(ctx: ToolContext, args: dict) -> ToolResult:
             content=f"No readable text found at {current}.", ok=False, summary="Empty page"
         )
 
-    # --- Section selection -------------------------------------------------
-    # The full extracted text is already in memory, so every mode below is a
-    # pure slice of it: no extra network fetch, and offsets are stable for a
-    # given page version. Precedence: section > query > start_char > 0.
-    # `section` and `query` are mutually exclusive (rejected above the fetch
-    # would waste a round-trip, so validate before returning the window).
-    total = len(text)
-    section_arg = str(args.get("section") or "").strip()
-    query_arg = str(args.get("query") or "").strip()
-
-    def _find_heading(needle: str) -> int | None:
-        """Offset of the first Markdown heading containing `needle` (case-insensitive)."""
-        lowered = needle.lower()
-        for match in re.finditer(r"(?m)^#{1,6}\s+(.+)$", text):
-            if lowered in match.group(1).lower():
-                return match.start()
-        return None
-
-    def _find_phrase(needle: str) -> int | None:
-        idx = text.lower().find(needle.lower())
-        return idx if idx >= 0 else None
-
-    start = 0
-    matched: str | None = None
-    if section_arg:
-        hit = _find_heading(section_arg)
-        if hit is None:
-            hit = _find_phrase(section_arg)
-        if hit is None:
-            outline = _outline(text)
-            return ToolResult(
-                content=(
-                    f"No section or phrase matching {section_arg!r} was found on this page "
-                    f"({total:,} characters). Headings on the page:\n{outline}"
-                ),
-                ok=False,
-                summary="Section not found",
-                data={"url": current, "title": title, "total_chars": total},
-            )
-        start = hit
-        matched = section_arg
-    elif query_arg:
-        hit = _find_phrase(query_arg)
-        if hit is None:
-            outline = _outline(text)
-            return ToolResult(
-                content=(
-                    f"No match for {query_arg!r} on this page ({total:,} characters). "
-                    f"Headings on the page:\n{outline}"
-                ),
-                ok=False,
-                summary="Query not found",
-                data={"url": current, "title": title, "total_chars": total},
-            )
-        # Back off a little so the match has context, snapped to a paragraph
-        # boundary when one is nearby.
-        start = max(0, hit - 500)
-        boundary = text.rfind("\n\n", 0, hit)
-        if boundary >= start:
-            start = boundary + 2
-        matched = query_arg
-    else:
-        try:
-            start = max(0, int(args.get("start_char") or 0))
-        except (TypeError, ValueError):
-            start = 0
-
-    if start >= total:
-        return ToolResult(
-            content=(
-                f"start_char {start:,} is at or past the end of this page ({total:,} characters)."
-            ),
-            ok=False,
-            summary="Past end of page",
-            data={"url": current, "title": title, "total_chars": total},
-        )
-
-    clipped = text[start : start + max_chars]
-    end = start + len(clipped)
-    suffix = ""
-    if end < total:
-        suffix = (
-            f"\n\n[Showing characters {start:,}–{end:,} of {total:,}. "
-            f"Call web_fetch again with start_char={end} to continue"
-            + (f", section={matched!r} to re-read this section" if matched else "")
-            + ".]"
-        )
-    if truncated:
-        suffix += "\n[Response body was larger than 3 MB and was cut off.]"
-    if start > 0 and not matched:
-        suffix += f"\n[Window starts at character {start:,} of {total:,}.]"
-    body = f"# {title or 'Fetched page'}\nURL: {current}\n\n{clipped}{suffix}"
-    return ToolResult(
-        content=body,
-        summary=f"{len(clipped):,} chars from {urlparse(current).hostname}",
-        data={
-            "url": current,
-            "title": title,
-            "content": clipped[:4000],
-            "start_char": start,
-            "end_char": end,
-            "total_chars": total,
-            "truncated": end < total,
-        },
+    return windowed_text(
+        text, title, current, args, max_chars=max_chars, truncated=truncated
     )
-
 
 register(
     Tool(

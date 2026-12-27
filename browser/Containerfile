@@ -1,0 +1,53 @@
+# Browser image for the `browser_*` tools.
+#
+# A long-lived, headless Chromium with a CDP endpoint, driven by the Nexus
+# app process over `connect_over_cdp` (see BROWSER_PLAN.md). The browser and
+# its system libraries exist ONLY in this image: the host installs the
+# Playwright *client* library but never runs `playwright install` on the host.
+#
+# Isolation comes from running as the dedicated sandbox account via the
+# container flags in src/nexus/browser_container.py (read-only root, dropped
+# caps, no bind mounts, CDP published on loopback only). This image carries
+# no secrets and no user data; each browser session is an ephemeral context
+# whose storage dies with it.
+FROM docker.io/library/python:3.13-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_ROOT_USER_ACTION=ignore \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+
+# Playwright (client + driver used only at build time to install Chromium
+# and its OS libraries) pinned to the same version as the host dependency in
+# pyproject.toml, so the CDP protocol behaviour matches the driver.
+ARG PLAYWRIGHT_VERSION=1.66.1
+# libatomic1 first: Playwright's bundled Node driver needs it before
+# `playwright install --with-deps` gets a chance to apt-install Chromium deps.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libatomic1 \
+    && rm -rf /var/lib/apt/lists/*
+RUN pip install --no-cache-dir "playwright==${PLAYWRIGHT_VERSION}" \
+    && python -m playwright install --with-deps chromium \
+    && chmod -R a+rX /ms-playwright \
+    && rm -rf /root/.cache/pip
+
+# UID 1000 matches the container-side user (same convention as the sandbox
+# image): `--userns=keep-id:uid=1000,gid=1000` maps the dedicated host
+# sandbox account onto it.
+RUN groupadd --gid 1000 sandbox \
+    && useradd --uid 1000 --gid 1000 --no-create-home --shell /usr/sbin/nologin sandbox
+
+# Entrypoint resolves the Chromium binary Playwright installed, notes the
+# Playwright browser-revision path layout changes between releases, then
+# execs Chromium headless with CDP on the container port. The profile dir
+# lives on the runtime /tmp tmpfs because the root filesystem is read-only.
+COPY entrypoint.sh /usr/local/bin/nexus-browser-entrypoint
+COPY cdp_forwarder.py /usr/local/bin/nexus-cdp-forwarder
+RUN chmod 0755 /usr/local/bin/nexus-browser-entrypoint /usr/local/bin/nexus-cdp-forwarder
+
+USER 1000:1000
+WORKDIR /tmp
+EXPOSE 9223
+ENTRYPOINT ["/usr/local/bin/nexus-browser-entrypoint"]

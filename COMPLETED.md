@@ -2,6 +2,32 @@
 
 Canonical record of features and polish items that have been implemented and shipped. Items here were previously tracked in `FUTURE_PLANS.md`, `MOBILE_APP_PLANS.md`, or the git history, and are marked "Done".
 
+## Frontend code hygiene
+
+### Split `App.tsx` (TODO item 1) ✅
+Pure refactor, no behavior change. `App.tsx` 2,293 → 974 lines, now only the composition root (boot/auth, cross-cutting actions, panel state, rendering wiring). Extracted flat in `web/src/` alongside the existing hooks: `useStream.ts` (SSE handling, reconnect, start/stop), `useChats.ts`, `useFiles.ts`, `useAvailableModels.ts`, `useToast.ts`, `useSidebarDrag.ts`, `streamHelpers.ts` (pure helpers), plus components `ChatHeader.tsx` and `ComposerDock.tsx`. Boot/auth, `resetToNew`, optimistic send/edit actions, and panel state deliberately stayed in App (composition-root logic).
+
+### Split `SettingsDialog.tsx` (TODO item 2) ✅
+Pure refactor, exported API/props unchanged. `SettingsDialog.tsx` 2,264 → 898 lines (shell only: state, save/test wiring, tabs/mobile cards, footer), plus `ProviderPanel.tsx` (incl. `ModelCatalogPanel`), `PersonalisationPanel.tsx`, `NotesPanel.tsx`, `StatsPanel.tsx`, and `IntegrationsPanel.tsx` (email + GitHub/GitLab — a category the TODO sketch didn't list but a clean seam).
+
+### Split `ToolTimeline.tsx` (TODO item 3) ✅
+Pure refactor, exported API unchanged. `ToolTimeline.tsx` 780 → 198 lines (top-level summary/worklog), plus `toolTimeline/grouping.tsx` (event grouping/titles/previews) and `toolTimeline/bodies.tsx` (per-kind body renderers). `.tsx` rather than `.ts` because the moved code returns JSX; subfolder avoids generic filenames in the flat `components/` directory.
+
+Verified together: `npx tsc --noEmit` exit 0 and `npm run build` exit 0.
+
+## Headless browser (`browser_*` tools)
+
+### Browser automation, Phases 0–2 ✅
+Design: `BROWSER_PLAN.md` (researched against Playwright MCP, Chrome DevTools MCP, Stagehand, browser-use, screenshot-CUA). Opt-in (`ASSISTANT_BROWSER_ENABLED`, default off).
+- **Own container:** `browser/Containerfile` + `scripts/build-browser.sh` build a long-lived Chromium image run by `src/nexus/browser_container.py` via the sandbox Podman path (dedicated account, dropped caps, read-only root, **no mounts**, memory/CPU/PID caps), CDP published on loopback only. A tiny in-image forwarder (`browser/cdp_forwarder.py`) exists because current Chromium binds CDP to container-loopback only. This is separate from the code sandbox tool/container.
+- **Tools:** `src/nexus/tools/browser.py` registers `browser_open/snapshot/read_page/click/fill/type/fill_form/select_option/press_key/scroll/wait_for/navigate/close` only when enabled. `src/nexus/browser_sessions.py` holds the session registry (chat-owned, idle TTL reaped on calls, session cap), AI-mode aria snapshots via Playwright (`page.aria_snapshot_json(mode="ai")`) with `aria-ref=` locators, snapshot slicing/`find=`/truncation, and stale-ref errors. `browser_read_page` reuses `web_fetch`'s extraction + `windowed_text` paging on the rendered DOM.
+- **Security:** layered SSRF — initial URL validation like `web_fetch`, plus a per-request route guard (and WebSocket guard) aborting any host that does not resolve *only* to globally routable addresses. Phase 0 spike proved coverage for JS `fetch`, redirects, WebSockets, and service-worker fetches (fixture secret hit-count stayed 0). No `browser_evaluate`, downloads/uploads/tabs blocked, ephemeral contexts only, bot walls reported never solved. `ASSISTANT_BROWSER_NO_SANDBOX` opts out of Chromium's own sandbox where nested user namespaces are forbidden (this host).
+- **Prompt/UI/settings:** `prompt.py` browser guidance gated on the flag; `browser_status()` beside `sandbox_status()` in `/api/settings` + `/api/health`, rendered in Stats; timeline `browser` group + `BrowserBody`.
+- Life-cycle fixes from testing: the context popup handler must not close the session's own first page (fixed + covered by integration tests).
+- Tests: unit `tests/test_browser_sessions.py` + `tests/test_browser_tools.py` (snapshot formatting, egress table, registry TTL/cap/ownership, handler validation with a fake page, prompt gating) in the default suite (341 passed); gated real-container suite `tests/test_browser_integration.py` (JS render/click/fill, batch form + select + submit, lazy scroll, private-target blocking incl. redirect and page-JS fetch) — 4 passed with `NEXUS_BROWSER_INTEGRATION=1`; live smoke `scripts/test-browser.sh` against example.com passes.
+- Not done (plan Phase 3, on demand): screenshots for vision models, uploads/downloads, snapshot diffs, record/replay, any `browser_evaluate`.
+- **Post-release fixes from a live Wikipedia test (2026-12-27):** `browser_press_key` passed `timeout=` to `Keyboard.press()` (Python API takes `delay=` only) — instant TypeError; `browser_navigate back` could brick the session because Chromium's back-forward cache restoration via CDP closed the target, and the snapshot fallback called `page.accessibility` (removed in Playwright 1.66); ref actions on replaced elements hung 30s. Fixes: container runs Chromium with `--disable-back-forward-cache`; snapshots retry and fall back to a body-scoped aria snapshot (never `page.accessibility`); blank-page (`about:blank`) snapshots succeed as a minimal tree; history navigation reports no-ops gracefully and a failed navigation refreshes refs instead of poisoning the session; ref actions probe `count()` first and use 10s action timeouts so stale refs fail in ~0s. Verified live on Wikipedia (click in-article link → back → forward, press Enter/Escape, stale ref) plus a 5-test real-container integration suite.
+
 ## Performance (Android / WebView)
 
 ### Android typing lag in long chats (TODO item 6) ✅

@@ -13,6 +13,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from ..browser_container import browser_status
 from ..config import CONFIG
 from ..db import Database
 from ..integrations.openemail import OpenEmailClient, OpenEmailError
@@ -388,6 +389,7 @@ async def _snapshot(request: Request) -> dict:
         },
         "max_tool_steps": CONFIG.max_tool_steps,
         "sandbox": await sandbox_status(),
+        "browser": await browser_status(),
         "paths": {
             "uploads": str(CONFIG.uploads_dir),
             "outputs": str(CONFIG.outputs_dir),
@@ -1140,6 +1142,7 @@ async def health(request: Request) -> dict:
         "ok": True,
         "searxng": searxng_ok,
         "sandbox": sandbox,
+        "browser": await browser_status(),
         "version": "0.1.0",
     }
 

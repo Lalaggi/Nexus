@@ -142,4 +142,7 @@ async def execute(name: str, raw_args: str | dict, ctx: ToolContext) -> ToolResu
 
 
 def load_builtin_tools() -> None:
-    from . import clarify, edit, email, files, notes, sandbox, search, tasks, webfetch  # noqa: F401
+    # `browser` registers its tools only when ASSISTANT_BROWSER_ENABLED is set
+    # (see tools/browser.py); importing it is always safe (Playwright is
+    # imported lazily, only when a session actually connects).
+    from . import browser, clarify, edit, email, files, notes, sandbox, search, tasks, webfetch  # noqa: F401

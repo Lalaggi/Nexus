@@ -13,6 +13,7 @@ dependencies = [
     "fastapi>=0.115.0",
     "httpx>=0.27.0",
     "pillow>=13.0.0",
+    "playwright>=1.66.1,<1.67",
     "pydantic-settings>=2.6.0",
     "pypdf>=5.0.0",
     "pypdfium2>=5.15.2",

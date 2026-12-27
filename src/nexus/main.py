@@ -65,6 +65,15 @@ async def lifespan(app: FastAPI):
         )
     yield
     await app.state.runs.shutdown()
+    if CONFIG.browser_enabled:
+        try:
+            from .browser_container import stop_browser_container
+            from .browser_sessions import SESSIONS
+
+            await SESSIONS.close_all()
+            await stop_browser_container()
+        except Exception:
+            logger.exception("failed to stop the browser container cleanly")
     await db.close()
 
 
