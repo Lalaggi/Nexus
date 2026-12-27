@@ -12,7 +12,11 @@
 #   ASSISTANT_BROWSER_NO_SANDBOX=true ./scripts/test-browser.sh
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+# Run the wrapper probe from / so `sudo -u sandbox` works (cannot chdir
+# from a 0700 home); every path used below is absolute. Mirrors
+# test-sandbox.sh. The smoke step returns to the project dir for uv.
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd /
 
 IMAGE="${ASSISTANT_BROWSER_IMAGE:-localhost/nexus-browser:latest}"
 WRAPPER="/usr/local/bin/nexus-sandbox-podman"
@@ -44,6 +48,6 @@ fi
 
 echo "2/2 Running live smoke test through the app tool path…"
 export ASSISTANT_BROWSER_ENABLED="${ASSISTANT_BROWSER_ENABLED:-true}"
-uv run python scripts/browser_smoke.py
+(cd "${ROOT}" && uv run python scripts/browser_smoke.py)
 
 echo "Browser smoke OK: ${IMAGE}"

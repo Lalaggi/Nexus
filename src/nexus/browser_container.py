@@ -89,11 +89,24 @@ def _build_browser_command(
     ]
 
 
+# Every podman call runs from "/": in dedicated mode `sudo -u sandbox` runs
+# the wrapper in the caller's working directory and fails with "cannot
+# chdir" when the sandbox account cannot traverse it (the app lives in the
+# app user's 0700 home). Same fix as tools/sandbox.py (_PODMAN_CWD); all
+# paths podman sees here are absolute, so this is safe in dev mode too.
+_PODMAN_CWD = "/"
+
+
 def _run_sync(prefix: list[str], args: list[str], timeout: float = 30.0) -> str:
     import subprocess
 
     completed = subprocess.run(
-        [*prefix, *args], capture_output=True, text=True, timeout=timeout, check=False
+        [*prefix, *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+        cwd=_PODMAN_CWD,
     )
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout or "").strip()
@@ -112,6 +125,7 @@ def _container_state(prefix: list[str]) -> str | None:
             text=True,
             timeout=20,
             check=False,
+            cwd=_PODMAN_CWD,
         )
     except Exception:
         return None
@@ -129,6 +143,7 @@ def _image_exists(prefix: list[str]) -> bool:
             capture_output=True,
             timeout=20,
             check=False,
+            cwd=_PODMAN_CWD,
         )
     except Exception:
         return False

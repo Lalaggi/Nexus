@@ -207,6 +207,24 @@ async def test_validate_open_url(monkeypatch):
 # --- container argv ------------------------------------------------------------
 
 
+def test_browser_podman_calls_run_from_root_dir(monkeypatch):
+    """Podman must run from / — sudo -u cannot chdir into a 0700 home
+    (mirrors the sandbox fix in tools/sandbox.py)."""
+    from types import SimpleNamespace
+
+    seen: list[dict] = []
+
+    def fake_run(args, **kwargs):
+        seen.append({"args": args, "cwd": kwargs.get("cwd")})
+        return SimpleNamespace(returncode=0, stdout="running\n", stderr="")
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    assert browser_container._image_exists(["podman"]) is True
+    assert browser_container._container_state(["podman"]) == "running"
+    browser_container._run_sync(["podman"], ["ps"])
+    assert seen and all(c["cwd"] == "/" for c in seen)
+
+
 def test_browser_container_argv_hardening(monkeypatch):
     monkeypatch.setattr(CONFIG, "browser_cdp_port", 9223)
     monkeypatch.setattr(CONFIG, "browser_no_sandbox", False)

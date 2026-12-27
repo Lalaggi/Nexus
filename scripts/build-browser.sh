@@ -16,7 +16,9 @@ SANDBOX_USER="${ASSISTANT_SANDBOX_USER:-sandbox}"
 PODMAN=(podman)
 SANDBOX_MODE=0
 if [[ -x "${WRAPPER}" ]] && id "${SANDBOX_USER}" >/dev/null 2>&1 && [[ "$(id -un)" != "${SANDBOX_USER}" ]]; then
-  if sudo -n -u "${SANDBOX_USER}" "${WRAPPER}" info >/dev/null 2>&1; then
+  # Probe from /: sudo -u fails with "cannot chdir" when the sandbox account
+  # cannot traverse the caller's working directory (mirrors build-sandbox.sh).
+  if (cd / && sudo -n -u "${SANDBOX_USER}" "${WRAPPER}" info >/dev/null 2>&1); then
     PODMAN=(sudo -n -u "${SANDBOX_USER}" "${WRAPPER}")
     SANDBOX_MODE=1
     echo "Using dedicated sandbox account: ${SANDBOX_USER}"
@@ -48,6 +50,9 @@ if [[ "${SANDBOX_MODE}" -eq 1 ]]; then
   chmod 755 "${CLEANUP}/entrypoint.sh"
   chmod 644 "${CLEANUP}/Containerfile"
   BUILD_CONTEXT="${CLEANUP}"
+  # The build below runs through `sudo -u sandbox`, which inherits this cwd;
+  # / is traversable by every account and all paths are absolute now.
+  cd /
   trap 'rm -rf "${CLEANUP}"' EXIT
 fi
 
