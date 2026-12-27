@@ -26,7 +26,7 @@ Prerequisites: rootless Podman, and the tools the script checks for — `truncat
 Two behaviors worth knowing after setup:
 
 - **The app invokes the wrapper from `/`.** `sudo -u sandbox` runs the wrapper in the caller's working directory and refuses with `cannot chdir` when the target account cannot traverse it — the app lives inside the app user's 0700 home, so this is mandatory for the probes and every tool call. The helper scripts do the same.
-- **The first sandbox run after an image build is slow** (a minute or several): rootless Podman re-chowns the image layer for the container's user-namespace mapping (`storage-chown-by-maps`), once. Subsequent runs start in about a second.
+- **The first sandbox run per user-namespace mapping is slow** (minutes): rootless Podman re-chowns the whole image layer for each distinct `--userns=keep-id` mapping (`storage-chown-by-maps`), once per mapping. Runs with the warmed mapping then start in about a second. A first run can outlast the default 90s tool timeout — retry the call once the warm-up finishes. `test-sandbox.sh` uses the app's exact mapping (the dedicated account's uid/gid), so testing never flips the layer back. The re-chown burst also shows as maxed I/O on both the root disk and the loop device in monitors such as btop: the loop image file physically lives on the root filesystem, so it is one underlying burst counted against both.
 
 ## Migrating existing data into the capped filesystem
 

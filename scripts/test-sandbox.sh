@@ -20,8 +20,39 @@ if [[ -x "${WRAPPER}" ]] && id "${SANDBOX_USER}" >/dev/null 2>&1 && [[ "$(id -un
   fi
 fi
 
+# Use the app's exact user-namespace mapping: keep-id with the dedicated
+# account's uid/gid in dedicated mode (see _build_podman_command in
+# src/nexus/tools/sandbox.py), 1000:1000 in development mode (the app's
+# fallback when no account is configured). Rootless storage re-chowns the
+# whole image layer once per *distinct* mapping — minutes of host I/O each
+# way — so a hardcoded 1000:1000 here would flip the layer back and storm
+# the disk on every test ↔ app alternation.
+if [[ "${PODMAN[0]}" == "sudo" ]]; then
+  KEEP_ID="uid=$(id -u "${SANDBOX_USER}"),gid=$(id -g "${SANDBOX_USER}")"
+  CONTAINER_USER="$(id -u "${SANDBOX_USER}"):$(id -g "${SANDBOX_USER}")"
+else
+  KEEP_ID="uid=1000,gid=1000"
+  CONTAINER_USER="1000:1000"
+fi
+
 SCRATCH="$(mktemp -d /tmp/nexus-sandbox-test.XXXXXX)"
-trap 'rm -rf "$SCRATCH"' EXIT
+# The container writes files as the sandbox uid, which this account cannot
+# always clean up afterwards (tools like matplotlib create their cache dirs
+# 0700). Sweep as ourselves first; if anything survives, run one throwaway
+# container as that uid to drop it, then sweep again.
+cleanup_scratch() {
+  rm -rf "$SCRATCH" 2>/dev/null || true
+  if [[ -e "$SCRATCH" && "${PODMAN[0]}" == "sudo" ]]; then
+    (cd / && sudo -n -u "${SANDBOX_USER}" "${WRAPPER}" run --rm --pull=never \
+      --network=none --cap-drop=ALL --security-opt=no-new-privileges --read-only \
+      --tmpfs /tmp:rw,nosuid,nodev,size=16m,mode=1777 \
+      --userns=keep-id:"${KEEP_ID}" --user "${CONTAINER_USER}" \
+      --mount type=bind,src="$SCRATCH",dst=/mnt/clean,rw \
+      "$IMAGE" sh -c 'find /mnt/clean -mindepth 1 -depth -delete 2>/dev/null; true') || true
+    rm -rf "$SCRATCH" 2>/dev/null || true
+  fi
+}
+trap cleanup_scratch EXIT
 # The sandbox user must be able to traverse and use the scratch mounts.
 chmod 755 "$SCRATCH"
 mkdir -p "$SCRATCH/workspace" "$SCRATCH/uploads" "$SCRATCH/outputs"
@@ -53,10 +84,15 @@ print("python", sys.version.split()[0])
 print("numpy", np.__version__, "pandas", pd.__version__)
 PY
 chmod 644 "$SCRATCH/workspace/smoke.py"
-# The scratch tree has no default ACLs (the real one inherits them from
-# /home/nexus), so open up the per-run scratch the way the ACLs would.
-mkdir -p "$SCRATCH/workspace/.tmp/run-test"
-chmod 777 "$SCRATCH/workspace/.tmp" "$SCRATCH/workspace/.tmp/run-test"
+# The scratch tree has no default ACLs (the real workspace inherits them
+# from /home/nexus), so open up the paths the container writes through the
+# way those ACLs would. Pre-creating the cache dirs also stops tools like
+# matplotlib from re-creating them 0700 as the sandbox uid, which this
+# account then cannot clean up.
+mkdir -p "$SCRATCH/workspace/.tmp/run-test" \
+  "$SCRATCH/workspace/.tmp/matplotlib" "$SCRATCH/workspace/.tmp/cache"
+chmod 777 "$SCRATCH/workspace/.tmp" "$SCRATCH/workspace/.tmp/run-test" \
+  "$SCRATCH/workspace/.tmp/matplotlib" "$SCRATCH/workspace/.tmp/cache"
 # Keep env flags in sync with _build_podman_command in src/nexus/tools/sandbox.py.
 "${PODMAN[@]}" run --rm \
   --pull=never \
@@ -66,7 +102,7 @@ chmod 777 "$SCRATCH/workspace/.tmp" "$SCRATCH/workspace/.tmp/run-test"
   --read-only \
   --tmpfs /tmp:rw,nosuid,nodev,size=256m,mode=1777 \
   --memory=768m --memory-swap=768m --cpus=1.0 --pids-limit=128 \
-  --userns=keep-id:uid=1000,gid=1000 --user 1000:1000 --init \
+  --userns=keep-id:"${KEEP_ID}" --user "${CONTAINER_USER}" --init \
   -v "$SCRATCH/workspace:/workspace:rw" \
   -v "$SCRATCH/uploads:/mnt/useruploads:ro" \
   -v "$SCRATCH/outputs:/mnt/outputs:rw" \
@@ -82,7 +118,7 @@ echo "2/5 Verifying outbound internet access…"
 if "${PODMAN[@]}" run --rm --pull=never --dns 1.1.1.1 --dns 9.9.9.9 \
   --cap-drop=ALL --security-opt=no-new-privileges --read-only \
   --tmpfs /tmp:rw,nosuid,nodev,size=64m,mode=1777 \
-  --userns=keep-id:uid=1000,gid=1000 --user 1000:1000 \
+  --userns=keep-id:"${KEEP_ID}" --user "${CONTAINER_USER}" \
   "$IMAGE" sh -lc 'curl -fsS -m 20 -o /dev/null https://example.com'; then
   echo "   internet reachable"
 else
@@ -132,7 +168,7 @@ PY
   if "${PODMAN[@]}" run --rm --pull=never --dns 1.1.1.1 \
     --cap-drop=ALL --security-opt=no-new-privileges --read-only \
     --tmpfs /tmp:rw,nosuid,nodev,size=64m,mode=1777 \
-    --userns=keep-id:uid=1000,gid=1000 --user 1000:1000 \
+    --userns=keep-id:"${KEEP_ID}" --user "${CONTAINER_USER}" \
     -v "$SCRATCH/workspace:/workspace:ro" -w /workspace \
     "$IMAGE" sh -lc 'python -I /workspace/egress.py'; then
     echo "   private addresses correctly dropped"
@@ -148,7 +184,7 @@ echo "4/5 Verifying the root filesystem is read-only…"
 if "${PODMAN[@]}" run --rm --pull=never --network=none --cap-drop=ALL \
   --security-opt=no-new-privileges --read-only \
   --tmpfs /tmp:rw,nosuid,nodev,size=64m,mode=1777 \
-  --userns=keep-id:uid=1000,gid=1000 --user 1000:1000 \
+  --userns=keep-id:"${KEEP_ID}" --user "${CONTAINER_USER}" \
   "$IMAGE" sh -lc 'if touch /etc/evil 2>/dev/null; then exit 1; fi; exit 0'; then
   echo "   root filesystem correctly read-only"
 else
@@ -171,7 +207,7 @@ chmod 644 "$SCRATCH/workspace/probe.py"
 "${PODMAN[@]}" run --rm --pull=never --network=none --cap-drop=ALL \
   --security-opt=no-new-privileges --read-only \
   --tmpfs /tmp:rw,nosuid,nodev,size=64m,mode=1777 \
-  --userns=keep-id:uid=1000,gid=1000 --user 1000:1000 \
+  --userns=keep-id:"${KEEP_ID}" --user "${CONTAINER_USER}" \
   -v "$SCRATCH/workspace:/workspace:ro" \
   -v "$SCRATCH/uploads:/mnt/useruploads:ro" \
   -v "$SCRATCH/outputs:/mnt/outputs:rw" \
