@@ -67,6 +67,9 @@ export interface ToolEvent {
     set_id?: string;
     questions?: ClarifyingQuestion[];
     awaiting_user?: boolean;
+    session_id?: string;
+    snapshot_generation?: number;
+    truncated?: boolean;
   };
   status?: 'running' | 'done';
 }
@@ -290,6 +293,13 @@ export interface SandboxStatus {
   detail: string;
 }
 
+/** Browser container health uses the same shape as the sandbox status. */
+export type BrowserStatus = SandboxStatus & {
+  enabled?: boolean;
+  running?: boolean;
+  cdp_port?: number;
+};
+
 export interface SettingsSnapshot {
   provider: 'auto' | 'nim' | 'openrouter';
   providers: ProviderInfo[];
@@ -311,6 +321,7 @@ export interface SettingsSnapshot {
   openrouter_routing: OpenRouterRouting;
   max_tool_steps: number;
   sandbox: SandboxStatus;
+  browser: BrowserStatus;
   paths: { uploads: string; outputs: string; data: string };
   searxng_url: string;
   auth_required: boolean;
