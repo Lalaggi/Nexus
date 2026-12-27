@@ -2,7 +2,11 @@
 # Smoke-test the sandbox image with the same flags and account the app uses.
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+# Run from / so `sudo -u sandbox` works: sudo executes the wrapper in the
+# caller's working directory and fails with "cannot chdir" when the sandbox
+# account cannot traverse it (the repo lives in the app user's 0700 home).
+# Every path used below is absolute, so this is safe.
+cd /
 
 IMAGE="${ASSISTANT_SANDBOX_IMAGE:-localhost/nexus-code-sandbox:latest}"
 WRAPPER="/usr/local/bin/nexus-sandbox-podman"
@@ -49,7 +53,10 @@ print("python", sys.version.split()[0])
 print("numpy", np.__version__, "pandas", pd.__version__)
 PY
 chmod 644 "$SCRATCH/workspace/smoke.py"
+# The scratch tree has no default ACLs (the real one inherits them from
+# /home/nexus), so open up the per-run scratch the way the ACLs would.
 mkdir -p "$SCRATCH/workspace/.tmp/run-test"
+chmod 777 "$SCRATCH/workspace/.tmp" "$SCRATCH/workspace/.tmp/run-test"
 # Keep env flags in sync with _build_podman_command in src/nexus/tools/sandbox.py.
 "${PODMAN[@]}" run --rm \
   --pull=never \

@@ -21,6 +21,12 @@ Install the sandbox host tools on Arch:
 sudo pacman -S podman nftables acl e2fsprogs shadow util-linux
 ```
 
+or on Debian/Ubuntu:
+
+```bash
+sudo apt-get install -y --no-install-recommends podman acl e2fsprogs
+```
+
 ## Clone and install
 
 ```bash
@@ -85,7 +91,9 @@ curl -s http://127.0.0.1:8848/api/health
 ./scripts/test-sandbox.sh
 ```
 
-`/api/health` should report `"mode": "dedicated user sandbox"`.
+`/api/health` should report `"mode": "dedicated user sandbox"`. The first sandbox run after the image build takes a minute or more (one-time layer re-chown); later runs start in about a second.
+
+If the app already has uploads/outputs/workspaces from development-mode use, move them onto the capped filesystem first — see "Migrating existing data into the capped filesystem" in [sandbox.md](./sandbox.md).
 
 ### How isolation works
 

@@ -101,7 +101,7 @@ fi
 
 for cmd in truncate mkfs.ext4 mount findmnt setfacl getent visudo loginctl useradd usermod; do
   if ! command -v "${cmd}" >/dev/null 2>&1; then
-    echo "error: required command '${cmd}' is missing (Arch: pacman -S e2fsprogs acl util-linux shadow)" >&2
+    echo "error: required command '${cmd}' is missing (Arch: pacman -S e2fsprogs acl util-linux shadow; Debian/Ubuntu: apt-get install -y --no-install-recommends acl e2fsprogs)" >&2
     exit 1
   fi
 done
@@ -373,7 +373,8 @@ Data on the capped image is kept unless you pass --purge-data. Existing
 pre-firewall installs from older versions: the guard stays until removed
 with 'systemctl disable --now nexus-sandbox-firewall' (or teardown).
 
-If the app was already running, restart it. To remove the per-call containers:
-  sudo -u ${SANDBOX_USER} ${WRAPPER} ps -a
+If the app was already running, restart it. To remove the per-call containers
+(run from / or another directory ${SANDBOX_USER} can traverse):
+  (cd / && sudo -u ${SANDBOX_USER} ${WRAPPER} ps -a)
 
 EOF

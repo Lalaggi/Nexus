@@ -21,6 +21,15 @@ from .files import _file_url, _human_size, _sandbox_path
 
 _STATUS_CACHE: tuple[float, dict] | None = None
 
+# Every podman call runs from "/". In dedicated mode the wrapper is reached
+# through `sudo -u sandbox`, which runs the command in the caller's working
+# directory and fails outright ("cannot chdir") when the target user cannot
+# traverse it — the app runs from the project directory inside the app
+# user's 0700 home. "/" is world-traversable and every path podman sees
+# here (storage roots, bind-mount sources, image names) is absolute, so
+# this is safe in development mode too.
+_PODMAN_CWD = "/"
+
 PARAMETERS = {
     "type": "object",
     "properties": {
@@ -167,9 +176,15 @@ def _sandbox_status_uncached() -> dict:
             capture_output=True,
             timeout=20,
             check=False,
+            cwd=_PODMAN_CWD,
         )
         version = subprocess.run(
-            [*prefix, "--version"], capture_output=True, text=True, timeout=15, check=False
+            [*prefix, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+            cwd=_PODMAN_CWD,
         ).stdout.strip()
         return {
             "available": image.returncode == 0,
@@ -572,6 +587,7 @@ async def run_sandbox(ctx: ToolContext, args: dict) -> ToolResult:
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            cwd=_PODMAN_CWD,
         )
         try:
             stdout_b, stderr_b = await asyncio.wait_for(process.communicate(), timeout=timeout)
@@ -594,6 +610,7 @@ async def run_sandbox(ctx: ToolContext, args: dict) -> ToolResult:
                 name,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
+                cwd=_PODMAN_CWD,
             )
             await cleanup.wait()
     except FileNotFoundError:
