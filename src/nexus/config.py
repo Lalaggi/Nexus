@@ -59,6 +59,15 @@ class Config(BaseSettings):
     # starting the container are both opt-in.
     browser_enabled: bool = False
     browser_image: str = "localhost/nexus-browser:latest"
+    # The browser container runs in its OWN Podman storage, separate from
+    # the code sandbox's. It is long-lived app infrastructure; the sandbox
+    # is ephemeral model-driven containers. Sharing one libpod
+    # database/storage let a sandbox-side divergence (container record lost
+    # from the DB while storage kept the name) permanently brick the
+    # browser. A leading "~" expands against the sandbox account's home in
+    # dedicated mode, the current user's home in development mode.
+    browser_storage_root: str = "~/.local/share/nexus-browser-containers/storage"
+    browser_storage_run_root: str | None = None
     browser_cdp_port: int = 9223
     browser_memory: str = "2g"
     browser_cpus: str = "1.0"

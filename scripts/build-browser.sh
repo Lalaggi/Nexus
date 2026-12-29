@@ -13,25 +13,33 @@ IMAGE="${ASSISTANT_BROWSER_IMAGE:-localhost/nexus-browser:latest}"
 WRAPPER="/usr/local/bin/nexus-sandbox-podman"
 SANDBOX_USER="${ASSISTANT_SANDBOX_USER:-sandbox}"
 
+# The browser image lives in the BROWSER's own Podman storage, separate
+# from the code sandbox's (see browser_podman_command() in
+# src/nexus/browser_container.py). Mirror its root/runroot/driver here.
+BROWSER_STORAGE_ROOT="${ASSISTANT_BROWSER_STORAGE_ROOT:-~/.local/share/nexus-browser-containers/storage}"
+
 PODMAN=(podman)
 SANDBOX_MODE=0
 if [[ -x "${WRAPPER}" ]] && id "${SANDBOX_USER}" >/dev/null 2>&1 && [[ "$(id -un)" != "${SANDBOX_USER}" ]]; then
   # Probe from /: sudo -u fails with "cannot chdir" when the sandbox account
   # cannot traverse the caller's working directory (mirrors build-sandbox.sh).
   if (cd / && sudo -n -u "${SANDBOX_USER}" "${WRAPPER}" info >/dev/null 2>&1); then
-    PODMAN=(sudo -n -u "${SANDBOX_USER}" "${WRAPPER}")
+    SANDBOX_HOME="$(getent passwd "${SANDBOX_USER}" | cut -d: -f6)"
+    BROWSER_ROOT="${BROWSER_STORAGE_ROOT/#\~/${SANDBOX_HOME}}"
+    PODMAN=(sudo -n -u "${SANDBOX_USER}" "${WRAPPER}"
+      --root "${BROWSER_ROOT}"
+      --runroot "${ASSISTANT_BROWSER_STORAGE_RUN_ROOT:-/run/user/$(id -u "${SANDBOX_USER}")/nexus-browser-containers}")
     SANDBOX_MODE=1
-    echo "Using dedicated sandbox account: ${SANDBOX_USER}"
+    echo "Using dedicated sandbox account: ${SANDBOX_USER} (browser storage: ${BROWSER_ROOT})"
   fi
 fi
 
 if [[ "${SANDBOX_MODE}" -eq 0 ]]; then
-  # Match podman_command()'s fallback in src/nexus/tools/sandbox.py so the
-  # image lands in the dedicated storage root the app actually reads.
-  STORAGE_ROOT="${ASSISTANT_SANDBOX_STORAGE_ROOT:-~/.local/share/nexus-containers/storage}"
-  STORAGE_ROOT="${STORAGE_ROOT/#\~/$HOME}"
+  # Match browser_podman_command()'s fallback so the image lands in the
+  # browser storage root the app actually reads.
+  STORAGE_ROOT="${BROWSER_STORAGE_ROOT/#\~/$HOME}"
   PODMAN=(podman --root "${STORAGE_ROOT}"
-    --runroot "${ASSISTANT_SANDBOX_STORAGE_RUN_ROOT:-/run/user/$(id -u)/nexus-podman}"
+    --runroot "${ASSISTANT_BROWSER_STORAGE_RUN_ROOT:-/run/user/$(id -u)/nexus-browser-containers}"
     --storage-driver "${ASSISTANT_SANDBOX_STORAGE_DRIVER:-vfs}")
 fi
 

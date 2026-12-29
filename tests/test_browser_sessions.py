@@ -246,6 +246,140 @@ def test_browser_container_argv_no_sandbox(monkeypatch):
     assert "NEXUS_BROWSER_NO_SANDBOX=1" in " ".join(argv)
 
 
+def test_browser_podman_command_uses_separate_storage(monkeypatch, tmp_path):
+    """The browser must not share the code sandbox's Podman storage."""
+    from types import SimpleNamespace
+
+    fake_account = SimpleNamespace(
+        pw_name="sandbox", pw_uid=1001, pw_gid=1003, pw_dir="/srv/nexus-sandbox"
+    )
+    monkeypatch.setattr(CONFIG, "browser_storage_run_root", None)
+
+    # Dedicated mode: sudo/wrapper prefix + browser root under sandbox home.
+    monkeypatch.setattr(CONFIG, "browser_storage_root", "~/br/storage")
+    monkeypatch.setattr(
+        browser_container,
+        "podman_command",
+        lambda: ["/usr/bin/sudo", "-n", "-u", "sandbox", "/usr/local/bin/nexus-sandbox-podman"],
+    )
+    monkeypatch.setattr(browser_container, "sandbox_account", lambda: fake_account)
+    prefix = browser_container.browser_podman_command()
+    assert prefix[prefix.index("--root") + 1] == "/srv/nexus-sandbox/br/storage"
+    assert prefix[prefix.index("--runroot") + 1] == "/run/user/1001/nexus-browser-containers"
+    assert "--storage-driver" not in prefix  # dedicated mode: Podman default
+
+    # Development mode: current user's podman, browser root, sandbox driver.
+    monkeypatch.setattr(CONFIG, "browser_storage_root", str(tmp_path / "bstorage"))
+    monkeypatch.setattr(CONFIG, "browser_storage_run_root", str(tmp_path / "brun"))
+    monkeypatch.setattr(
+        browser_container,
+        "podman_command",
+        lambda: ["podman", "--root", "/x/sandbox-storage", "--storage-driver", "vfs"],
+    )
+    monkeypatch.setattr(browser_container, "sandbox_account", lambda: None)
+    prefix = browser_container.browser_podman_command()
+    assert prefix[prefix.index("--root") + 1] == str(tmp_path / "bstorage")
+    assert prefix[prefix.index("--storage-driver") + 1] == CONFIG.sandbox_storage_driver
+    assert "/x/sandbox-storage" not in prefix
+
+
+def test_container_state_uses_container_inspect(monkeypatch):
+    """Bare `inspect` resolves to the same-named image; force containers."""
+    from types import SimpleNamespace
+
+    seen: list[list[str]] = []
+
+    def fake_run(args, **kwargs):
+        seen.append(list(args))
+        return SimpleNamespace(returncode=0, stdout="exited\n", stderr="")
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    assert browser_container._container_state(["podman"]) == "exited"
+    assert seen and "container" in seen[0] and seen[0].index("container") < seen[0].index("inspect")
+
+
+def _patch_ensure_common(monkeypatch, cdp_answers):
+    answers = iter(cdp_answers)
+
+    async def fake_cdp(timeout: float = 3.0):
+        return next(answers, {"Browser": "fake"})
+
+    monkeypatch.setattr(CONFIG, "browser_enabled", True)
+    monkeypatch.setattr(browser_container, "_CDP_WAIT_S", 0.05)
+    monkeypatch.setattr(browser_container, "_CDP_POLL_S", 0.01)
+    monkeypatch.setattr(browser_container, "_cdp_healthy", fake_cdp)
+    monkeypatch.setattr(browser_container, "browser_podman_command", lambda: ["podman"])
+    monkeypatch.setattr(browser_container, "_image_exists", lambda prefix: True)
+    monkeypatch.setattr(browser_container, "sandbox_account", lambda: None)
+
+
+async def test_ensure_recovers_from_name_in_use_orphan(monkeypatch):
+    """Regression: name taken by a container inspect cannot see (orphaned
+    storage record) must be cleared with rm -f and retried, not fail every
+    subsequent browser_open with 'Browser unavailable'."""
+    _patch_ensure_common(monkeypatch, [None, None, {"Browser": "fake"}])
+    monkeypatch.setattr(browser_container, "_container_state", lambda prefix: None)
+    calls: list[list[str]] = []
+
+    def fake_run_sync(prefix, args, timeout=30.0):
+        calls.append(list(args))
+        if args[0] == "run" and sum(1 for c in calls if c[0] == "run") == 1:
+            raise browser_container.BrowserUnavailable(
+                'Error: creating container storage: the container name '
+                '"nexus-browser" is already in use by 385a1f9e. You have to '
+                "remove that container to be able to reuse that name"
+            )
+        return "cid"
+
+    monkeypatch.setattr(browser_container, "_run_sync", fake_run_sync)
+    result = await browser_container.ensure_browser_container()
+    assert result == {"Browser": "fake"}
+    assert sum(1 for c in calls if c[0] == "run") == 2
+    assert any(c[0] == "rm" for c in calls)
+
+
+async def test_ensure_recreates_exited_container(monkeypatch):
+    """A stopped container is recreated fresh, not `podman start`ed stale."""
+    _patch_ensure_common(monkeypatch, [None, None, {"Browser": "fake"}])
+    monkeypatch.setattr(browser_container, "_container_state", lambda prefix: "exited")
+    calls: list[str] = []
+    monkeypatch.setattr(
+        browser_container, "_remove_container_sync", lambda prefix: calls.append("rm")
+    )
+    monkeypatch.setattr(
+        browser_container,
+        "_create_container_sync",
+        lambda prefix, uid, gid: calls.append("run"),
+    )
+    result = await browser_container.ensure_browser_container()
+    assert result == {"Browser": "fake"}
+    assert calls == ["rm", "run"]
+
+
+async def test_ensure_recreates_wedged_running_container(monkeypatch):
+    """Running container whose CDP never answers is recreated once."""
+    _patch_ensure_common(monkeypatch, [])
+    monkeypatch.setattr(browser_container, "_container_state", lambda prefix: "running")
+    calls: list[str] = []
+    state = {"recreated": False}
+
+    async def fake_cdp(timeout: float = 3.0):
+        return {"Browser": "fake"} if state["recreated"] else None
+
+    def fake_create(prefix, uid, gid):
+        calls.append("run")
+        state["recreated"] = True
+
+    monkeypatch.setattr(browser_container, "_cdp_healthy", fake_cdp)
+    monkeypatch.setattr(
+        browser_container, "_remove_container_sync", lambda prefix: calls.append("rm")
+    )
+    monkeypatch.setattr(browser_container, "_create_container_sync", fake_create)
+    result = await browser_container.ensure_browser_container()
+    assert result == {"Browser": "fake"}
+    assert calls == ["rm", "run"]
+
+
 async def test_browser_status_disabled(monkeypatch):
     monkeypatch.setattr(CONFIG, "browser_enabled", False)
     status = await browser_container.browser_status()

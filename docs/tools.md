@@ -48,7 +48,7 @@ Read a public page and extract its readable text as Markdown.
 
 Drive a real (headless Chromium) browser for pages `web_fetch` cannot read: JS-rendered SPAs, lazy/infinite-scroll content, and click-to-reveal content. **Opt-in:** tools are registered only when `ASSISTANT_BROWSER_ENABLED=true` and the browser image exists (`./scripts/build-browser.sh`); see `BROWSER_PLAN.md` for the full design.
 
-The browser is its **own long-lived Podman container** (`nexus-browser`, from `browser/Containerfile`) — not the code sandbox. It has no host mounts, runs as the dedicated sandbox account through the same Podman path, and is reached over CDP published on loopback only. Each session is an ephemeral browser context: no persistent profile, no logins, cookies destroyed on close.
+The browser is its **own long-lived Podman container** (`nexus-browser`, from `browser/Containerfile`) — not the code sandbox, and in its **own Podman storage** (`browser_podman_command()`; `ASSISTANT_BROWSER_STORAGE_ROOT`), separate from the code sandbox's storage. It has no host mounts, runs as the dedicated sandbox account through the same Podman wrapper path, and is reached over CDP published on loopback only. Each session is an ephemeral browser context: no persistent profile, no logins, cookies destroyed on close. Container lifecycle is self-healing: a stopped or wedged (CDP-silent) container is recreated fresh, and a container name held by an orphaned storage record is cleared and retried instead of failing every `browser_open`.
 
 **Parameters (per tool)**
 

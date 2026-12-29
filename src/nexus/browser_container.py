@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
+from pathlib import Path
 
 import httpx
 
@@ -97,17 +99,81 @@ def _build_browser_command(
 _PODMAN_CWD = "/"
 
 
+def _expand_storage_root(raw: str, home: Path) -> Path:
+    if raw == "~":
+        return home
+    if raw.startswith("~/"):
+        return home / raw[2:]
+    if raw.startswith("/"):
+        return Path(raw)
+    return home / raw
+
+
+def browser_podman_command() -> list[str] | None:
+    """Podman prefix for the browser container, in its OWN storage.
+
+    The browser is long-lived infrastructure owned by the app; the code
+    sandbox is ephemeral containers driven by model code. Sharing one
+    libpod database/storage with the sandbox let a sandbox-side divergence
+    (container record lost from the DB while containers/storage kept the
+    name, e.g. across an unclean reboot) permanently brick the browser,
+    and sandbox storage maintenance could take the browser with it. The
+    browser therefore gets a dedicated storage root/runroot under whichever
+    account runs Podman (the sandbox account in dedicated mode, the current
+    user in development mode), keeping the sandbox's graph-driver policy
+    in each mode (Podman default in dedicated mode, the configured
+    `sandbox_storage_driver` in development mode).
+    """
+    base = podman_command()
+    if not base:
+        return None
+    account = sandbox_account()
+    if base[0].endswith("sudo") and account is not None:
+        root = _expand_storage_root(CONFIG.browser_storage_root, Path(account.pw_dir))
+        runroot = (
+            CONFIG.browser_storage_run_root
+            or f"/run/user/{account.pw_uid}/nexus-browser-containers"
+        )
+        return [*base, "--root", str(root), "--runroot", runroot]
+    root = _expand_storage_root(
+        CONFIG.browser_storage_root, Path(os.path.expanduser("~"))
+    )
+    runroot = (
+        CONFIG.browser_storage_run_root
+        or f"/run/user/{os.getuid()}/nexus-browser-containers"
+    )
+    for directory in (root, Path(runroot)):
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass  # Podman will surface a clear error if it cannot use these.
+    return [
+        base[0],
+        "--root",
+        str(root),
+        "--runroot",
+        runroot,
+        "--storage-driver",
+        CONFIG.sandbox_storage_driver,
+    ]
+
+
 def _run_sync(prefix: list[str], args: list[str], timeout: float = 30.0) -> str:
     import subprocess
 
-    completed = subprocess.run(
-        [*prefix, *args],
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-        cwd=_PODMAN_CWD,
-    )
+    try:
+        completed = subprocess.run(
+            [*prefix, *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            cwd=_PODMAN_CWD,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise BrowserUnavailable(
+            f"podman {' '.join(args)} timed out after {timeout:g}s"
+        ) from exc
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout or "").strip()
         raise BrowserUnavailable(detail or f"podman {' '.join(args)} failed")
@@ -115,12 +181,18 @@ def _run_sync(prefix: list[str], args: list[str], timeout: float = 30.0) -> str:
 
 
 def _container_state(prefix: list[str]) -> str | None:
-    """Return the container's status (`running`, `exited`, …) or None if absent."""
+    """Return the container's status (`running`, `exited`, …) or None if absent.
+
+    Uses `container inspect`, not bare `inspect`: bare inspect falls back to
+    images when no container matches, and the image is named
+    `localhost/nexus-browser:latest` — the same name — so an absent container
+    template-errors on `.State` instead of cleanly reporting absence.
+    """
     import subprocess
 
     try:
         completed = subprocess.run(
-            [*prefix, "inspect", "--format", "{{.State.Status}}", CONTAINER_NAME],
+            [*prefix, "container", "inspect", "--format", "{{.State.Status}}", CONTAINER_NAME],
             capture_output=True,
             text=True,
             timeout=20,
@@ -132,6 +204,67 @@ def _container_state(prefix: list[str]) -> str | None:
     if completed.returncode != 0:
         return None
     return completed.stdout.strip() or None
+
+
+def _remove_container_sync(prefix: list[str]) -> None:
+    """Best-effort `podman rm -f` of the browser container.
+
+    A missing container is success here. This also clears the orphaned case
+    where libpod's database lost the container row (seen after an unclean
+    shutdown/reboot) but containers/storage still holds the name record:
+    `ps`/`inspect` can't see such a container, yet `podman run --name` fails
+    with "already in use", while `rm -f` still removes the storage record.
+    """
+    try:
+        _run_sync(prefix, ["rm", "-f", CONTAINER_NAME], timeout=30.0)
+    except Exception:
+        pass
+
+
+def _create_container_sync(prefix: list[str], uid: int, gid: int) -> None:
+    """Create and start the browser container, recovering from a taken name.
+
+    On "name already in use" (a container `inspect` could not see — see
+    `_remove_container_sync` — or one created concurrently), remove the
+    holder and retry once instead of failing every later attempt.
+    """
+    command = _build_browser_command(prefix, uid=uid, gid=gid)
+    args = command[len(prefix):]
+    try:
+        _run_sync(prefix, args, timeout=60.0)
+        return
+    except BrowserUnavailable as exc:
+        if "already in use" not in str(exc):
+            raise BrowserUnavailable(f"Could not start the browser container: {exc}") from exc
+        logger.warning(
+            "Browser container name %r is taken by a container inspect cannot "
+            "see; removing it and retrying",
+            CONTAINER_NAME,
+        )
+    _remove_container_sync(prefix)
+    try:
+        _run_sync(prefix, args, timeout=60.0)
+    except BrowserUnavailable as exc:
+        raise BrowserUnavailable(f"Could not start the browser container: {exc}") from exc
+
+
+# How long to wait for Chromium's CDP endpoint after (re)starting the
+# container, and how often to poll. Module-level so tests can shrink them.
+_CDP_WAIT_S = 30.0
+_CDP_POLL_S = 0.5
+
+
+async def _wait_for_cdp(timeout_s: float | None = None) -> dict | None:
+    if timeout_s is None:
+        timeout_s = _CDP_WAIT_S
+    deadline = time.monotonic() + timeout_s
+    while True:
+        healthy = await _cdp_healthy()
+        if healthy is not None:
+            return healthy
+        if time.monotonic() >= deadline:
+            return None
+        await asyncio.sleep(min(_CDP_POLL_S, max(0.01, deadline - time.monotonic())))
 
 
 def _image_exists(prefix: list[str]) -> bool:
@@ -164,9 +297,13 @@ async def _cdp_healthy(timeout: float = 3.0) -> dict | None:
 async def ensure_browser_container() -> dict:
     """Start (or reuse) the browser container and confirm CDP answers.
 
-    Returns the CDP `/json/version` payload. Raises BrowserUnavailable with
-    an actionable message when the feature is disabled, Podman/image is
-    missing, or Chromium does not come up.
+    Self-healing: a non-running container is recreated fresh (never
+    `podman start`ed with a stale config), a name held by an orphaned
+    storage record is cleared and retried, and a running container whose
+    CDP never answers is recreated once. Returns the CDP `/json/version`
+    payload. Raises BrowserUnavailable with an actionable message when the
+    feature is disabled, Podman/image is missing, or Chromium does not
+    come up even after recreation.
     """
     if not CONFIG.browser_enabled:
         raise BrowserUnavailable(
@@ -179,7 +316,7 @@ async def ensure_browser_container() -> dict:
         healthy = await _cdp_healthy()
         if healthy is not None:
             return healthy
-        prefix = podman_command()
+        prefix = browser_podman_command()
         if not prefix:
             raise BrowserUnavailable("Podman is not installed, so the browser cannot start.")
         if not await asyncio.to_thread(_image_exists, prefix):
@@ -190,29 +327,42 @@ async def ensure_browser_container() -> dict:
         uid = account.pw_uid if account else 1000
         gid = account.pw_gid if account else 1000
         state = await asyncio.to_thread(_container_state, prefix)
-        try:
-            if state is None:
-                command = _build_browser_command(prefix, uid=uid, gid=gid)
-                await asyncio.to_thread(_run_sync, prefix, command[len(prefix) :], 60.0)
-            elif state != "running":
-                await asyncio.to_thread(_run_sync, prefix, ["start", CONTAINER_NAME], 30.0)
-        except BrowserUnavailable as exc:
-            raise BrowserUnavailable(f"Could not start the browser container: {exc}") from exc
-        deadline = time.monotonic() + 30.0
-        while time.monotonic() < deadline:
-            healthy = await _cdp_healthy()
-            if healthy is not None:
-                return healthy
-            await asyncio.sleep(0.5)
+        if state != "running":
+            # Absent, exited, or uninspectable: create fresh instead of
+            # `podman start`-ing a container whose config may predate the
+            # current image/settings. The browser is stateless (no mounts,
+            # tmpfs profile; sessions in a non-running container are already
+            # dead), so recreating loses nothing. `_create_container_sync`
+            # also recovers when the name is held by an orphaned storage
+            # record that `inspect` cannot see.
+            if state is not None:
+                await asyncio.to_thread(_remove_container_sync, prefix)
+            await asyncio.to_thread(_create_container_sync, prefix, uid, gid)
+        healthy = await _wait_for_cdp()
+        if healthy is not None:
+            return healthy
+        # Running (or just created) but CDP never answered: Chromium or its
+        # forwarder inside is wedged. Recreate once from scratch rather than
+        # failing every later browser_open until manual cleanup.
+        logger.warning(
+            "Browser CDP did not answer at %s; recreating the browser container",
+            cdp_url(),
+        )
+        await asyncio.to_thread(_remove_container_sync, prefix)
+        await asyncio.to_thread(_create_container_sync, prefix, uid, gid)
+        healthy = await _wait_for_cdp()
+        if healthy is not None:
+            return healthy
         raise BrowserUnavailable(
             "The browser container started but Chromium's CDP endpoint did not "
-            f"answer at {cdp_url()}. Check `podman logs {CONTAINER_NAME}`."
+            f"answer at {cdp_url()}. Check `podman logs {CONTAINER_NAME}` "
+            "(through the browser storage prefix; see scripts/test-browser.sh)."
         )
 
 
 async def stop_browser_container() -> None:
     """Remove the browser container (app shutdown / maintenance). Sessions die with it."""
-    prefix = podman_command()
+    prefix = browser_podman_command()
     if not prefix:
         return
     try:
@@ -251,7 +401,7 @@ def _browser_status_uncached() -> dict:
                 "and run ./scripts/build-browser.sh to enable them."
             ),
         }
-    prefix = podman_command()
+    prefix = browser_podman_command()
     account = sandbox_account()
     if account and prefix and prefix[0].endswith("sudo"):
         isolation = "dedicated"

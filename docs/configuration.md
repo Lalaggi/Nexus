@@ -82,6 +82,8 @@ The browser runs in its own long-lived container (`browser/Containerfile`, built
 |----------|---------|-------|
 | `ASSISTANT_BROWSER_ENABLED` | `false` | Register `browser_*` tools and allow the container to start |
 | `ASSISTANT_BROWSER_IMAGE` | `localhost/nexus-browser:latest` | Browser Podman image name |
+| `ASSISTANT_BROWSER_STORAGE_ROOT` | `~/.local/share/nexus-browser-containers/storage` | Browser container's **own** Podman storage, separate from the code sandbox's (`~` = sandbox account's home in dedicated mode, yours in development mode) |
+| `ASSISTANT_BROWSER_STORAGE_RUN_ROOT` | `/run/user/<uid>/nexus-browser-containers` | Browser storage runroot (usually unnecessary) |
 | `ASSISTANT_BROWSER_CDP_PORT` | `9223` | **Loopback** host port publishing the container's CDP. Anyone who can reach it owns the browser — never bind it beyond loopback |
 | `ASSISTANT_BROWSER_MEMORY` / `ASSISTANT_BROWSER_CPUS` | `2g` / `1.0` | Browser container limits |
 | `ASSISTANT_BROWSER_MAX_SESSIONS` | `2` | Concurrent ephemeral browser contexts |
