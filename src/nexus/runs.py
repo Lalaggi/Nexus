@@ -43,6 +43,11 @@ PROGRESS_INTERVAL = 2.0
 # Finished runs stay available briefly so a POST stream that was slow to start
 # can still replay the turn (and a client can reconnect just after the end).
 TERMINAL_TTL = 600.0
+# Cooperative cancellation (the run's cancel event) only works where code
+# checks it. If a run has not finished this long after Stop was pressed,
+# its task is cancelled outright so a wedged tool call cannot brick the
+# chat in "running" forever.
+CANCEL_ESCALATION_SECONDS = 5.0
 
 TERMINAL_STATUSES = {"done", "cancelled", "error", "interrupted", "awaiting_user"}
 
@@ -64,6 +69,10 @@ class Run:
     initial_tool_events: list[dict] | None = None
     initial_reasoning_steps: list[dict] | None = None
     cancel: asyncio.Event = field(default_factory=asyncio.Event)
+    # True once the hard-cancel backstop (RunRegistry._begin_cancel) has
+    # been armed for this run; guards against duplicate escalation tasks
+    # when the user mashes the Stop button.
+    cancel_escalation_started: bool = False
     seq: int = 0
     status: str = "running"
     task: asyncio.Task[None] | None = None
@@ -419,23 +428,76 @@ class RunRegistry:
                 if self._active_by_chat.get(run.chat_id) == run.message_id:
                     self._active_by_chat.pop(run.chat_id, None)
 
+    def _begin_cancel(self, run: Run) -> None:
+        """Set the cooperative cancel event and arm the hard backstop.
+
+        The event ends the turn promptly where code checks it (the
+        provider stream, the sandbox). A tool wedged in an await that
+        never checks it would otherwise leave the run — and the chat UI
+        showing "running command" — stuck forever, so if the run task
+        is still alive after the grace period it is cancelled. The run
+        then ends as interrupted through the normal CancelledError path
+        (the agent persists the reply, subscribers receive `done`).
+        """
+        run.cancel.set()
+        if run.cancel_escalation_started:
+            return
+        run.cancel_escalation_started = True
+        task = run.task
+        if task is None or task.done():
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _escalate() -> None:
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(task), timeout=CANCEL_ESCALATION_SECONDS
+                )
+            except TimeoutError:
+                if not task.done():
+                    logger.warning(
+                        "Run %s ignored the stop request for %.0fs; cancelling its task",
+                        run.message_id,
+                        CANCEL_ESCALATION_SECONDS,
+                    )
+                    task.cancel()
+            except (asyncio.CancelledError, Exception):
+                # The run finished (or failed) on its own; shield
+                # re-raises its outcome here. Nothing left to escalate.
+                return
+
+        asyncio.create_task(_escalate())
+
     def cancel_chat(self, chat_id: str) -> bool:
         run = self.active_for_chat(chat_id)
         if run is None:
             return False
-        run.cancel.set()
+        self._begin_cancel(run)
         return True
 
     async def cancel_chat_and_wait(self, chat_id: str, timeout: float = 5.0) -> bool:
         run = self.active_for_chat(chat_id)
         if run is None:
             return False
-        run.cancel.set()
+        self._begin_cancel(run)
         if run.task is not None and not run.task.done():
             try:
                 await asyncio.wait_for(asyncio.shield(run.task), timeout=timeout)
             except (TimeoutError, asyncio.CancelledError, Exception):
                 pass
+            if not run.task.done():
+                # Still wedged after the cooperative grace period:
+                # cancel the task outright rather than abandoning the
+                # run (the escalation backstop does the same thing for
+                # the fire-and-forget stop endpoint).
+                run.task.cancel()
+                try:
+                    await asyncio.wait_for(asyncio.shield(run.task), timeout=timeout)
+                except (TimeoutError, asyncio.CancelledError, Exception):
+                    pass
         return True
 
     async def shutdown(self) -> None:

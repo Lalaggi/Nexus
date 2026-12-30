@@ -8,6 +8,7 @@ from collections import deque
 import pytest
 from cryptography.fernet import Fernet
 
+from nexus import runs as runs_module
 from nexus.crypto import Cipher
 from nexus.db import Database
 from nexus.runs import Run, RunConflict, RunRegistry
@@ -110,6 +111,58 @@ async def test_registry_cancel_sets_the_run_event():
     assert registry.cancel_chat("chat")
     assert run.cancel.is_set()
     assert not registry.cancel_chat("missing")
+
+
+async def test_stop_escalates_when_run_ignores_cancel_event(monkeypatch):
+    """Regression: Stop during a wedged tool call set the cancel event,
+    but nothing checked it there, so the run (and the chat UI) stayed on
+    "running command" forever. The escalation backstop must hard-cancel
+    a run that ignores the event, and the registry must still finish it
+    as interrupted with a terminal `done` for subscribers."""
+    monkeypatch.setattr(runs_module, "CANCEL_ESCALATION_SECONDS", 0.2)
+    registry = RunRegistry()
+    run = await registry.create(None, "chat", "message")
+
+    started = asyncio.Event()
+
+    async def wedged() -> None:
+        started.set()
+        await asyncio.sleep(60)  # never checks run.cancel
+
+    registry.start(run, wedged)
+    await asyncio.wait_for(started.wait(), timeout=1)
+
+    assert registry.cancel_chat("chat")
+    # Repeated Stop presses (the UI re-posts) must not arm more backstops.
+    assert registry.cancel_chat("chat")
+
+    await asyncio.wait_for(
+        asyncio.gather(run.task, return_exceptions=True), timeout=5
+    )
+    assert run.task.done()
+    assert run.status == "interrupted"
+    replay, _queue = run.subscribe(after=0)
+    done_events = [e for e in replay if e.get("type") == "done"]
+    assert done_events and done_events[-1].get("cancelled") is True
+    assert registry.active_for_chat("chat") is None
+
+
+async def test_cancel_chat_and_wait_escalates_for_wedged_run():
+    registry = RunRegistry()
+    run = await registry.create(None, "chat", "message")
+
+    started = asyncio.Event()
+
+    async def wedged() -> None:
+        started.set()
+        await asyncio.sleep(60)
+
+    registry.start(run, wedged)
+    await asyncio.wait_for(started.wait(), timeout=1)
+
+    assert await asyncio.wait_for(registry.cancel_chat_and_wait("chat", timeout=0.5), timeout=10)
+    assert run.task.done()
+    assert run.status == "interrupted"
 
 
 async def test_run_turn_style_done_event_sets_terminal_status():

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from dataclasses import dataclass, field
@@ -40,6 +41,12 @@ class ToolContext:
     message_id: str = ""
     node_id: str = ""
     emit: Callable[[dict], Awaitable[None]] | None = None
+    # Set when the user presses Stop for this turn. Long-running tools
+    # (sandbox) race their work against this event so Stop takes effect
+    # immediately instead of after the tool's own timeout. The agent loop
+    # also checks it between steps, and runs.py escalates to cancelling
+    # the run task if a tool never checks it (see RunRegistry._begin_cancel).
+    cancel: asyncio.Event | None = None
     supports_vision: bool = True
     # OpenRouter-listed input modalities for the resolved model, or None when
     # unknown. Native audio/video/file parts require the modality to be

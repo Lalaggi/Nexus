@@ -9,6 +9,7 @@ import os
 import pwd
 import re
 import shutil
+import signal
 import time
 import uuid
 from pathlib import Path
@@ -581,28 +582,43 @@ async def run_sandbox(ctx: ToolContext, args: dict) -> ToolResult:
 
     started = time.monotonic()
     timed_out = False
-    try:
-        process = await asyncio.create_subprocess_exec(
-            *command,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=_PODMAN_CWD,
-        )
-        try:
-            stdout_b, stderr_b = await asyncio.wait_for(process.communicate(), timeout=timeout)
-        except TimeoutError:
-            timed_out = True
-            process.kill()
-            try:
-                await asyncio.wait_for(process.communicate(), timeout=10)
-            except (TimeoutError, asyncio.TimeoutError):
+    stopped = False
+    stdout_b = b""
+    stderr_b = b""
+    process: asyncio.subprocess.Process | None = None
+    communicate_task: asyncio.Task[tuple[bytes, bytes]] | None = None
+    terminate_task: asyncio.Task[None] | None = None
+
+    def _close_pipes() -> None:
+        # Last resort once every writer is dead but EOF still has not
+        # arrived: closing the transports releases the subprocess pipes
+        # instead of leaving communicate() (and the whole run) waiting
+        # on them forever.
+        if process is None:
+            return
+        for stream in (process.stdout, process.stderr):
+            transport = getattr(stream, "_transport", None)
+            if transport is not None:
                 try:
-                    process.terminate()
-                except ProcessLookupError:
+                    transport.close()
+                except Exception:
                     pass
-                await process.communicate()
-            stdout_b, stderr_b = b"", b""
+
+    async def _remove_container() -> None:
+        """Force-remove the container (bounded).
+
+        This must run BEFORE killing the client. On the live server the
+        old timeout path killed the `sudo` pid, which orphaned the
+        podman client under it: the orphan kept the container running
+        and held our stdout/stderr pipes open, so the unbounded
+        ``communicate()`` that followed never returned and the chat
+        stayed on "running command" forever (Stop had no effect either:
+        nothing checked the cancel event during a tool call). Removing
+        the container first kills the workload and closes the pipes;
+        killing the client tree afterwards (own session, below) reaps
+        the client.
+        """
+        try:
             cleanup = await asyncio.create_subprocess_exec(
                 *podman,
                 "rm",
@@ -612,7 +628,133 @@ async def run_sandbox(ctx: ToolContext, args: dict) -> ToolResult:
                 stderr=asyncio.subprocess.DEVNULL,
                 cwd=_PODMAN_CWD,
             )
-            await cleanup.wait()
+        except Exception as exc:
+            logger.warning("Sandbox container %s could not be removed: %s", name, exc)
+            return
+        try:
+            await asyncio.wait_for(cleanup.wait(), timeout=10)
+        except TimeoutError:
+            logger.warning(
+                "Removing sandbox container %s timed out; killing the removal client", name
+            )
+            try:
+                cleanup.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(cleanup.wait(), timeout=5)
+            except Exception:
+                pass
+        except Exception as exc:
+            logger.warning("Removing sandbox container %s failed: %s", name, exc)
+
+    async def _terminate_inner() -> None:
+        await _remove_container()
+        if process is not None:
+            pid = getattr(process, "pid", None)
+            killed_group = False
+            if pid:
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                    killed_group = True
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+            if not killed_group:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+        if communicate_task is not None and not communicate_task.done():
+            try:
+                await asyncio.wait_for(communicate_task, timeout=10)
+            except TimeoutError:
+                logger.warning(
+                    "Sandbox %s pipes stayed open after the container and "
+                    "client were killed; abandoning them",
+                    name,
+                )
+                _close_pipes()
+            except asyncio.CancelledError:
+                _close_pipes()
+                raise
+            except Exception:
+                pass
+
+    async def _terminate() -> None:
+        # One shielded, bounded teardown shared by the timeout, stop-event,
+        # and outer-cancellation paths: a second caller (e.g. the
+        # CancelledError handler below, after the stop escalation cancelled
+        # us mid-teardown) awaits the same teardown instead of racing it.
+        nonlocal terminate_task
+        if terminate_task is None:
+            terminate_task = asyncio.ensure_future(_terminate_inner())
+        try:
+            await asyncio.wait_for(asyncio.shield(terminate_task), timeout=30)
+        except TimeoutError:
+            logger.warning("Sandbox %s teardown did not finish within 30s; abandoning it", name)
+
+    cancel_waiter: asyncio.Task[None] | None = None
+    try:
+        # Own session/process group so teardown can SIGKILL the whole
+        # sudo -> wrapper -> podman client tree (see _remove_container).
+        process = await asyncio.create_subprocess_exec(
+            *command,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=_PODMAN_CWD,
+            start_new_session=True,
+        )
+        communicate_task = asyncio.ensure_future(process.communicate())
+        if ctx.cancel is not None and ctx.cancel.is_set():
+            stopped = True
+        else:
+            if ctx.cancel is not None:
+                cancel_waiter = asyncio.ensure_future(ctx.cancel.wait())
+            waiters = {communicate_task}
+            if cancel_waiter is not None:
+                waiters.add(cancel_waiter)
+            try:
+                # FIRST_COMPLETED (not the ALL_COMPLETED default): the
+                # communicate task may never finish on its own, so the
+                # stop event must be able to wake the wait by itself.
+                done, _pending = await asyncio.wait(
+                    waiters, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+                )
+            finally:
+                if cancel_waiter is not None and not cancel_waiter.done():
+                    cancel_waiter.cancel()
+            if communicate_task in done:
+                stdout_b, stderr_b = communicate_task.result()
+            elif cancel_waiter is not None and cancel_waiter in done:
+                stopped = True
+            elif ctx.cancel is not None and ctx.cancel.is_set():
+                stopped = True
+            else:
+                timed_out = True
+        if timed_out or stopped:
+            await _terminate()
+            if (
+                communicate_task is not None
+                and communicate_task.done()
+                and not communicate_task.cancelled()
+            ):
+                try:
+                    stdout_b, stderr_b = communicate_task.result()
+                except Exception:
+                    pass
+    except asyncio.CancelledError:
+        # The run task itself was cancelled (server shutdown, or the stop
+        # escalation in runs.py after the cooperative cancel was ignored).
+        # Reap the container anyway — shielded and bounded inside
+        # _terminate — then propagate so the turn ends as interrupted.
+        if cancel_waiter is not None and not cancel_waiter.done():
+            cancel_waiter.cancel()
+        try:
+            await _terminate()
+        finally:
+            _cleanup_scratch()
+        raise
     except FileNotFoundError:
         _cleanup_scratch()
         return ToolResult(content="Podman could not be started.", ok=False)
@@ -626,7 +768,7 @@ async def run_sandbox(ctx: ToolContext, args: dict) -> ToolResult:
     duration = time.monotonic() - started
     stdout = stdout_b.decode("utf-8", "replace") if stdout_b else ""
     stderr = stderr_b.decode("utf-8", "replace") if stderr_b else ""
-    exit_code = process.returncode
+    exit_code = process.returncode if process is not None else -1
 
     outputs_after = _snapshot(outputs)
     workspace_after = _snapshot(workspace, exclude_top=".tmp")
@@ -641,6 +783,8 @@ async def run_sandbox(ctx: ToolContext, args: dict) -> ToolResult:
     sections = [f"Exit code: {exit_code} · {duration:.1f}s"]
     if timed_out:
         sections.append(f"Timed out after {timeout}s and the container was removed.")
+    elif stopped:
+        sections.append("Stopped by the user; the container was removed.")
     sections.append("STDOUT:\n" + (clip(stdout) if stdout.strip() else "(empty)"))
     if stderr.strip():
         sections.append("STDERR:\n" + clip(stderr))
@@ -660,11 +804,13 @@ async def run_sandbox(ctx: ToolContext, args: dict) -> ToolResult:
             "needs into /mnt/outputs):\n" + "\n".join(listing)
         )
 
-    ok = exit_code == 0 and not timed_out
+    ok = exit_code == 0 and not timed_out and not stopped
     return ToolResult(
         content="\n\n".join(sections),
         summary=(
-            "Timed out"
+            "Stopped"
+            if stopped
+            else "Timed out"
             if timed_out
             else f"Sandbox exit {exit_code}"
             + (f" · {len(new_outputs)} file(s)" if new_outputs else "")

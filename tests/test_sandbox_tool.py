@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -232,6 +233,7 @@ async def test_run_sandbox_invokes_podman_from_root_dir(ctx, monkeypatch):
 
     async def fake_exec(*args, **kwargs):
         seen["args"] = args
+        seen["kwargs"] = kwargs
         seen["cwd"] = kwargs.get("cwd")
         return _FakeProc()
 
@@ -242,6 +244,135 @@ async def test_run_sandbox_invokes_podman_from_root_dir(ctx, monkeypatch):
     assert result.ok is True
     assert seen["cwd"] == "/"
     assert seen["args"][0] == "podman"
+    assert seen["kwargs"]["start_new_session"] is True
+
+
+class _RmProc:
+    """Fake `podman rm -f` client: removing the container sets the event
+    that unblocks the hanging run's pipes (EOF), like the real thing."""
+
+    def __init__(self, container_removed: asyncio.Event) -> None:
+        self._container_removed = container_removed
+        self.returncode = 0
+
+    async def wait(self) -> int:
+        self._container_removed.set()
+        return 0
+
+    def kill(self) -> None:
+        pass
+
+
+class _HangingProc:
+    """Simulates the live hang: the command never finishes on its own and
+    its pipes stay open until the container is removed. Killing only the
+    client process (what the old timeout path did to the `sudo` pid,
+    orphaning podman) deliberately does NOT unblock it."""
+
+    def __init__(self, container_removed: asyncio.Event) -> None:
+        self._container_removed = container_removed
+        self.returncode = 0
+        self.pid = 999_999_999  # no such process group; killpg must fail soft
+        self.client_killed = False
+
+    async def communicate(self):
+        await self._container_removed.wait()
+        return b"partial output\n", b""
+
+    def kill(self) -> None:
+        self.client_killed = True
+        self.returncode = -9
+
+    def terminate(self) -> None:
+        self.kill()
+
+    async def wait(self) -> int:
+        return self.returncode
+
+
+def _install_hanging_podman(monkeypatch) -> dict:
+    """Fake podman: `run` hangs forever, `rm -f` unblocks it. Returns the
+    recorded subprocess argv lists."""
+    container_removed = asyncio.Event()
+    seen: dict = {"calls": []}
+
+    async def fake_exec(*args, **kwargs):
+        seen["calls"].append(args)
+        if len(args) > 1 and args[1] == "rm":
+            return _RmProc(container_removed)
+        return _HangingProc(container_removed)
+
+    monkeypatch.setattr(sandbox_module, "podman_command", lambda: ["podman"])
+
+    async def fake_status():
+        return {"available": True, "image": True}
+
+    monkeypatch.setattr(sandbox_module, "sandbox_status", fake_status)
+    monkeypatch.setattr(sandbox_module.asyncio, "create_subprocess_exec", fake_exec)
+    return seen
+
+
+async def test_stop_event_interrupts_hanging_sandbox_command(ctx, monkeypatch):
+    """Regression: pressing Stop during a sandbox run set the cancel event
+    but nothing checked it during the tool call, so the chat stayed on
+    "running command" until (forever past) the command timeout."""
+    seen = _install_hanging_podman(monkeypatch)
+    ctx.db = _FakeDb()
+    ctx.cancel = asyncio.Event()
+
+    task = asyncio.create_task(
+        sandbox_module.run_sandbox(ctx, {"command": "sleep 999", "timeout": 170})
+    )
+    await asyncio.sleep(0.2)
+    ctx.cancel.set()
+
+    result = await asyncio.wait_for(task, timeout=10)
+    assert result.ok is False
+    assert result.summary == "Stopped"
+    assert "Stopped by the user" in result.content
+    # The container must have been removed (that is what ends the run and
+    # closes its pipes) — not merely the podman client killed.
+    assert any(len(c) > 1 and c[1] == "rm" for c in seen["calls"])
+
+
+async def test_hanging_sandbox_command_times_out_and_is_removed(ctx, monkeypatch):
+    """Regression: after the timeout fired, the old code killed the sudo
+    pid and then awaited communicate() with no bound; the orphaned podman
+    client held the pipes open, so the await never returned."""
+    seen = _install_hanging_podman(monkeypatch)
+    ctx.db = _FakeDb()
+
+    result = await asyncio.wait_for(
+        sandbox_module.run_sandbox(ctx, {"command": "sleep 999", "timeout": 1}),
+        timeout=15,
+    )
+    assert result.ok is False
+    assert result.summary == "Timed out"
+    assert "Timed out after 1s" in result.content
+    assert any(len(c) > 1 and c[1] == "rm" for c in seen["calls"])
+
+
+async def test_cancelling_sandbox_task_removes_container_and_reraises(ctx, monkeypatch):
+    """Hard cancellation of the run task (stop escalation / shutdown) must
+    still reap the container, clean the per-run scratch dir, and propagate
+    so the turn ends as interrupted instead of leaking a running container."""
+    seen = _install_hanging_podman(monkeypatch)
+    ctx.db = _FakeDb()
+    ctx.cancel = asyncio.Event()
+
+    task = asyncio.create_task(
+        sandbox_module.run_sandbox(ctx, {"command": "sleep 999", "timeout": 170})
+    )
+    await asyncio.sleep(0.2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(asyncio.shield(task), timeout=10)
+
+    assert any(len(c) > 1 and c[1] == "rm" for c in seen["calls"])
+    workspace = CONFIG.chat_workspace_dir("c")
+    scratch_root = workspace / ".tmp"
+    leftovers = list(scratch_root.glob("run-*")) if scratch_root.exists() else []
+    assert leftovers == []
 
 
 def test_status_dedicated_mode(monkeypatch):

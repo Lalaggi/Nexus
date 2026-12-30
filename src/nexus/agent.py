@@ -1093,6 +1093,7 @@ async def run_turn(
             chat_id=chat_id,
             db=db,
             emit=emit,
+            cancel=state.cancel,
             message_id=assistant_message_id,
             node_id=getattr(state, "node_id", "") or "",
             supports_vision=CONFIG.vision_enabled and resolved.supports_vision,
